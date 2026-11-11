@@ -25,6 +25,9 @@ use crate::basic_types::{
     UtcTimestamp,
 };
 
+#[cfg(test)]
+mod tests;
+
 // ---------------------------------------------------------------------------
 // MsgTypeBase (tag 35)
 // ---------------------------------------------------------------------------
@@ -66,6 +69,35 @@ impl MsgTypeBase {
             MsgTypeBase::Logout => MsgTypeField::from_raw([b'5', 0]),
             MsgTypeBase::Logon => MsgTypeField::from_raw([b'A', 0]),
         }
+    }
+
+    /// Match a raw wire `MsgType(35)` byte slice to an administrative
+    /// [`MsgTypeBase`] variant, or `None` for application and unknown types.
+    pub const fn from_bytes(bytes: &[u8]) -> Option<MsgTypeBase> {
+        match bytes {
+            b"0" => Some(MsgTypeBase::Heartbeat),
+            b"1" => Some(MsgTypeBase::TestRequest),
+            b"2" => Some(MsgTypeBase::ResendRequest),
+            b"3" => Some(MsgTypeBase::Reject),
+            b"4" => Some(MsgTypeBase::SequenceReset),
+            b"5" => Some(MsgTypeBase::Logout),
+            b"A" => Some(MsgTypeBase::Logon),
+            _ => None,
+        }
+    }
+
+    /// Match a compact [`MsgTypeField`] to an administrative [`MsgTypeBase`]
+    /// variant, or `None` for application and unknown types.
+    pub const fn from_field(field: MsgTypeField) -> Option<MsgTypeBase> {
+        Self::from_bytes(field.as_bytes())
+    }
+}
+
+impl TryFrom<MsgTypeField> for MsgTypeBase {
+    type Error = ();
+
+    fn try_from(field: MsgTypeField) -> Result<Self, Self::Error> {
+        Self::from_field(field).ok_or(())
     }
 }
 
