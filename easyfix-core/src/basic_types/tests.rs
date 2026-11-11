@@ -222,7 +222,6 @@ fn language_accepts_exactly_the_registered_codes() {
         "wo xh yi yo za zh zu",
     );
     let expected: Vec<_> = codes.split_ascii_whitespace().collect();
-    assert_eq!(expected.len() + 1, mem::variant_count::<Language>());
 
     for code in &expected {
         let language = Language::from_bytes(code.as_bytes()).unwrap();

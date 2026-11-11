@@ -27,10 +27,6 @@
 //! [`SessionMessage`]: crate::message::SessionMessage
 //! [`HeaderAccess`]: crate::message::HeaderAccess
 
-// `variant_count` backs the compile-time completeness guards on the base
-// enums' `ALL` slices in `base_messages`.
-#![feature(variant_count)]
-
 #[doc(hidden)]
 pub use easyfix_macros::validate_fix_str as __validate_fix_str;
 

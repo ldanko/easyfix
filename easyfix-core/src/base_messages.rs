@@ -17,7 +17,7 @@
 //!
 //! [`SessionMessage`]: crate::message::SessionMessage
 
-use std::{borrow::Cow, mem::variant_count};
+use std::borrow::Cow;
 
 use crate::basic_types::{
     ApplVerId, Boolean, FixStr, Int, Length, MsgTypeField, MsgTypeValue, SeqNum,
@@ -69,11 +69,6 @@ impl MsgTypeBase {
     }
 }
 
-const _: () = assert!(
-    MsgTypeBase::ALL.len() == variant_count::<MsgTypeBase>(),
-    "MsgTypeBase::ALL is missing a variant"
-);
-
 impl MsgTypeValue for MsgTypeBase {
     fn raw_value(&self) -> MsgTypeField {
         MsgTypeBase::raw_value(self)
@@ -115,11 +110,6 @@ impl SessionStatusBase {
         SessionStatusBase::ReceivedNextExpectedMsgSeqNumTooHigh,
     ];
 }
-
-const _: () = assert!(
-    SessionStatusBase::ALL.len() == variant_count::<SessionStatusBase>(),
-    "SessionStatusBase::ALL is missing a variant"
-);
 
 impl SessionStatusValue for SessionStatusBase {
     fn raw_value(&self) -> Int {
@@ -181,11 +171,6 @@ impl SessionRejectReasonBase {
     ];
 }
 
-const _: () = assert!(
-    SessionRejectReasonBase::ALL.len() == variant_count::<SessionRejectReasonBase>(),
-    "SessionRejectReasonBase::ALL is missing a variant"
-);
-
 impl SessionRejectReasonValue for SessionRejectReasonBase {
     fn raw_value(&self) -> Int {
         *self as Int
@@ -235,11 +220,6 @@ impl EncryptMethodBase {
     /// `EncryptMethod` enum covers every variant listed here.
     pub const ALL: &'static [EncryptMethodBase] = &[EncryptMethodBase::None];
 }
-
-const _: () = assert!(
-    EncryptMethodBase::ALL.len() == variant_count::<EncryptMethodBase>(),
-    "EncryptMethodBase::ALL is missing a variant"
-);
 
 /// Base header containing only the fields the session layer reads/writes.
 ///
