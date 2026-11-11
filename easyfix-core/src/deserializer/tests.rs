@@ -255,25 +255,19 @@ fn raw_message_from_chunks_ok() {
     let mut i = input.iter();
     {
         buf.extend_from_slice(i.next().unwrap());
-        assert!(matches!(
-            raw_message(&buf),
-            Err(RawMessageError::Incomplete)
-        ));
+        assert_matches!(raw_message(&buf), Err(RawMessageError::Incomplete));
     }
     {
         buf.extend_from_slice(i.next().unwrap());
-        assert!(matches!(
-            raw_message(&buf),
-            Err(RawMessageError::Incomplete)
-        ));
+        assert_matches!(raw_message(&buf), Err(RawMessageError::Incomplete));
     }
     {
         buf.extend_from_slice(i.next().unwrap());
-        assert!(matches!(raw_message(&buf), Ok(([], _))));
+        assert_matches!(raw_message(&buf), Ok(([], _)));
     }
     {
         buf.extend_from_slice(i.next().unwrap());
-        assert!(matches!(raw_message(&buf), Ok((b"leftover", _))));
+        assert_matches!(raw_message(&buf), Ok((b"leftover", _)));
     }
 }
 
