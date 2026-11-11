@@ -61,32 +61,14 @@ async fn unrepresentable_reset_budgets_leave_deadlines_unarmed(
         .send(ControlMsg::ResetRunningSession)
         .await
         .unwrap();
-    let mut id = peer.probe().await;
-    let mut answer_seq = 2;
+    let id = peer.probe().await;
     if unlimited_preparation {
-        peer.send(&test_helpers::resend_request(2, 1, 2)).await;
-        let gap = peer.read().await;
-        assert_eq!(gap.msg_seq_num(), 1);
-        assert_eq!(gap.poss_dup_flag(), Some(true));
-        assert_matches!(gap.try_as_admin(), Some(AdminBase::SequenceReset(r)) if r.gap_fill_flag == Some(true) && r.new_seq_no == 3);
-        assert_matches!(
-            peer.events.recv().await.unwrap(),
-            TestEvent::AdminMsgIn(MsgTypeBase::ResendRequest)
-        );
         time::advance(Duration::from_secs(100)).await;
-        peer.send(&test_helpers::heartbeat(3, Some(id.clone())))
-            .await;
-        let next = peer.probe().await;
-        assert_ne!(next, id);
-        id = next;
-        assert_matches!(
-            peer.events.recv().await.unwrap(),
-            TestEvent::AdminMsgIn(MsgTypeBase::Heartbeat)
-        );
-        answer_seq = 4;
+        task::yield_now().await;
+        assert!(!peer.task.is_finished());
+        peer.assert_silent();
     }
-    peer.send(&test_helpers::heartbeat(answer_seq, Some(id)))
-        .await;
+    peer.send(&test_helpers::heartbeat(2, Some(id))).await;
     let logon = peer.read().await;
     assert_eq!(logon.msg_seq_num(), 1);
     assert_matches!(logon.try_as_admin(), Some(AdminBase::Logon(l)) if l.reset_seq_num_flag == Some(true));
@@ -320,7 +302,7 @@ async fn reset_deadline_after_read_prevents_late_message_and_decode_dispatch(
     assert!(advance.get().is_none());
     assert_eq!(completed_late_reads.get(), 1);
     assert_eq!(logout.msg_seq_num(), 3);
-    assert_matches!(logout.try_as_admin(), Some(AdminBase::Logout(l)) if l.text.as_deref() == Some(fix_str!("Sequence number reset not acknowledged")));
+    assert_matches!(logout.try_as_admin(), Some(AdminBase::Logout(l)) if l.text.as_deref() == Some(fix_str!("Sequence number reset preparation timed out (no response to TestRequest)")));
     assert_matches!(
         peer.events.recv().await.unwrap(),
         TestEvent::SessionEnd(SessionEndSnapshot {
@@ -438,7 +420,11 @@ async fn running_session_reset_times_out_without_heartbeat_interval(
     time::advance(Duration::from_secs(1)).await;
     let logout = peer.read().await;
     assert_eq!(logout.msg_seq_num(), if answer_probe { 2 } else { 3 });
-    assert_matches!(logout.try_as_admin(), Some(AdminBase::Logout(l)) if l.text.as_deref() == Some(fix_str!("Sequence number reset not acknowledged")));
+    assert_matches!(logout.try_as_admin(), Some(AdminBase::Logout(l)) if l.text.as_deref() == Some(if answer_probe {
+        fix_str!("Sequence number reset not acknowledged")
+    } else {
+        fix_str!("Sequence number reset preparation timed out (no response to TestRequest)")
+    }));
     assert_matches!(peer.events.recv().await.unwrap(), TestEvent::SessionEnd(reason) if reason == if answer_probe { SessionEndSnapshot { context: EndContext::Closing(SessionEndReason::Timeout(TimeoutKind::Logon)), termination: TerminationSnapshot::Timeout(TimeoutKind::Logon), reset_unconfirmed: true } } else { SessionEndSnapshot { context: EndContext::Closing(SessionEndReason::Timeout(TimeoutKind::ResetPreparation)), termination: TerminationSnapshot::Timeout(TimeoutKind::ResetPreparation), reset_unconfirmed: false } });
     let mut storage = peer.task.await.unwrap();
     assert_eq!(
@@ -451,6 +437,41 @@ async fn running_session_reset_times_out_without_heartbeat_interval(
     );
     assert!(storage.fetch(nz_seq(1), nz_seq(1)).await.is_ok());
     assert!(storage.fetch(nz_seq(2), nz_seq(2)).await.is_ok());
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn zero_reset_preparation_timeout_sends_logout_without_unsent_probe() {
+    let mut settings = test_helpers::default_session_settings();
+    settings.heartbeat_interval = None;
+    settings.running_session_reset_timeout = Duration::ZERO;
+    let mut peer = running_reset_peer(settings).await;
+
+    peer.control
+        .send(ControlMsg::ResetRunningSession)
+        .await
+        .unwrap();
+
+    let logout = peer.read().await;
+    assert_eq!(logout.msg_seq_num(), 2);
+    assert_matches!(logout.try_as_admin(), Some(AdminBase::Logout(l))
+        if l.text.as_deref() == Some(fix_str!("Sequence number reset preparation timed out (no response to TestRequest)")));
+    assert_matches!(
+        peer.events.recv().await.unwrap(),
+        TestEvent::SessionEnd(SessionEndSnapshot {
+            context: EndContext::Closing(SessionEndReason::Timeout(
+                TimeoutKind::ResetPreparation
+            )),
+            termination: TerminationSnapshot::Timeout(TimeoutKind::ResetPreparation),
+            reset_unconfirmed: false
+        })
+    );
+    let mut storage = peer.task.await.unwrap();
+    assert_eq!(storage.next_sender_msg_seq_num().get(), 3);
+    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
+    assert!(storage.fetch(nz_seq(1), nz_seq(1)).await.is_ok());
+    let mut rest = Vec::new();
+    peer.wire.read_to_end(&mut rest).await.unwrap();
+    assert!(rest.is_empty());
 }
 
 struct AdvancingReader<R> {

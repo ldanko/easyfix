@@ -269,7 +269,7 @@ async fn unsupported_encrypt_method_reset_preserves_history(
 fn unsupported_encrypt_method_respects_reset_acknowledgement_boundary(
     #[values("1", "99")] method: &'static str,
 ) {
-    let (mut engine, mut storage) = reset_waiting_engine(false);
+    let (mut engine, mut storage) = reset_waiting_engine();
     let bytes = test_helpers::logon_bytes_with_encrypt_method(1, method, true);
     match Message::from_raw_message(raw_message(&bytes).unwrap().1) {
         Ok(msg) => {
@@ -307,7 +307,7 @@ fn reset_ack_validation_preserves_error_precedence_across_confirmation(
     #[case] expected: ValidationError,
     #[case] confirmed: bool,
 ) {
-    let (mut engine, mut storage) = reset_waiting_engine(false);
+    let (mut engine, mut storage) = reset_waiting_engine();
     engine.session_settings.enable_next_expected_msg_seq_num = true;
     // Both fields are invalid. A too-high 789 prevents confirmation;
     // zero is a body error, so the earlier heartbeat check wins after it.

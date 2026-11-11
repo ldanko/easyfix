@@ -167,7 +167,7 @@ async fn send_logon_request_start_selects_reset_or_stored_numbering(
 
 #[tokio::test]
 async fn reset_ack_preserves_our_logon_and_allows_a_later_peer_reset() {
-    let (mut engine, mut storage) = reset_waiting_engine(false);
+    let (mut engine, mut storage) = reset_waiting_engine();
     engine.session_settings.enable_next_expected_msg_seq_num = true;
     engine.state.next_expected_msg_seq_num = Some(nz_seq(1));
     let our_logon = storage.fetch(nz_seq(1), nz_seq(1)).await.unwrap().to_vec();
@@ -206,7 +206,7 @@ fn reset_ack_tag_789_uses_the_current_sender_counter_when_enabled(
     #[values(false, true)] enabled: bool,
     #[values(None, Some(1), Some(2), Some(3), Some(40))] next_expected: Option<u32>,
 ) {
-    let (mut engine, mut storage) = reset_waiting_engine(false);
+    let (mut engine, mut storage) = reset_waiting_engine();
     engine.session_settings.enable_next_expected_msg_seq_num = enabled;
     accept_input(
         &mut engine,

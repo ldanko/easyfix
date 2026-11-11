@@ -175,6 +175,9 @@ where
             );
             break;
         }
+        let is_logout = admin_msg.msg_type() == MsgTypeBase::Logout;
+        let is_logon = admin_msg.msg_type() == MsgTypeBase::Logon;
+        let is_reset_probe = engine.is_reset_probe(&admin_msg);
         let span = info_span!(
             "msg",
             dir = "out",
@@ -183,17 +186,30 @@ where
         );
         bytes_written |= async {
             handler.on_admin_msg_out(&mut admin_msg);
-            let is_logout = admin_msg.msg_type() == MsgTypeBase::Logout;
             if !engine.session_settings().manages_admin_output
                 && let Err(failure) = engine.commit_send(admin_msg, storage)
             {
                 match failure {
                     SendFailure::Serialize(failure) => {
                         handler.on_output_error(failure.msg, &failure.error);
+                        if is_logon {
+                            // An unsent Logon rolled back its sequence number;
+                            // stop immediately and prevent stamping or
+                            // archiving app messages under the aborted number.
+                            engine.end_logon_serialize_error(failure.error);
+                            return Ok(false);
+                        }
                         if is_logout {
                             // No reply can arrive for an unsent Logout, and
                             // its unarmed ACK timer cannot end the session.
-                            engine.end_transport(Termination::SerializeError(failure.error));
+                            engine.end_logout_serialize_error(failure.error);
+                            return Ok(false);
+                        }
+                        if is_reset_probe {
+                            // No Heartbeat can answer an unsent reset probe, so
+                            // waiting for `running_session_reset_timeout` would
+                            // stall preparation.
+                            engine.end_reset_probe_serialize_error(failure.error);
                             return Ok(false);
                         }
                     }
@@ -314,8 +330,9 @@ where
     Ok(true)
 }
 
-/// Archive unsent messages when history is enabled and storage is healthy,
-/// then close and empty the staging queue. No application callback is awaited.
+/// Close the staging queue, archive unsent messages when history is enabled
+/// and storage is healthy, then empty any remainder. No application callback
+/// is awaited.
 fn finish_staged_sends<M, S, H>(
     engine: &mut SessionEngine<M>,
     storage: &mut S,
@@ -326,8 +343,9 @@ fn finish_staged_sends<M, S, H>(
     S: MessagesStorage,
     H: SessionHandler<M>,
 {
+    app_rx.close();
     let mut dropped = 0;
-    if engine.session_settings().persist_messages && !engine.has_fatal_error() {
+    if engine.session_settings().persist_messages && engine.allows_final_archive() {
         while let Some(msg) = app_rx.try_recv() {
             match prepare_user_send(
                 engine,
@@ -344,7 +362,6 @@ fn finish_staged_sends<M, S, H>(
             }
         }
     }
-    app_rx.close();
     while app_rx.try_recv().is_some() {
         dropped += 1;
     }
@@ -697,12 +714,39 @@ async fn await_peer_close<M, R>(
                 return;
             }
             Some(msg) = control_rx.recv() => {
-                engine.on_control(msg);
+                match msg {
+                    ControlMsg::Logout {
+                        session_status,
+                        text,
+                        disconnect,
+                    } => engine.on_control_logout(session_status, text, disconnect),
+                    ControlMsg::Disconnect => engine.on_control_disconnect(),
+                    ControlMsg::ResetRunningSession => {}
+                }
                 if engine.should_disconnect() {
                     return;
                 }
             }
         }
+    }
+}
+
+fn dispatch_control<M: SessionMessage, S: MessagesStorage>(
+    msg: ControlMsg,
+    active_resend_none: bool,
+    engine: &mut SessionEngine<M>,
+    storage: &S,
+) {
+    match msg {
+        ControlMsg::ResetRunningSession => {
+            engine.request_running_session_reset(active_resend_none, storage);
+        }
+        ControlMsg::Logout {
+            session_status,
+            text,
+            disconnect,
+        } => engine.on_control_logout(session_status, text, disconnect),
+        ControlMsg::Disconnect => engine.on_control_disconnect(),
     }
 }
 
@@ -757,22 +801,26 @@ async fn run_session_loop<M, R, W, S, H>(
         // the wire beyond what the peer is owed. This block runs ahead of
         // every other section, writes that, and leaves.
         //
-        // App sends first. The dispatch that made the decision ran the
-        // application callback *before* the engine reacted, so anything the
-        // application staged was staged before the engine's Logout and belongs
-        // on the wire ahead of it - `fix_service` answers an anti-flooding
-        // penalty with a BusinessMessageReject explaining the breach, then the
-        // Logout that enacts it. The two travel different queues (`app_rx`
-        // versus `admin_output`), and without this drain `finalize_session`
-        // would route the staged message to `store_for_resend`, persisting it
-        // for a `ResendRequest` a disconnected peer will never send.
+        // App sends first, only when closing an established session through a
+        // freshly staged application Logout (`disconnect: true`). The dispatch
+        // that made the decision ran the application callback *before* the
+        // engine reacted, so anything the application staged ahead of that
+        // Logout belongs on the wire before it - for example, answering a
+        // rate-limit violation with a BusinessMessageReject explaining the
+        // breach, then the Logout that enacts it. The two travel different
+        // queues (`app_rx` versus `admin_output`), and without this drain
+        // `finalize_session` would route the staged message to
+        // `store_for_resend`, persisting it for a `ResendRequest` a
+        // disconnected peer will never send.
         //
-        // The gate mirrors the event-select drain arm exactly. `accepts_app_sends()`
-        // keeps a session torn down before Logon completed from putting app
-        // messages on the wire ahead of the handshake. The resend conditions
+        // Every other closing path (immediate `Disconnect`, `HeartbeatTimeout`,
+        // `ResetPreparationAborted`, `Logout` ACK per Scenario 13(a), `Logout`
+        // `SerializeError`, pre-Logon closure, or any `LogoutSent` exit) skips
+        // this drain so nothing goes out ahead of an unacknowledged handshake,
+        // after a Logout, or on an immediate disconnect. The resend conditions
         // keep fresh, non-PossDup sends out of the middle of a replay we still
-        // owe the peer (FIX Session Layer §4.8.5) - a backlog left undrained
-        // here is not lost, `finalize_session` routes it to `store_for_resend`.
+        // owe the peer (FIX Session Layer §4.8.5) - any backlog left undrained
+        // here is not lost; `finalize_session` routes it to `store_for_resend`.
         // The slow-consumer caps `break` straight out of the loop, so an
         // evicted consumer's backlog is not drained here either.
         //
@@ -786,7 +834,7 @@ async fn run_session_loop<M, R, W, S, H>(
         // failure preserves any earlier disconnect reason and skips waiting
         // for the peer's close if its Logout could not be acknowledged.
         if engine.should_leave_loop() {
-            if engine.accepts_app_sends()
+            if engine.drains_app_sends_before_disconnect()
                 && active_resend.is_none()
                 && !engine.has_pending_resends()
                 && let Err(err) =
@@ -879,12 +927,6 @@ async fn run_session_loop<M, R, W, S, H>(
 
         // --- Resend batch (if active) ---
         if active_resend.is_some() {
-            if active_resend
-                .as_ref()
-                .is_some_and(|range| !range.is_empty())
-            {
-                engine.mark_probe_stale();
-            }
             for _ in 0..resend_batch_size {
                 // `false` means the range is exhausted, and it always leaves
                 // `active_resend` cleared - so any residual gap belongs to
@@ -963,9 +1005,6 @@ async fn run_session_loop<M, R, W, S, H>(
             if engine.should_leave_loop() || engine.has_admin_output() {
                 break;
             }
-            if engine.has_queued_message(storage.next_target_msg_seq_num().get()) {
-                engine.mark_probe_stale();
-            }
             let result = match engine.next_queued_message(storage) {
                 Ok(Some(result)) => result,
                 Ok(None) => break,
@@ -1003,14 +1042,10 @@ async fn run_session_loop<M, R, W, S, H>(
         if check_session_timeouts(&mut timers, engine) {
             continue 'session;
         }
-        if engine.reset_ready(active_resend.is_none(), storage) {
-            engine.start_reset_probe();
-            continue 'session;
-        }
 
         // --- Control check (non-blocking, highest priority) ---
         if let Ok(msg) = control_rx.try_recv() {
-            engine.on_control(msg);
+            dispatch_control(msg, active_resend.is_none(), engine, storage);
             check_session_timeouts(&mut timers, engine);
             continue;
         }
@@ -1159,7 +1194,9 @@ async fn run_session_loop<M, R, W, S, H>(
                     && !engine.has_pending_resends()
                     && engine.accepts_app_sends()) => {
                 if let Some(msg) = msg {
-                    if prepare_user_send(engine, handler, storage, msg, SessionEngine::commit_send).is_err() {
+                    if prepare_user_send(engine, handler, storage, msg, SessionEngine::commit_send)
+                        .is_err()
+                    {
                         break 'session;
                     }
                     processed_app_send = true;
@@ -1167,7 +1204,7 @@ async fn run_session_loop<M, R, W, S, H>(
             }
 
             Some(msg) = control_rx.recv() => {
-                engine.on_control(msg);
+                dispatch_control(msg, active_resend.is_none(), engine, storage);
                 check_session_timeouts(&mut timers, engine);
             }
         }

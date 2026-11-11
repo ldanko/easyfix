@@ -1044,7 +1044,6 @@ async fn start_reset_origin(
 #[tokio::test(flavor = "local")]
 async fn consumed_reset_ack_number_stops_the_next_input(
     #[values(false, true)] in_session: bool,
-    #[values(false, true)] local_logout: bool,
     #[case] first: usize,
 ) {
     let decision = match first {
@@ -1054,12 +1053,6 @@ async fn consumed_reset_ack_number_stops_the_next_input(
     };
     let (initiator, mut events) = start_test_initiator_for_reset(decision, in_session);
     let (task, mut peer, mut buf) = start_reset_origin(&initiator, &mut events, in_session).await;
-    if local_logout {
-        initiator.logout(None, None, false).await.unwrap();
-        let logout = test_helpers::read_one_message(&mut peer, &mut buf).await;
-        assert_eq!(logout.header.msg_seq_num, 2);
-        assert_eq!(SessionMessage::msg_type(&*logout), MsgTypeBase::Logout);
-    }
     let now = Utc::now().format("%Y%m%d-%H:%M:%S%.3f");
     let mut input = match first {
         0 => test_helpers::frame_message(
@@ -1074,13 +1067,11 @@ async fn consumed_reset_ack_number_stops_the_next_input(
     };
     input.extend_from_slice(&start_ack(true));
     peer.write_all(&input).await.unwrap();
-    let expected: &[MsgTypeBase] = match (local_logout, first) {
-        (false, 0..=2) => &[MsgTypeBase::Reject, MsgTypeBase::Logout],
-        (true, 0..=2) => &[MsgTypeBase::Reject],
-        (false, 3) => &[MsgTypeBase::Logout],
-        _ => &[],
+    let expected: &[MsgTypeBase] = match first {
+        0..=2 => &[MsgTypeBase::Reject, MsgTypeBase::Logout],
+        _ => &[MsgTypeBase::Logout],
     };
-    let mut next_out = if local_logout { 3 } else { 2 };
+    let mut next_out = 2;
     for msg_type in expected {
         let reply = timeout(
             Duration::from_secs(5),
@@ -1122,10 +1113,15 @@ async fn consumed_reset_ack_number_stops_the_next_input(
     let StartEvent::End(end) = start_event(&mut events).await else {
         panic!("expected session end")
     };
+    let expected_reason = if first == 3 {
+        SessionEndReason::ApplicationForcedDisconnect
+    } else {
+        SessionEndReason::InvalidLogonState
+    };
     assert_eq!(
         end,
         SessionEndSnapshot {
-            context: EndContext::Closing(SessionEndReason::InvalidLogonState),
+            context: EndContext::Closing(expected_reason),
             termination: TerminationSnapshot::LocalClose,
             reset_unconfirmed: true,
         }
@@ -1221,29 +1217,21 @@ async fn accepted_reset_refusal_waits_for_eof_and_ignores_a_buffered_ack(#[case]
 #[tokio::test(flavor = "local")]
 async fn confirmed_reset_ack_preserves_application_decisions_in_the_io_loop(
     #[values(false, true)] in_session: bool,
-    #[values(false, true)] local_logout: bool,
     #[case] decision: usize,
 ) {
     let (initiator, mut events) = start_test_initiator_for_reset(decision, in_session);
     let (task, mut peer, mut buf) = start_reset_origin(&initiator, &mut events, in_session).await;
-    if local_logout {
-        initiator.logout(None, None, false).await.unwrap();
-        let logout = test_helpers::read_one_message(&mut peer, &mut buf).await;
-        assert_eq!(SessionMessage::msg_type(&*logout), MsgTypeBase::Logout);
-        assert_eq!(logout.header.msg_seq_num, 2);
-    }
     peer.write_all(&start_ack(true)).await.unwrap();
     let StartEvent::Admin(ack) = start_event(&mut events).await else {
         panic!("expected ACK callback")
     };
     assert_eq!(SessionMessage::msg_type(&*ack), MsgTypeBase::Logon);
-    let expected_replies: &[MsgTypeBase] = match (local_logout, decision) {
-        (false, 1) => &[MsgTypeBase::Reject, MsgTypeBase::Logout],
-        (true, 1) => &[MsgTypeBase::Reject],
-        (false, 2 | 4) => &[MsgTypeBase::Logout],
+    let expected_replies: &[MsgTypeBase] = match decision {
+        1 => &[MsgTypeBase::Reject, MsgTypeBase::Logout],
+        2 | 4 => &[MsgTypeBase::Logout],
         _ => &[],
     };
-    let mut next_out = if local_logout { 3 } else { 2 };
+    let mut next_out = 2;
     for msg_type in expected_replies {
         let reply = test_helpers::read_one_message(&mut peer, &mut buf).await;
         assert_eq!(SessionMessage::msg_type(&*reply), *msg_type);
@@ -1648,12 +1636,14 @@ async fn reset_at_connect_refusal(#[case] local_logout: bool) {
     }
     let (reader, writer) = tcp.into_split();
     let acc_task = acceptor.run_session(reader, writer, peer_addr);
-    let StartEvent::Admin(refusal) = start_event(&mut ini_events).await else {
-        panic!("expected refusal callback")
-    };
-    assert_eq!(refusal.header.msg_seq_num, 40);
-    assert_matches!(refusal.try_as_admin(), Some(AdminBase::Logout(logout))
-        if logout.text.as_deref() == Some(fix_str!("Resetting the sequence number upon FIX connection establishment is not supported")));
+    if !local_logout {
+        let StartEvent::Admin(refusal) = start_event(&mut ini_events).await else {
+            panic!("expected refusal callback")
+        };
+        assert_eq!(refusal.header.msg_seq_num, 40);
+        assert_matches!(refusal.try_as_admin(), Some(AdminBase::Logout(logout))
+            if logout.text.as_deref() == Some(fix_str!("Resetting the sequence number upon FIX connection establishment is not supported")));
+    }
     let StartEvent::End(end) = start_event(&mut ini_events).await else {
         panic!("expected session end")
     };
@@ -1661,7 +1651,7 @@ async fn reset_at_connect_refusal(#[case] local_logout: bool) {
     assert_eq!(
         end.context,
         if local_logout {
-            EndContext::LocalLogout
+            EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect)
         } else {
             EndContext::RemoteLogout
         }
@@ -1692,7 +1682,10 @@ async fn reset_at_connect_refusal(#[case] local_logout: bool) {
     acc_task.await.unwrap();
     let mut storage = initiator.inner.storage.borrow_mut().take().unwrap();
     assert_eq!(storage.next_sender_msg_seq_num().get(), 3);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
+    assert_eq!(
+        storage.next_target_msg_seq_num().get(),
+        if local_logout { 1 } else { 2 }
+    );
     let bytes = storage.fetch(nz_seq(2), nz_seq(2)).await.unwrap();
     let (_, raw) = raw_message(bytes).unwrap();
     let logout = Message::from_raw_message(raw).unwrap();

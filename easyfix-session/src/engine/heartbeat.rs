@@ -16,19 +16,13 @@ use crate::{application::SessionEndReason, messages_storage::MessagesStorage};
 
 impl<M: SessionMessage> SessionEngine<M> {
     /// Hold new keep-alive TestRequests throughout preparation and ACK wait.
-    /// Outstanding probes must still receive their matching Heartbeats.
     fn keep_alive_probes_held(&self) -> bool {
         self.reset_phase().is_some()
-            || (matches!(self.state.logon_state, LogonState::LogoutSent { .. })
-                && self.state.local_reset_unconfirmed)
     }
 
-    /// Hold all regular keep-alive output after our reset Logon, including
-    /// during LogoutSent while its reset remains unconfirmed.
+    /// Hold all regular keep-alive output after our reset Logon.
     fn keep_alive_silent(&self) -> bool {
         self.state.logon_state == LogonState::ResetSent
-            || (matches!(self.state.logon_state, LogonState::LogoutSent { .. })
-                && self.state.local_reset_unconfirmed)
     }
 
     #[cfg(test)]
@@ -79,11 +73,12 @@ impl<M: SessionMessage> SessionEngine<M> {
         heartbeat: HeartbeatBase<'_>,
         storage: &mut S,
     ) -> Result<HandlerResult, FatalError> {
-        // Session Layer §4.5.5 answers a TestRequest only with a Heartbeat
-        // carrying its TestReqID(112); Transport §5.1 reads the same rule
-        // without the id ("If there is still no Heartbeat message
-        // received"). `verify_test_request_id` picks between the two. Either
-        // way the probe is cleared by a Heartbeat and by nothing else -
+        // Session Layer §4.5.5 (and Transport §5.1 para 3) answers a
+        // TestRequest with a Heartbeat carrying its TestReqID(112), whereas
+        // Transport §5.1 para 2 states the timeout condition broadly ("If
+        // there is still no Heartbeat message received").
+        // `verify_test_request_id` picks between the strict and lenient checks.
+        // Either way the probe is cleared by a Heartbeat and by nothing else -
         // Testcases §4.5.5 Scenario 6 notes the answer "may not be the next
         // message received", so intervening traffic proves nothing.
         if self.session_settings.verify_test_request_id {
@@ -94,25 +89,20 @@ impl<M: SessionMessage> SessionEngine<M> {
             self.state.grace_period_test_req_ids.clear();
         }
         self.advance_target(storage)?;
-        if let Some(id) = heartbeat.test_req_id.as_deref() {
-            self.state.reset_barrier_ids.remove(id);
-        }
         if self.state.logon_state == LogonState::ResetProbe
-            && heartbeat.test_req_id.as_deref() == self.state.reset_probe_id.as_deref()
+            && self
+                .state
+                .reset_probe_id
+                .as_deref()
+                .is_some_and(|id| heartbeat.test_req_id.as_deref() == Some(id))
         {
             if storage.next_target_msg_seq_num().get() == SeqNum::MAX {
                 warn!("reset probe response exhausted incoming sequence numbers");
                 return Ok(HandlerResult::Handled);
             }
-            if self.state.probe_stale
-                || !self.state.queue.is_empty()
-                || !self.inbound_recovery_finished(storage)
-            {
-                self.state.reset_probe_id = None;
-                self.state.probe_stale = false;
-                self.state.logon_state = LogonState::ResetPending;
-                return Ok(HandlerResult::Handled);
-            }
+            // ResetProbe starts clean (`is_clean_for_reset`) and aborts on any
+            // gap or recovery message before reaching here.
+            debug_assert!(self.state.queue.is_empty() && self.inbound_recovery_finished(storage));
             // The IO drain must commit old-numbered replies before this
             // Heartbeat can discard their store and start fresh numbering.
             debug_assert!(self.admin_output.is_empty());

@@ -15,7 +15,6 @@ use crate::{
     application::{EndContext, SessionEndReason},
     engine::{InputResult, LogonState, PendingOutput, VerifyError},
     initiator::SessionStart,
-    io::ControlMsg,
     messages_storage::MessagesStorage,
     test_helpers,
     test_helpers::{
@@ -193,7 +192,7 @@ fn exhausted_incoming_numbering_leaves_an_already_decided_disconnect_alone() {
     storage
         .set_next_target_msg_seq_num(nz_seq(SeqNum::MAX))
         .unwrap();
-    engine.on_control(ControlMsg::Disconnect);
+    engine.on_control_disconnect();
     assert!(engine.should_disconnect());
 
     engine.end_session_if_target_numbering_exhausted(&storage);

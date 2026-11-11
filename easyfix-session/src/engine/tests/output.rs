@@ -537,3 +537,83 @@ fn fatal_latch_records_storage_error_alongside_unconfirmed_reset() {
     assert!(engine.has_fatal_error());
     assert!(engine.next_queued_message(&mut storage).is_err());
 }
+
+#[rstest]
+fn end_logon_serialize_error_disables_final_archive_and_app_sends_and_clears_admin_output(
+    #[values(false, true)] reset_unconfirmed: bool,
+) {
+    let (mut engine, _store) = EngineBuilder::new().logged_on().build();
+    engine.state.local_reset_unconfirmed = reset_unconfirmed;
+    engine.send_heartbeat(None);
+    assert!(engine.has_admin_output());
+    assert!(engine.allows_final_archive());
+    assert!(engine.accepts_app_sends());
+
+    engine.end_logon_serialize_error(SerializeError::InvalidValue);
+
+    assert!(!engine.has_admin_output());
+    assert!(!engine.allows_final_archive());
+    assert!(!engine.accepts_app_sends());
+    assert!(engine.should_disconnect());
+    let end = engine.session_end().unwrap();
+    assert_eq!(end.reset_unconfirmed, reset_unconfirmed);
+    assert_matches!(
+        end.termination,
+        Termination::SerializeError(SerializeError::InvalidValue)
+    );
+}
+
+#[rstest]
+fn end_logout_serialize_error_keeps_final_archive_and_clears_admin_output(
+    #[values(false, true)] reset_unconfirmed: bool,
+) {
+    let (mut engine, _store) = EngineBuilder::new().logged_on().build();
+    engine.state.local_reset_unconfirmed = reset_unconfirmed;
+    engine.on_control_logout(None, None, true);
+    engine.send_heartbeat(None);
+    assert!(engine.has_admin_output());
+    assert!(engine.allows_final_archive());
+    assert!(engine.drains_app_sends_before_disconnect());
+
+    engine.end_logout_serialize_error(SerializeError::InvalidValue);
+
+    assert!(!engine.has_admin_output());
+    assert!(engine.allows_final_archive());
+    assert!(!engine.drains_app_sends_before_disconnect());
+    assert!(engine.should_disconnect());
+    let end = engine.session_end().unwrap();
+    assert_eq!(end.reset_unconfirmed, reset_unconfirmed);
+    assert_matches!(
+        end.termination,
+        Termination::SerializeError(SerializeError::InvalidValue)
+    );
+}
+
+#[test]
+fn end_reset_probe_serialize_error_ends_preparation_without_blocking_archive() {
+    let (mut engine, storage) = EngineBuilder::new().logged_on().build();
+    engine.request_running_session_reset(true, &storage);
+    let probe = take_admin(&mut engine);
+    assert!(engine.is_reset_probe(&probe));
+    assert!(!engine.is_reset_probe(&test_helpers::test_request(1, fix_str!("OTHER"))));
+
+    engine.send_heartbeat(None);
+    assert!(engine.has_admin_output());
+    assert!(engine.allows_final_archive());
+    assert!(!engine.accepts_app_sends());
+
+    engine.end_reset_probe_serialize_error(SerializeError::InvalidValue);
+
+    assert!(engine.state.reset_probe_id.is_none());
+    assert!(!engine.has_admin_output());
+    assert!(engine.allows_final_archive());
+    assert!(!engine.accepts_app_sends());
+    assert!(engine.should_disconnect());
+    let end = engine.session_end().unwrap();
+    assert_eq!(end.context, EndContext::ResetPreparation);
+    assert!(!end.reset_unconfirmed);
+    assert_matches!(
+        end.termination,
+        Termination::SerializeError(SerializeError::InvalidValue)
+    );
+}

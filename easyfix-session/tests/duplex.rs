@@ -247,7 +247,7 @@ async fn connect_relay_pair(
 }
 
 #[tokio::test(flavor = "local", start_paused = true)]
-async fn graceful_shutdown_during_a_reset_leaves_both_sides_consistent() {
+async fn graceful_shutdown_during_unconfirmed_reset_disconnects_immediately() {
     let mut pair = reset_pair();
     let (acc_task, ini_task, mut acc, mut ini) = connect_relay_pair(&mut pair, 1).await;
     pair.acceptor
@@ -280,30 +280,25 @@ async fn graceful_shutdown_during_a_reset_leaves_both_sides_consistent() {
     let logout = acc.read().await;
     assert_eq!(logout.msg_seq_num(), 2);
     assert_matches!(logout.try_as_admin(), Some(AdminBase::Logout(_)));
-    acc.send(&ack).await;
     expect_admin(&mut pair.acc_events, MsgTypeBase::Heartbeat).await;
-    let callback = expect_admin(&mut pair.acc_events, MsgTypeBase::Logon).await;
-    assert_eq!(serialize_message(&callback), serialize_message(&ack));
-    assert_snapshot_counts(&pair.acc_storage, 3, 2);
-    ini.send(&logout).await;
-    let logout_ack = ini.read().await;
-    assert_eq!(logout_ack.msg_seq_num(), 2);
-    assert_matches!(logout_ack.try_as_admin(), Some(AdminBase::Logout(_)));
-    acc.send(&logout_ack).await;
-    expect_admin(&mut pair.acc_events, MsgTypeBase::Logout).await;
     assert_matches!(
         recv_event(&mut pair.acc_events).await,
         TestEvent::SessionEnd(
             _,
             SessionEndSnapshot {
-                context: EndContext::LocalLogout,
+                context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
                 termination: TerminationSnapshot::LocalClose,
-                reset_unconfirmed: false
+                reset_unconfirmed: true
             }
         )
     );
     shutdown.await.unwrap();
     acc_task.await.unwrap();
+    acc.assert_closed_without_output().await;
+    ini.send(&logout).await;
+    let logout_ack = ini.read().await;
+    assert_eq!(logout_ack.msg_seq_num(), 2);
+    assert_matches!(logout_ack.try_as_admin(), Some(AdminBase::Logout(_)));
     ini.close_input().await;
     expect_admin(&mut pair.ini_events, MsgTypeBase::TestRequest).await;
     expect_admin(&mut pair.ini_events, MsgTypeBase::Logon).await;
@@ -320,9 +315,8 @@ async fn graceful_shutdown_during_a_reset_leaves_both_sides_consistent() {
         )
     );
     ini_task.await.unwrap().unwrap();
-    acc.assert_closed_without_output().await;
     ini.assert_closed_without_output().await;
-    assert_snapshot_counts(&pair.acc_storage, 3, 3);
+    assert_snapshot_counts(&pair.acc_storage, 3, 1);
     assert_snapshot_counts(&pair.ini_storage, 3, 3);
     for (snapshot, first, second) in [
         (&pair.acc_storage, &logon, &logout),
@@ -339,54 +333,6 @@ async fn graceful_shutdown_during_a_reset_leaves_both_sides_consistent() {
             serialize_message(second)
         );
     }
-    let saved = pair
-        .acceptor
-        .remove_session(&acceptor_session_id())
-        .unwrap();
-    let (events, received) = mpsc::unbounded_channel();
-    let mut pair = ResetPair {
-        acceptor: Acceptor::new(reset_handler(events, pair.refuse.clone())),
-        initiator: pair.initiator,
-        acc_events: received,
-        ini_events: pair.ini_events,
-        acc_storage: pair.acc_storage,
-        ini_storage: pair.ini_storage,
-        refuse: pair.refuse,
-    };
-    pair.acceptor
-        .register_session(acceptor_session_id(), reset_settings(), |_, _| Ok(saved))
-        .unwrap();
-    let (acc_task, ini_task, mut acc, mut ini) = connect_relay_pair(&mut pair, 3).await;
-    assert_snapshot_counts(&pair.acc_storage, 4, 4);
-    assert_snapshot_counts(&pair.ini_storage, 4, 4);
-    pair.initiator.disconnect().await.unwrap();
-    assert_matches!(
-        recv_event(&mut pair.ini_events).await,
-        TestEvent::SessionEnd(
-            _,
-            SessionEndSnapshot {
-                context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
-                termination: TerminationSnapshot::LocalClose,
-                reset_unconfirmed: false
-            }
-        )
-    );
-    ini_task.await.unwrap().unwrap();
-    acc.close_input().await;
-    assert_matches!(
-        recv_event(&mut pair.acc_events).await,
-        TestEvent::SessionEnd(
-            _,
-            SessionEndSnapshot {
-                context: EndContext::Established,
-                termination: TerminationSnapshot::PeerClose,
-                reset_unconfirmed: false
-            }
-        )
-    );
-    acc_task.await.unwrap();
-    acc.assert_closed_without_output().await;
-    ini.assert_closed_without_output().await;
     assert!(pair.acc_events.try_recv().is_err());
     assert!(pair.ini_events.try_recv().is_err());
 }
@@ -465,10 +411,12 @@ async fn in_session_reset_refused_by_peer() {
     assert!(pair.ini_events.try_recv().is_err());
 }
 
-/// One intentional collision interleaving: the first reset request is held
-/// while the other engine sends its own probe, and its ACK is written before
-/// the failed requester's close is delivered. Other IO ordering can make
-/// the answering engine observe a transport error while answering the Logout.
+/// One intentional collision interleaving: the acceptor completes its probe
+/// and sends the reset `Logon(141=Y)`, while the initiator starts its own
+/// probe before receiving that Logon. The two messages cross in flight: the
+/// acceptor closes with `reset_unconfirmed: true` on the unexpected
+/// `TestRequest`, and the initiator refuses the crossing reset `Logon`
+/// before resetting its own storage (`reset_unconfirmed: false`).
 #[tokio::test(flavor = "local", start_paused = true)]
 async fn an_initiator_collision_can_end_with_an_unconfirmed_reset_failure() {
     let mut pair = reset_pair();
@@ -500,23 +448,10 @@ async fn an_initiator_collision_can_end_with_an_unconfirmed_reset_failure() {
     assert_eq!(logout_b.msg_seq_num(), 2);
     assert_matches!(logout_b.try_as_admin(), Some(AdminBase::Logout(l)) if l.text.as_deref() == Some(fix_str!("Unexpected TestRequest(1) during sequence number reset")));
     ini.send(&logon_b).await;
-    let ack_a = ini.read().await;
-    assert_eq!(ack_a.msg_seq_num(), 1);
-    assert_matches!(ack_a.try_as_admin(), Some(AdminBase::Logon(l)) if l.reset_seq_num_flag == Some(true));
-    assert_eq!(ack_a.sender_comp_id(), logon_b.target_comp_id());
-    assert_eq!(ack_a.target_comp_id(), logon_b.sender_comp_id());
-    assert_snapshot_counts(&pair.ini_storage, 2, 2);
-    ini.send(&logout_b).await;
-    let logout_ack_a = ini.read().await;
-    assert_eq!(logout_ack_a.msg_seq_num(), 2);
-    assert_matches!(logout_ack_a.try_as_admin(), Some(AdminBase::Logout(_)));
+    let logout_a = ini.read().await;
+    assert_eq!(logout_a.msg_seq_num(), 4);
+    assert_matches!(logout_a.try_as_admin(), Some(AdminBase::Logout(l)) if l.text.as_deref() == Some(fix_str!("Simultaneous sequence number reset is not supported")));
     expect_admin(&mut pair.ini_events, MsgTypeBase::TestRequest).await;
-    let ack_callback = expect_admin(&mut pair.ini_events, MsgTypeBase::Logon).await;
-    assert_eq!(
-        serialize_message(&ack_callback),
-        serialize_message(&logon_b)
-    );
-    expect_admin(&mut pair.ini_events, MsgTypeBase::Logout).await;
     expect_admin(&mut pair.acc_events, MsgTypeBase::Heartbeat).await;
     assert_matches!(
         recv_event(&mut pair.acc_events).await,
@@ -529,15 +464,13 @@ async fn an_initiator_collision_can_end_with_an_unconfirmed_reset_failure() {
             }
         )
     );
-    assert!(!ini_task.is_finished());
-    ini.close_input().await;
     assert_matches!(
         recv_event(&mut pair.ini_events).await,
         TestEvent::SessionEnd(
             _,
             SessionEndSnapshot {
-                context: EndContext::RemoteLogout,
-                termination: TerminationSnapshot::PeerClose,
+                context: EndContext::Closing(SessionEndReason::InvalidLogonState),
+                termination: TerminationSnapshot::LocalClose,
                 reset_unconfirmed: false
             }
         )
@@ -547,22 +480,24 @@ async fn an_initiator_collision_can_end_with_an_unconfirmed_reset_failure() {
     acc.assert_closed_without_output().await;
     ini.assert_closed_without_output().await;
     assert_snapshot_counts(&pair.acc_storage, 3, 1);
-    assert_snapshot_counts(&pair.ini_storage, 3, 3);
-    for (snapshot, first, second) in [
-        (&pair.acc_storage, &logon_b, &logout_b),
-        (&pair.ini_storage, &ack_a, &logout_ack_a),
-    ] {
-        let state = snapshot.borrow();
-        assert_eq!(state.messages.len(), 2);
-        assert_eq!(
-            state.messages[&NonZeroSeqNum::new(1).unwrap()],
-            serialize_message(first)
-        );
-        assert_eq!(
-            state.messages[&NonZeroSeqNum::new(2).unwrap()],
-            serialize_message(second)
-        );
-    }
+    assert_snapshot_counts(&pair.ini_storage, 5, 3);
+    let acc_state = pair.acc_storage.borrow();
+    assert_eq!(acc_state.messages.len(), 2);
+    assert_eq!(
+        acc_state.messages[&NonZeroSeqNum::new(1).unwrap()],
+        serialize_message(&logon_b)
+    );
+    assert_eq!(
+        acc_state.messages[&NonZeroSeqNum::new(2).unwrap()],
+        serialize_message(&logout_b)
+    );
+    drop(acc_state);
+    let ini_state = pair.ini_storage.borrow();
+    assert_eq!(
+        ini_state.messages[&NonZeroSeqNum::new(4).unwrap()],
+        serialize_message(&logout_a)
+    );
+    drop(ini_state);
     assert!(pair.acc_events.try_recv().is_err());
     assert!(pair.ini_events.try_recv().is_err());
 }
@@ -869,7 +804,7 @@ async fn a_peer_without_matching_probe_ids_cannot_finish_a_reset() {
     time::advance(Duration::from_secs(30)).await;
     let logout = peer.read().await;
     assert_eq!(logout.msg_seq_num(), 3);
-    assert_matches!(logout.try_as_admin(), Some(AdminBase::Logout(l)) if l.text.as_deref() == Some(fix_str!("Sequence number reset not acknowledged")));
+    assert_matches!(logout.try_as_admin(), Some(AdminBase::Logout(l)) if l.text.as_deref() == Some(fix_str!("Sequence number reset preparation timed out (no response to TestRequest)")));
     assert_matches!(
         recv_event(&mut events).await,
         TestEvent::SessionEnd(

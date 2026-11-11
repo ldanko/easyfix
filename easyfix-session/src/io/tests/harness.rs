@@ -45,9 +45,9 @@ pub(super) enum TestEvent {
 pub(super) struct TestHandler {
     pub(super) events_tx: mpsc::UnboundedSender<TestEvent>,
     /// When set, `on_app_msg_in` stages a message through the session's
-    /// `Sender` and *then* asks for a disconnecting Logout - the shape
-    /// `fix_service` uses to answer an anti-flooding penalty with a
-    /// BusinessMessageReject before closing.
+    /// `Sender` and *then* asks for a disconnecting Logout - for example,
+    /// answering a rate-limit violation with a BusinessMessageReject before
+    /// closing.
     pub(super) send_then_logout: bool,
     /// When set, `on_app_msg_in` rejects with no `Text(58)` - the
     /// diagnostic is optional on `Reject<3>` (FIX Transport 5.5).

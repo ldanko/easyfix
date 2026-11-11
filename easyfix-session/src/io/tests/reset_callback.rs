@@ -290,7 +290,7 @@ async fn reset_probe_callback_finishes_before_the_new_ack_budget_is_checked(
 #[rstest]
 #[tokio::test(flavor = "local", start_paused = true)]
 async fn reset_probe_callback_outcomes_precede_the_expired_preparation_budget(
-    #[values(0, 1, 2, 3, 4)] outcome: u8,
+    #[values(0, 1, 2, 3)] outcome: u8,
 ) {
     let mut settings = test_helpers::default_session_settings();
     settings.heartbeat_interval = None;
@@ -309,24 +309,8 @@ async fn reset_probe_callback_outcomes_precede_the_expired_preparation_budget(
         .await
         .unwrap();
     let id = peer.probe().await;
-    let stale = outcome == 4;
-    if stale {
-        peer.send(&test_helpers::resend_request(2, 1, 2)).await;
-        let gap = peer.read().await;
-        assert_eq!(gap.msg_seq_num(), 1);
-        assert_eq!(gap.poss_dup_flag(), Some(true));
-        assert_matches!(gap.try_as_admin(), Some(AdminBase::SequenceReset(s)) if s.new_seq_no == 3 && s.gap_fill_flag == Some(true));
-        assert_matches!(
-            peer.events.recv().await.unwrap(),
-            TestEvent::AdminMsgIn(MsgTypeBase::ResendRequest)
-        );
-    }
     time::advance(Duration::from_secs(29)).await;
-    peer.send(&test_helpers::heartbeat(
-        if stale { 3 } else { 2 },
-        Some(id),
-    ))
-    .await;
+    peer.send(&test_helpers::heartbeat(2, Some(id))).await;
     entered_rx.recv().await.unwrap();
     time::advance(Duration::from_secs(2)).await;
     let action = match outcome {
@@ -336,12 +320,11 @@ async fn reset_probe_callback_outcomes_precede_the_expired_preparation_budget(
             text: Some(Cow::Borrowed(fix_str!("Application logout"))),
             disconnect: outcome == 1,
         },
-        3 => InputAction::Reject {
+        _ => InputAction::Reject {
             reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
             tag: None,
             text: Some(Cow::Borrowed(fix_str!("Application reject"))),
         },
-        _ => InputAction::Accept,
     };
     release.send(action).unwrap();
     assert_matches!(
@@ -356,7 +339,7 @@ async fn reset_probe_callback_outcomes_precede_the_expired_preparation_budget(
     if outcome != 0 {
         let logout = peer.read().await;
         assert_eq!(logout.msg_seq_num(), if outcome == 3 { 4 } else { 3 });
-        assert_matches!(logout.try_as_admin(), Some(AdminBase::Logout(l)) if l.text.as_deref() == Some(if outcome < 3 { fix_str!("Application logout") } else { fix_str!("Sequence number reset not acknowledged") }));
+        assert_matches!(logout.try_as_admin(), Some(AdminBase::Logout(l)) if l.text.as_deref() == Some(if outcome < 3 { fix_str!("Application logout") } else { fix_str!("Sequence number reset preparation timed out (no response to TestRequest)") }));
     }
     if outcome == 2 {
         assert!(!peer.task.is_finished());
@@ -395,7 +378,7 @@ async fn reset_probe_callback_outcomes_precede_the_expired_preparation_budget(
     );
     assert_eq!(
         storage.next_target_msg_seq_num().get(),
-        if outcome == 2 || stale { 4 } else { 3 }
+        if outcome == 2 { 4 } else { 3 }
     );
     for seq in [1, 2] {
         assert!(storage.fetch(nz_seq(seq), nz_seq(seq)).await.is_ok());

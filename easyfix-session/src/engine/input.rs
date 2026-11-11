@@ -46,12 +46,15 @@ impl<M: SessionMessage> SessionEngine<M> {
         _reject: RejectBase<'_>,
         storage: &mut S,
     ) -> Option<ValidationResult> {
-        // A Reject during gap recovery must not trigger another resend cycle.
+        // A Reject during gap recovery must not trigger another resend cycle,
+        // but during ResetProbe a too-high Reject means a gap opened and
+        // aborts preparation.
+        let check_too_high = self.state.logon_state == LogonState::ResetProbe;
         self.validate(
             header,
             MsgTypeBase::Reject.into(),
             storage,
-            false,
+            check_too_high,
             true,
             false,
         )
@@ -285,14 +288,12 @@ impl<M: SessionMessage> SessionEngine<M> {
             // rejected acknowledgement cannot complete the exchange, so end
             // it now without reporting an unconfirmed reset or waiting for
             // another Logon.
-            if !matches!(self.state.logon_state, LogonState::LogoutSent { .. }) {
-                self.push_logout(
-                    None,
-                    Some(Cow::Borrowed(fix_str!(
-                        "Reset Logon acknowledgement rejected by application"
-                    ))),
-                );
-            }
+            self.push_logout(
+                None,
+                Some(Cow::Borrowed(fix_str!(
+                    "Reset Logon acknowledgement rejected by application"
+                ))),
+            );
             self.begin_disconnect(SessionEndReason::ApplicationForcedDisconnect);
         }
         Ok(result)
@@ -384,8 +385,7 @@ impl<M: SessionMessage> SessionEngine<M> {
                     self.consume_seq_num(ref_msg_type, ref_seq_num, storage)?;
                 }
                 if disconnect {
-                    self.push_logout(session_status, text);
-                    self.begin_disconnect(SessionEndReason::ApplicationForcedDisconnect);
+                    self.disconnect_with_logout(session_status, text);
                 } else {
                     self.send_logout(session_status, text);
                 }
@@ -479,7 +479,8 @@ impl<M: SessionMessage> SessionEngine<M> {
                         && (msg_type_field.is_none()
                             || *reason == SessionRejectReasonBase::InvalidMsgType);
                     // A decode failure does not waive the logon-state gate:
-                    // disallowed traffic gets the state verdict, not a Reject.
+                    // disallowed traffic gets the state verdict, not a Reject
+                    // or a ResetProbe abort.
                     if !reject_unknown_type
                         && let Err(verdict) = self.check_failed_decode_logon_state(msg_type_field)
                     {
@@ -490,6 +491,19 @@ impl<M: SessionMessage> SessionEngine<M> {
                             );
                         }
                         self.begin_disconnect(SessionEndReason::InvalidLogonState);
+                        return Ok(InputResult::Handled);
+                    }
+                    // In ResetProbe, a header-less decode error carrying a gap
+                    // or a recovery message type aborts preparation before
+                    // sending Reject.
+                    if self.state.logon_state == LogonState::ResetProbe
+                        && (*seq_num > storage.next_target_msg_seq_num().get()
+                            || msg_type_field == Some(MsgTypeBase::ResendRequest.into())
+                            || msg_type_field == Some(MsgTypeBase::SequenceReset.into()))
+                    {
+                        self.abort_reset_preparation(fix_str!(
+                            "Sequence number reset preparation aborted by recovery"
+                        ));
                         return Ok(InputResult::Handled);
                     }
                 }
@@ -508,8 +522,9 @@ impl<M: SessionMessage> SessionEngine<M> {
                     self.advance_target(storage)?;
                 }
                 // Invalid Logon during establishment: Reject, then Logout
-                // naming the error and disconnect (Test Cases Scenario 1S(d)).
-                // A failed response to our reset is terminal as well.
+                // naming the error and disconnect (Test Cases Scenarios
+                // 1S(d), 1B(d)). A failed response to our reset is terminal
+                // as well.
                 if self.state.local_reset_unconfirmed
                     || (msg_type_field == Some(MsgTypeBase::Logon.into())
                         && matches!(
@@ -528,7 +543,8 @@ impl<M: SessionMessage> SessionEngine<M> {
 
     /// Validate a recovered header before responding to its body error.
     /// `None` permits the body-level Reject; `Some` replaces it with the
-    /// header verdict (FIX Session Layer 4.8.1/4.8.2; Scenario 2(b)/(c)/(e)).
+    /// header verdict (FIX Session Layer 4.8.1/4.8.2; Scenario 2(b)/(c)/(e)),
+    /// or aborts `ResetProbe` on a malformed `ResendRequest`/`SequenceReset`.
     fn validate_failed_decode_header<S: MessagesStorage>(
         &mut self,
         header: &HeaderBase<'_>,
@@ -540,6 +556,7 @@ impl<M: SessionMessage> SessionEngine<M> {
         // the caller escalates a broken Logon before establishment) and
         // SequenceReset skips both (Reset mode ignores its own MsgSeqNum,
         // 4.8.8, and the GapFillFlag is unknowable from a broken body).
+        let in_reset_probe = self.state.logon_state == LogonState::ResetProbe;
         let (check_too_high, check_too_low) = if msg_type == MsgTypeBase::Logon {
             (false, !self.state.local_reset_unconfirmed)
         } else if msg_type == MsgTypeBase::SequenceReset
@@ -570,6 +587,15 @@ impl<M: SessionMessage> SessionEngine<M> {
             )?),
             Some(ValidationResult::Handled) => Some(HandlerResult::Handled),
             Some(ValidationResult::Enqueue) => Some(HandlerResult::Enqueue),
+            None if in_reset_probe
+                && (msg_type == MsgTypeBase::ResendRequest
+                    || msg_type == MsgTypeBase::SequenceReset) =>
+            {
+                self.abort_reset_preparation(fix_str!(
+                    "Sequence number reset preparation aborted by recovery"
+                ));
+                Some(HandlerResult::Handled)
+            }
             None => None,
         })
     }

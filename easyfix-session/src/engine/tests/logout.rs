@@ -5,6 +5,7 @@ use easyfix_core::{
     basic_types::{FixStr, FixString},
     fix_str,
     message::SessionMessage,
+    serializer::SerializeError,
 };
 use easyfix_test_messages::Message;
 use rstest::rstest;
@@ -13,8 +14,8 @@ use tokio::time::{Duration, advance};
 use super::{resend_support::assert_resend_request, support::assert_msg_type};
 use crate::{
     application::{EndContext, SessionEndReason, Termination, TimeoutKind},
-    engine::InputResult,
-    io::ControlMsg,
+    engine::{InputResult, LogonState},
+    initiator::SessionStart,
     messages_storage::MessagesStorage,
     test_helpers,
     test_helpers::{EngineBuilder, accept_input, as_admin, drain_all_admin, take_admin},
@@ -132,11 +133,7 @@ fn on_control_logout_while_awaiting_peer_close_is_ignored() {
     accept_input(&mut engine, test_helpers::logout(1), &mut storage);
     drain_all_admin(&mut engine);
 
-    engine.on_control(ControlMsg::Logout {
-        disconnect: false,
-        session_status: None,
-        text: None,
-    });
+    engine.on_control_logout(None, None, false);
 
     assert!(engine.take_admin_output().is_none());
     assert!(engine.awaiting_peer_close().is_some());
@@ -220,11 +217,7 @@ fn logout_deadline_is_unarmed_when_the_budget_overflows_the_clock() {
         .logged_on()
         .auto_disconnect_after_no_logout(Duration::MAX)
         .build();
-    engine.on_control(ControlMsg::Logout {
-        disconnect: false,
-        session_status: None,
-        text: None,
-    });
+    engine.on_control_logout(None, None, false);
     // The Logout went out, so the engine is in the state that arms the
     // deadline whenever the budget is representable.
     assert_msg_type(&take_admin(&mut engine), MsgTypeBase::Logout);
@@ -248,11 +241,11 @@ async fn on_control_logout_arms_deadline_only_after_write() {
     let (mut engine, _store) = EngineBuilder::new().logged_on().build();
     assert!(engine.logout_deadline().is_none());
 
-    engine.on_control(ControlMsg::Logout {
-        disconnect: false,
-        session_status: Some(SessionStatusBase::SessionLogoutComplete.into()),
-        text: Some(Cow::Borrowed(fix_str!("Shutting down"))),
-    });
+    engine.on_control_logout(
+        Some(SessionStatusBase::SessionLogoutComplete.into()),
+        Some(Cow::Borrowed(fix_str!("Shutting down"))),
+        false,
+    );
 
     // Logout in admin_output
     let msg = take_admin(&mut engine);
@@ -275,7 +268,7 @@ fn on_control_disconnect_sets_disconnect_no_messages() {
     let (mut engine, _store) = EngineBuilder::new().logged_on().build();
     assert!(!engine.should_disconnect());
 
-    engine.on_control(ControlMsg::Disconnect);
+    engine.on_control_disconnect();
 
     assert_eq!(
         engine.session_end().map(|end| end.context),
@@ -284,4 +277,90 @@ fn on_control_disconnect_sets_disconnect_no_messages() {
         ))
     );
     assert!(engine.take_admin_output().is_none());
+    assert!(!engine.drains_app_sends_before_disconnect());
+}
+
+#[rstest]
+fn accepts_app_sends_is_disabled_after_send_logout_from_any_state(
+    #[values(
+        LogonState::Idle,
+        LogonState::LogonSent,
+        LogonState::Established,
+        LogonState::ResetProbe
+    )]
+    state: LogonState,
+) {
+    let builder = EngineBuilder::new();
+    let (mut engine, mut storage) =
+        if matches!(state, LogonState::Established | LogonState::ResetProbe) {
+            builder.logged_on().build()
+        } else {
+            builder.build()
+        };
+    match state {
+        LogonState::LogonSent => {
+            engine
+                .send_logon_request(&mut storage, SessionStart::Resume)
+                .unwrap();
+            drain_all_admin(&mut engine);
+        }
+        LogonState::ResetProbe => {
+            engine.request_running_session_reset(true, &storage);
+            drain_all_admin(&mut engine);
+        }
+        _ => {}
+    }
+
+    engine.on_control_logout(None, None, false);
+    assert!(!engine.accepts_app_sends());
+    assert!(!engine.drains_app_sends_before_disconnect());
+}
+
+#[test]
+fn drains_app_sends_before_disconnect_only_for_fresh_established_logout() {
+    // Fresh disconnecting Logout in Established allows pre-Logout app drain.
+    let (mut engine, _store) = EngineBuilder::new().logged_on().build();
+    engine.on_control_logout(None, None, true);
+    assert!(engine.drains_app_sends_before_disconnect());
+
+    // Any subsequent transport / serialize failure clears the drain flag.
+    engine.end_logout_serialize_error(SerializeError::EmptyValue);
+    assert!(!engine.drains_app_sends_before_disconnect());
+    assert!(!engine.has_admin_output());
+
+    // Disconnecting Logout after already entering LogoutSent does not drain.
+    let (mut engine, _store) = EngineBuilder::new().logged_on().build();
+    engine.on_control_logout(None, None, false);
+    engine.on_control_logout(None, None, true);
+    assert!(!engine.drains_app_sends_before_disconnect());
+
+    // Pre-Logon disconnecting Logout does not drain.
+    let (mut engine, mut storage) = EngineBuilder::new().build();
+    engine
+        .send_logon_request(&mut storage, SessionStart::Resume)
+        .unwrap();
+    drain_all_admin(&mut engine);
+    engine.on_control_logout(None, None, true);
+    assert!(!engine.drains_app_sends_before_disconnect());
+
+    // HeartbeatTimeout does not drain.
+    let (mut engine, _store) = EngineBuilder::new().logged_on().build();
+    engine.on_input_timeout();
+    engine.on_input_timeout();
+    assert_eq!(
+        engine.session_end().map(|end| end.context),
+        Some(EndContext::Closing(SessionEndReason::HeartbeatTimeout))
+    );
+    assert!(!engine.drains_app_sends_before_disconnect());
+
+    // ResetPreparationAborted from Established does not drain.
+    let (mut engine, storage) = EngineBuilder::new().logged_on().build();
+    engine.request_running_session_reset(false, &storage);
+    assert_eq!(
+        engine.session_end().map(|end| end.context),
+        Some(EndContext::Closing(
+            SessionEndReason::ResetPreparationAborted
+        ))
+    );
+    assert!(!engine.drains_app_sends_before_disconnect());
 }

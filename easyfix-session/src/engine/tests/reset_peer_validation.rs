@@ -10,13 +10,11 @@ use rstest::rstest;
 
 use super::{
     reset_peer_support::{assert_reset_refused, reset_test_session},
-    reset_support::committed_reset_probe_id,
     support::assert_msg_type,
 };
 use crate::{
     application::{EndContext, SessionEndReason},
     engine::{InputResult, LogonState, SessionEngine},
-    io::ControlMsg,
     messages_storage::{InMemoryStorage, MessagesStorage},
     test_helpers,
     test_helpers::{accept_input, as_admin, nz_seq, take_admin},
@@ -25,13 +23,7 @@ use crate::{
 #[rstest]
 #[tokio::test]
 async fn peer_reset_with_invalid_tag_789_preserves_storage(
-    #[values(
-        LogonState::Idle,
-        LogonState::Established,
-        LogonState::ResetPending,
-        LogonState::ResetProbe
-    )]
-    state: LogonState,
+    #[values(LogonState::Idle, LogonState::Established)] state: LogonState,
     #[values(0, 2, 40)] next_expected: u32,
 ) {
     let (mut engine, mut storage, history) = peer_reset_test_session(state);
@@ -77,16 +69,8 @@ async fn peer_reset_with_invalid_tag_789_preserves_storage(
 
 #[rstest]
 #[tokio::test]
-async fn peer_reset_invalid_heartbeat_precedes_invalid_tag_789(
-    #[values(
-        LogonState::Established,
-        LogonState::ResetPending,
-        LogonState::ResetProbe
-    )]
-    state: LogonState,
-    #[values(-1, 20)] heartbeat: i64,
-) {
-    let (mut engine, mut storage, history) = peer_reset_test_session(state);
+async fn peer_reset_invalid_heartbeat_precedes_invalid_tag_789(#[values(-1, 20)] heartbeat: i64) {
+    let (mut engine, mut storage, history) = peer_reset_test_session(LogonState::Established);
     engine.session_settings.enable_next_expected_msg_seq_num = true;
     let msg = test_helpers::logon_with_options(
         1,
@@ -121,13 +105,7 @@ async fn peer_reset_invalid_heartbeat_precedes_invalid_tag_789(
 #[case::disabled_high(false, Some(40))]
 #[tokio::test]
 async fn peer_reset_tag_789_validation_preserves_accepted_forms(
-    #[values(
-        LogonState::Idle,
-        LogonState::Established,
-        LogonState::ResetPending,
-        LogonState::ResetProbe
-    )]
-    state: LogonState,
+    #[values(LogonState::Idle, LogonState::Established)] state: LogonState,
     #[case] enabled: bool,
     #[case] next_expected: Option<SeqNum>,
 ) {
@@ -150,8 +128,6 @@ async fn peer_reset_tag_789_validation_preserves_accepted_forms(
     assert_eq!(engine.state.logon_state, LogonState::Established);
     assert_eq!(engine.reset_phase(), None);
     assert!(engine.state.reset_probe_id.is_none());
-    assert!(engine.state.reset_barrier_ids.is_empty());
-    assert!(!engine.state.probe_stale);
     assert!(!engine.state.local_reset_unconfirmed);
     assert!(engine.pending_resends.is_empty());
     assert!(storage.fetch(nz_seq(1), nz_seq(1)).await.is_err());
@@ -281,15 +257,7 @@ async fn retransmitted_reset_logon_only_processes_sequence_numbers() {
 fn peer_reset_test_session(
     state: LogonState,
 ) -> (SessionEngine<Message>, InMemoryStorage, Vec<u8>) {
-    let (mut engine, mut storage, history) = reset_test_session(state != LogonState::Idle);
-    if matches!(state, LogonState::ResetPending | LogonState::ResetProbe) {
-        engine.on_control(ControlMsg::ResetRunningSession);
-        if state == LogonState::ResetProbe {
-            storage.set_next_sender_msg_seq_num(nz_seq(39)).unwrap();
-            engine.start_reset_probe();
-            let _ = committed_reset_probe_id(&mut engine, &mut storage);
-        }
-    }
+    let (engine, storage, history) = reset_test_session(state != LogonState::Idle);
     assert_eq!(engine.state.logon_state, state);
     assert_eq!(storage.next_sender_msg_seq_num().get(), 40);
     (engine, storage, history)

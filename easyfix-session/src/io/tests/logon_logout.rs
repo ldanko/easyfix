@@ -12,6 +12,7 @@ use easyfix_core::{
     base_messages::{AdminBase, MsgTypeBase, SessionRejectReasonBase},
     deserializer::raw_message,
     message::{HeaderAccess, SessionMessage},
+    serializer::SerializeError,
 };
 use easyfix_test_messages::{Body, Message};
 use rstest::rstest;
@@ -29,9 +30,15 @@ use super::{
     wire::{build_peer_logon, logon_handshake, read_lone_message},
 };
 use crate::{
-    application::{EndContext, IoOperation, SessionEndReason, Termination, TimeoutKind},
+    application::{
+        EndContext, InputAction, IoOperation, SessionEnd, SessionEndReason, SessionHandler,
+        Termination, TimeoutKind,
+    },
     initiator::SessionStart,
-    io::{ControlMsg, InputStream, SessionOpening, session_loop},
+    io::{
+        ControlMsg, InputStream, SessionOpening, run_session_loop, sender::Sender, session_loop,
+    },
+    session_id::SessionId,
     test_helpers,
     test_helpers::{
         DEFAULT_MAX_MESSAGE_SIZE, SessionEndSnapshot, TerminationSnapshot, as_admin,
@@ -803,4 +810,329 @@ async fn refused_first_logon_ends_without_session_ready() {
         })
     );
     assert_matches!(events_rx.try_recv(), Err(TryRecvError::Disconnected));
+}
+
+/// After sending a local `Logout<5>`, application sends must be held back while
+/// awaiting the peer's reply (FIX Transport Section 5.7) and must NOT be
+/// drained onto the wire when the `Logout<5>` acknowledgement arrives (FIX
+/// Session Layer Test Cases Section 4.5.12 Scenario 13(a)).
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn app_sends_held_in_logout_sent_and_not_drained_on_logout_ack() {
+    let harness = build_harness();
+    let sender = harness.sender.clone();
+    let (server_io, mut client_io) = io::duplex(8192);
+    let (server_reader, server_writer) = io::split(server_io);
+    let (session_task, mut events_rx, control_tx) =
+        harness.spawn_acceptor(server_reader, server_writer, build_peer_logon(1, 30));
+
+    logon_handshake(&mut client_io, &mut events_rx).await;
+
+    control_tx
+        .send(ControlMsg::Logout {
+            session_status: None,
+            text: None,
+            disconnect: false,
+        })
+        .await
+        .unwrap();
+    let mut rbuf = Vec::new();
+    let logout = read_one_message(&mut client_io, &mut rbuf).await;
+    assert_eq!(SessionMessage::msg_type(&*logout), MsgTypeBase::Logout);
+
+    // Stage an app message while waiting for the peer's Logout ACK.
+    sender
+        .send(test_helpers::new_order_single_with_empty_header())
+        .unwrap();
+    task::yield_now().await;
+
+    // Peer answers with Logout ACK; Scenario 13(a) forbids sending anything
+    // further before closing.
+    client_io
+        .write_all(&test_helpers::logout_bytes(2))
+        .await
+        .unwrap();
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::Logout)
+    );
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::SessionEnd(SessionEndSnapshot {
+            context: EndContext::LocalLogout,
+            termination: TerminationSnapshot::LocalClose,
+            reset_unconfirmed: false
+        })
+    );
+    session_task.await.unwrap();
+
+    let mut trailing = Vec::new();
+    client_io.read_to_end(&mut trailing).await.unwrap();
+    assert!(
+        rbuf.is_empty() && trailing.is_empty(),
+        "no app message may be sent after local Logout or Logout ACK"
+    );
+}
+
+/// Requesting a non-disconnecting Logout before the peer acknowledges our
+/// opening `Logon<A>` must not open the application send gate ahead of an
+/// unacknowledged handshake (FIX Session Layer Section 4.3.10).
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn logout_before_logon_ack_does_not_send_staged_app_messages() {
+    let harness = build_harness();
+    let sender = harness.sender.clone();
+    let (server_io, mut client_io) = io::duplex(8192);
+    let (server_reader, server_writer) = io::split(server_io);
+    let (session_task, mut events_rx, control_tx) =
+        harness.spawn_initiator(server_reader, server_writer);
+
+    let mut rbuf = Vec::new();
+    let logon = read_one_message(&mut client_io, &mut rbuf).await;
+    assert_eq!(SessionMessage::msg_type(&*logon), MsgTypeBase::Logon);
+    assert_matches!(events_rx.recv().await.unwrap(), TestEvent::SessionReady);
+
+    // Stage an order while still in LogonSent, then request graceful Logout.
+    sender
+        .send(test_helpers::new_order_single_with_empty_header())
+        .unwrap();
+    control_tx
+        .send(ControlMsg::Logout {
+            session_status: None,
+            text: None,
+            disconnect: false,
+        })
+        .await
+        .unwrap();
+
+    let logout = read_one_message(&mut client_io, &mut rbuf).await;
+    assert_eq!(SessionMessage::msg_type(&*logout), MsgTypeBase::Logout);
+
+    client_io
+        .write_all(&test_helpers::logout_bytes(1))
+        .await
+        .unwrap();
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::Logout)
+    );
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::SessionEnd(SessionEndSnapshot {
+            context: EndContext::LocalLogout,
+            termination: TerminationSnapshot::LocalClose,
+            reset_unconfirmed: false
+        })
+    );
+    session_task.await.unwrap();
+
+    let mut trailing = Vec::new();
+    client_io.read_to_end(&mut trailing).await.unwrap();
+    assert!(
+        rbuf.is_empty() && trailing.is_empty(),
+        "pre-Logon staged app message must never hit the wire"
+    );
+}
+
+/// Cancelling a running-reset probe with a graceful `Logout<5>` must not
+/// release held application messages onto the wire after `Logout<5>`.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn reset_probe_cancelled_by_graceful_logout_does_not_send_held_app_messages() {
+    let harness = build_harness();
+    let sender = harness.sender.clone();
+    let (server_io, mut client_io) = io::duplex(8192);
+    let (server_reader, server_writer) = io::split(server_io);
+    let (session_task, mut events_rx, control_tx) =
+        harness.spawn_acceptor(server_reader, server_writer, build_peer_logon(1, 30));
+
+    logon_handshake(&mut client_io, &mut events_rx).await;
+
+    control_tx
+        .send(ControlMsg::ResetRunningSession)
+        .await
+        .unwrap();
+    let mut rbuf = Vec::new();
+    let probe = read_one_message(&mut client_io, &mut rbuf).await;
+    assert_eq!(SessionMessage::msg_type(&*probe), MsgTypeBase::TestRequest);
+
+    // Stage an order while ResetProbe holds app sends, then cancel with Logout.
+    sender
+        .send(test_helpers::new_order_single_with_empty_header())
+        .unwrap();
+    control_tx
+        .send(ControlMsg::Logout {
+            session_status: None,
+            text: None,
+            disconnect: false,
+        })
+        .await
+        .unwrap();
+
+    let logout = read_one_message(&mut client_io, &mut rbuf).await;
+    assert_eq!(SessionMessage::msg_type(&*logout), MsgTypeBase::Logout);
+    task::yield_now().await;
+
+    client_io
+        .write_all(&test_helpers::logout_bytes(2))
+        .await
+        .unwrap();
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::Logout)
+    );
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::SessionEnd(SessionEndSnapshot {
+            context: EndContext::LocalLogout,
+            termination: TerminationSnapshot::LocalClose,
+            reset_unconfirmed: false
+        })
+    );
+    session_task.await.unwrap();
+
+    let mut trailing = Vec::new();
+    client_io.read_to_end(&mut trailing).await.unwrap();
+    assert!(
+        rbuf.is_empty() && trailing.is_empty(),
+        "held app message must not be sent after cancelling ResetProbe with Logout"
+    );
+}
+
+/// Immediate disconnect paths (`ControlMsg::Disconnect`,
+/// `InputAction::Disconnect`, and `HeartbeatTimeout`) must not drain staged
+/// application messages onto the wire before closing.
+#[rstest]
+#[case::control_disconnect(0)]
+#[case::input_action_disconnect(1)]
+#[case::heartbeat_timeout(2)]
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn immediate_disconnect_paths_do_not_drain_staged_app_sends(#[case] mode: u8) {
+    if mode == 0 || mode == 2 {
+        let mut harness = build_harness();
+        harness.engine.set_logged_on();
+        if mode == 2 {
+            harness.engine.on_input_timeout();
+            // The first timeout's TestRequest was already sent before the
+            // grace deadline expired.
+            assert_eq!(
+                SessionMessage::msg_type(&*harness.engine.take_admin_output().unwrap()),
+                MsgTypeBase::TestRequest
+            );
+            harness.engine.on_input_timeout();
+            assert_eq!(
+                harness.engine.session_end().map(|end| end.context),
+                Some(EndContext::Closing(SessionEndReason::HeartbeatTimeout))
+            );
+        }
+        harness
+            .sender
+            .send(test_helpers::new_order_single_with_empty_header())
+            .unwrap();
+        if mode == 0 {
+            harness.control_tx.send(ControlMsg::Disconnect).await.unwrap();
+        }
+        let (server_io, mut client_io) = io::duplex(8192);
+        let (server_reader, mut server_writer) = io::split(server_io);
+        let mut input = InputStream::new(server_reader, test_helpers::DEFAULT_MAX_MESSAGE_SIZE);
+        run_session_loop(
+            &mut input,
+            &mut server_writer,
+            &mut harness.engine,
+            &mut harness.storage,
+            &mut harness.handler,
+            &mut harness.app_rx,
+            &mut harness.control_rx,
+        )
+        .await;
+        drop(input);
+        drop(server_writer);
+        let mut rbuf = Vec::new();
+        if mode == 2 {
+            let logout = read_one_message(&mut client_io, &mut rbuf).await;
+            assert_eq!(SessionMessage::msg_type(&*logout), MsgTypeBase::Logout);
+        }
+        let mut trailing = Vec::new();
+        client_io.read_to_end(&mut trailing).await.unwrap();
+        assert!(
+            rbuf.is_empty() && trailing.is_empty(),
+            "mode {mode}: staged app message must not be drained on immediate disconnect"
+        );
+        return;
+    }
+
+    struct StageOnInputDisconnectHandler {
+        sender: Option<Sender<Message>>,
+        end_tx: mpsc::UnboundedSender<SessionEndSnapshot>,
+    }
+
+    impl SessionHandler<Message> for StageOnInputDisconnectHandler {
+        fn on_output_error(&mut self, _: Box<Message>, _: &SerializeError) {}
+        async fn on_session_ready(&mut self, _: &SessionId, sender: Sender<Message>) {
+            self.sender = Some(sender);
+        }
+        async fn on_session_end(&mut self, _: &SessionId, end: SessionEnd) {
+            let _ = self.end_tx.send(SessionEndSnapshot::from(&end));
+        }
+        async fn on_app_msg_in(&mut self, _: Box<Message>) -> InputAction {
+            if let Some(sender) = &self.sender {
+                sender
+                    .send(test_helpers::new_order_single_with_empty_header())
+                    .unwrap();
+            }
+            InputAction::Disconnect
+        }
+    }
+
+    let mut settings = test_helpers::default_session_settings();
+    settings.heartbeat_interval = None;
+    let harness = build_harness_with_settings(settings);
+    let (end_tx, mut end_rx) = mpsc::unbounded_channel();
+    let handler = StageOnInputDisconnectHandler {
+        sender: None,
+        end_tx,
+    };
+    let (server_io, mut client_io) = io::duplex(8192);
+    let (server_reader, server_writer) = io::split(server_io);
+    let task = task::spawn_local(async move {
+        let mut storage = harness.storage;
+        session_loop(
+            SessionOpening::FirstMessage(Ok(build_peer_logon(1, 0))),
+            InputStream::new(server_reader, test_helpers::DEFAULT_MAX_MESSAGE_SIZE),
+            server_writer,
+            harness.engine,
+            &mut storage,
+            handler,
+            harness.sender,
+            harness.app_rx,
+            harness.control_rx,
+        )
+        .await;
+    });
+
+    let mut rbuf = Vec::new();
+    let ack = read_one_message(&mut client_io, &mut rbuf).await;
+    assert_eq!(SessionMessage::msg_type(&*ack), MsgTypeBase::Logon);
+
+    client_io
+        .write_all(&test_helpers::serialize_message(
+            &test_helpers::new_order_single(2),
+        ))
+        .await
+        .unwrap();
+
+    let end = end_rx.recv().await.unwrap();
+    task.await.unwrap();
+
+    assert_eq!(
+        end,
+        SessionEndSnapshot {
+            context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
+            termination: TerminationSnapshot::LocalClose,
+            reset_unconfirmed: false,
+        }
+    );
+    let mut trailing = Vec::new();
+    client_io.read_to_end(&mut trailing).await.unwrap();
+    assert!(
+        rbuf.is_empty() && trailing.is_empty(),
+        "InputAction::Disconnect must not drain staged app sends"
+    );
 }

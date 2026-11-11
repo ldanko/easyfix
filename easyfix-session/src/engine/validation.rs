@@ -234,21 +234,19 @@ impl<M: SessionMessage> SessionEngine<M> {
         reset_pending: bool,
     ) -> Result<(), VerifyError> {
         if self.state.local_reset_unconfirmed
-            && matches!(
-                self.state.logon_state,
-                LogonState::ResetSent | LogonState::LogoutSent { .. }
-            )
+            && self.state.logon_state == LogonState::ResetSent
             && msg_type != MsgTypeBase::Logon
             && msg_type != MsgTypeBase::Logout
         {
             return Err(VerifyError::UnexpectedMessageDuringReset { msg_type });
         }
         // No message type is exempt from the pre-logon gate below. In
-        // particular SequenceReset<4> is not: its "process without regard
-        // to MsgSeqNum" exemption (FIX Session Layer §4.8.8, Transport
-        // §4.5) suspends the *sequence* check, never the first-message
-        // rule. Letting it through in Idle would let an unauthenticated
-        // peer drive `set_next_target_msg_seq_num` on a persisted store.
+        // particular SequenceReset<4> is not: processing it "without regard
+        // to its MsgSeqNum(34)" (Test Cases Scenario 11; FIX Session Layer
+        // §4.8.8, Transport §4.5) suspends the *sequence* check, never the
+        // first-message rule. Letting it through in Idle would let an
+        // unauthenticated peer drive `set_next_target_msg_seq_num` on a
+        // persisted store.
         let allowed = match self.state.logon_state {
             // Pre-logon: only the initial Logon is permitted. FIX Session
             // Layer §4.3.1: "If the acceptor receives anything other than
@@ -258,38 +256,30 @@ impl<M: SessionMessage> SessionEngine<M> {
             // Scenario 2S.) `InvalidLogonState` is that silent
             // disconnect.
             LogonState::Idle => msg_type == MsgTypeBase::Logon,
-            // Initiator awaiting response: peer's Logon response, plus
-            // an early Logout from the peer. App / heartbeat traffic is
-            // not allowed before the Established transition - Test Cases
-            // §4.3.1 Scenario 1B(e) puts every non-Logon on the
+            // Awaiting peer's Logon acknowledgement: only Logon and Logout are
+            // permitted before Established. On initial Logon (`LogonSent`),
+            // Test Cases §4.3.1 Scenario 1B(e) puts non-Logon traffic on the
             // disconnect path (Reject and Logout are optional there, so
-            // disconnecting silently conforms).
-            LogonState::LogonSent => {
+            // disconnecting silently conforms). On a running reset
+            // (`ResetSent`, either role per §4.4.2), non-Logon/non-Logout
+            // traffic while `local_reset_unconfirmed` is already intercepted
+            // above with `UnexpectedMessageDuringReset` (sending Logout).
+            LogonState::LogonSent | LogonState::ResetSent => {
                 msg_type == MsgTypeBase::Logon || msg_type == MsgTypeBase::Logout
             }
-            // Established: anything except a spurious second Logon
-            // without ResetSeqNumFlag=Y.
-            LogonState::Established | LogonState::ResetPending | LogonState::ResetProbe => {
+            // Established / ResetProbe: anything except a spurious second
+            // Logon without ResetSeqNumFlag=Y. A crossing reset Logon(141=Y)
+            // during ResetProbe is refused by `check_peer_reset` with Logout.
+            LogonState::Established | LogonState::ResetProbe => {
                 msg_type != MsgTypeBase::Logon || reset_pending
             }
-            LogonState::ResetSent => {
-                if self.state.local_reset_unconfirmed {
-                    msg_type == MsgTypeBase::Logon || msg_type == MsgTypeBase::Logout
-                } else {
-                    msg_type != MsgTypeBase::Logon
-                }
-            }
-            // Logout in flight: keep accepting the messages already on the
-            // wire - heartbeats, app messages, the peer's Logout response,
-            // and the ResendRequest plus retransmissions FIX Session Layer
-            // §4.6.3 expects before that response. A Logon is not in-flight
-            // traffic: FIX Transport §8.7 leaves Logout Pending only by
-            // disconnecting or by the peer's Logout acknowledgement, never
-            // back into an active session. Only an outstanding reset ACK is
-            // admitted, and processing it must preserve the Logout deadline.
-            LogonState::LogoutSent { .. } => {
-                msg_type != MsgTypeBase::Logon || self.state.local_reset_unconfirmed
-            }
+            // Logout in flight: keep accepting messages already on the wire -
+            // heartbeats, app messages, the peer's Logout response, and any
+            // ResendRequest or resend response expected before disconnect
+            // (FIX Session Layer §4.10 row 16, §4.10.2). A Logon is never
+            // admitted: §4.10.2 leaves Logout Pending only through resend
+            // handling or disconnect, never back into an active session.
+            LogonState::LogoutSent { .. } => msg_type != MsgTypeBase::Logon,
             // The exchange is complete once our acknowledgement is out
             // (FIX Session Layer §4.6); the IO loop reads nothing more, so
             // this arm only keeps the match total.
@@ -320,7 +310,10 @@ impl<M: SessionMessage> SessionEngine<M> {
             Some(msg_type) => self.check_logon_state(msg_type, false),
             None if matches!(
                 self.state.logon_state,
-                LogonState::Idle | LogonState::LogonSent | LogonState::LogoutAcknowledged { .. }
+                LogonState::Idle
+                    | LogonState::LogonSent
+                    | LogonState::ResetSent
+                    | LogonState::LogoutAcknowledged { .. }
             ) =>
             {
                 Err(VerifyError::InvalidLogonState)
@@ -411,7 +404,16 @@ impl<M: SessionMessage> SessionEngine<M> {
             .err()?;
 
         Some(match error {
-            VerifyError::TooHigh => ValidationResult::Enqueue,
+            VerifyError::TooHigh => {
+                if self.state.logon_state == LogonState::ResetProbe {
+                    self.abort_reset_preparation(fix_str!(
+                        "Sequence number reset preparation aborted by sequence gap"
+                    ));
+                    ValidationResult::Handled
+                } else {
+                    ValidationResult::Enqueue
+                }
+            }
 
             VerifyError::Duplicate => ValidationResult::Handled,
 
@@ -471,6 +473,13 @@ impl<M: SessionMessage> SessionEngine<M> {
             return Some(result);
         }
 
+        if self.state.logon_state == LogonState::ResetProbe {
+            self.abort_reset_preparation(fix_str!(
+                "Sequence number reset preparation aborted by SequenceReset"
+            ));
+            return Some(ValidationResult::Handled);
+        }
+
         // A GapFill reaches this check in sequence. Equality is invalid
         // there (Test Cases Scenario 10(e)), but a Reset with the same
         // NewSeqNo is accepted (Scenario 11(b)). Neither refusal consumes
@@ -502,8 +511,18 @@ impl<M: SessionMessage> SessionEngine<M> {
         storage: &mut S,
     ) -> Option<ValidationResult> {
         const MSG_TYPE: MsgTypeField = MsgTypeBase::ResendRequest.raw_value();
-        if let Some(result) = self.validate(header, MSG_TYPE, storage, false, true, false) {
+        let check_too_high = self.state.logon_state == LogonState::ResetProbe;
+        if let Some(result) =
+            self.validate(header, MSG_TYPE, storage, check_too_high, true, false)
+        {
             return Some(result);
+        }
+
+        if self.state.logon_state == LogonState::ResetProbe {
+            self.abort_reset_preparation(fix_str!(
+                "Sequence number reset preparation aborted by ResendRequest"
+            ));
+            return Some(ValidationResult::Handled);
         }
 
         let begin_seq_no = resend_request.begin_seq_no;
@@ -567,6 +586,7 @@ impl<M: SessionMessage> SessionEngine<M> {
             | ValidationError::UnsolicitedReset
             | ValidationError::ResetNotAllowedOnConnect
             | ValidationError::ResetNotAllowedInSession
+            | ValidationError::SimultaneousReset
             | ValidationError::UnsupportedEncryptMethod
             | ValidationError::InvalidHeartBtInt
             | ValidationError::HeartBtIntMismatch { .. }

@@ -183,7 +183,7 @@ impl ResetTimeout {
     ) -> bool {
         let phase = engine.reset_phase();
         let budget = match (self.phase, phase) {
-            (None, Some(ResetPhase::Pending | ResetPhase::Probe)) => {
+            (None, Some(ResetPhase::Probe)) => {
                 Some(engine.session_settings().running_session_reset_timeout)
             }
             (previous, Some(ResetPhase::Sent)) if previous != Some(ResetPhase::Sent) => Some(
@@ -201,7 +201,7 @@ impl ResetTimeout {
             self.deadline = None;
         }
         // Record even an unrepresentable deadline, so later work cannot
-        // re-arm the same phase. Pending/Probe share the original budget.
+        // re-arm the same phase.
         self.phase = phase;
         self.at.is_some_and(|at| time.now() >= at)
     }

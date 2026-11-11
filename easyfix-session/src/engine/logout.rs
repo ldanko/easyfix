@@ -14,7 +14,7 @@ use super::{
     FatalError, HandlerResult, LogonState, SessionEngine, ValidationResult, output::text_field,
 };
 use crate::{
-    application::{Termination, TimeoutKind},
+    application::{SessionEndReason, Termination, TimeoutKind},
     messages_storage::MessagesStorage,
 };
 
@@ -58,6 +58,11 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// [`LogonState::LogoutSent`] without arming its deadline - for a Logout
     /// the session then waits to have answered. A farewell on a connection
     /// that ends in this same iteration is [`Self::push_logout`] instead.
+    ///
+    /// While a local sequence-number reset awaits confirmation, a local Logout
+    /// never enters `LogoutSent`: it sends the farewell Logout and closes the
+    /// connection immediately with `reset_unconfirmed = true`.
+    ///
     /// The shared `push_logout` gate suppresses repeats in both ending states;
     /// suppression preserves the state and original `sent_at`.
     pub(super) fn send_logout(
@@ -65,6 +70,11 @@ impl<M: SessionMessage> SessionEngine<M> {
         session_status: Option<SessionStatusField>,
         text: Option<Cow<'static, FixStr>>,
     ) {
+        if self.state.local_reset_unconfirmed {
+            self.push_logout(session_status, text);
+            self.begin_disconnect(SessionEndReason::ApplicationForcedDisconnect);
+            return;
+        }
         if self.push_logout(session_status, text) {
             self.state.reset_probe_id = None;
             self.state.logon_state = LogonState::LogoutSent { sent_at: None };
@@ -85,11 +95,9 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// Returns false once a Logout has been sent or acknowledged, without
     /// adding a message or changing the first Logout's deadline.
     //
-    // The state is not a cosmetic difference. `LogoutSent` makes
-    // `accepts_app_sends()` true unless a reset is unconfirmed. Entering it
-    // from an ordinary `LogonSent` would put an application message on the
-    // wire ahead of a `Logon<A>` that was never
-    // acknowledged (Session Layer §4.3.10).
+    // The state is not a cosmetic difference: entering `LogoutSent` from an
+    // ordinary `LogonSent` would mark a half-open handshake as logged on and
+    // start a Logout response wait where the connection is ending immediately.
     pub(super) fn push_logout(
         &mut self,
         session_status: Option<SessionStatusField>,

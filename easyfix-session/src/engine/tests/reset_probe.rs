@@ -6,14 +6,13 @@ use rstest::rstest;
 use super::{
     reset_peer_support::reset_test_session,
     reset_support::{
-        commit_reset_admin, committed_reset_probe_id, reset_ack, running_reset_probe,
+        commit_reset_admin, reset_waiting_engine_with_origin, running_reset_probe,
         running_reset_sent_engine,
     },
 };
 use crate::{
     application::{EndContext, SessionEndReason, Termination, TimeoutKind},
     engine::{LogonState, PendingOutput, ResetPhase},
-    io::ControlMsg,
     messages_storage::MessagesStorage,
     test_helpers,
     test_helpers::{EngineBuilder, accept_input, as_admin, nz_seq, serialize_message, take_admin},
@@ -89,14 +88,14 @@ async fn running_reset_probe_resets_and_commits_before_the_ack() {
 
 #[rstest]
 #[tokio::test]
-async fn running_reset_requires_matching_probe_ids_and_reprobes_after_stale_work(
+async fn running_reset_requires_matching_probe_id_regardless_of_verify_setting(
     #[values(false, true)] verify: bool,
 ) {
     let (mut engine, mut storage) = EngineBuilder::new()
         .logged_on()
         .verify_test_request_id(verify)
         .build();
-    let first = running_reset_probe(&mut engine, &mut storage);
+    let probe_id = running_reset_probe(&mut engine, &mut storage);
     let history = storage.fetch(nz_seq(1), nz_seq(1)).await.unwrap().to_vec();
     for (seq, id) in [(1, None), (2, Some(fix_str!("WRONG")))] {
         accept_input(
@@ -108,67 +107,19 @@ async fn running_reset_requires_matching_probe_ids_and_reprobes_after_stale_work
         assert_eq!(storage.next_sender_msg_seq_num().get(), 2);
         assert_eq!(storage.next_target_msg_seq_num().get(), seq + 1);
         assert!(!engine.has_admin_output());
+        assert_eq!(
+            storage.fetch(nz_seq(1), nz_seq(1)).await.unwrap(),
+            history.as_slice()
+        );
     }
-    engine.mark_probe_stale();
     accept_input(
         &mut engine,
-        test_helpers::heartbeat(3, Some(first.clone())),
-        &mut storage,
-    );
-    assert_eq!(engine.reset_phase(), Some(ResetPhase::Pending));
-    assert_eq!(storage.next_target_msg_seq_num().get(), 4);
-    assert!(!engine.state.local_reset_unconfirmed);
-    assert!(engine.state.reset_probe_id.is_none());
-    assert!(!engine.state.probe_stale);
-    assert!(!engine.has_admin_output());
-    assert!(engine.reset_ready(true, &storage));
-    assert_eq!(
-        storage.fetch(nz_seq(1), nz_seq(1)).await.unwrap(),
-        history.as_slice()
-    );
-    engine.start_reset_probe();
-    let second = committed_reset_probe_id(&mut engine, &mut storage);
-    assert_ne!(first, second);
-    accept_input(
-        &mut engine,
-        test_helpers::heartbeat(4, Some(second)),
+        test_helpers::heartbeat(3, Some(probe_id)),
         &mut storage,
     );
     assert_eq!(engine.reset_phase(), Some(ResetPhase::Sent));
-}
-
-#[test]
-fn running_reset_barrier_preserves_keep_alive_ids_independently_of_verification() {
-    let (mut engine, mut storage) = EngineBuilder::new()
-        .logged_on()
-        .verify_test_request_id(false)
-        .build();
-    engine.on_input_timeout();
-    let _ = commit_reset_admin(&mut engine, &mut storage);
-    let ids = engine.state.grace_period_test_req_ids.clone();
-    let id = ids.iter().next().unwrap().clone();
-    engine.on_control(ControlMsg::ResetRunningSession);
-    assert_eq!(engine.state.reset_barrier_ids, ids);
-    assert!(!engine.has_admin_output());
-    assert!(!engine.reset_ready(true, &storage));
-    for (seq, answer) in [(1, None), (2, Some(fix_str!("WRONG")))] {
-        accept_input(
-            &mut engine,
-            test_helpers::heartbeat(seq, answer.map(ToOwned::to_owned)),
-            &mut storage,
-        );
-        assert_eq!(engine.state.reset_barrier_ids, ids);
-        assert!(engine.state.grace_period_test_req_ids.is_empty());
-        assert!(!engine.reset_ready(true, &storage));
-    }
-    accept_input(
-        &mut engine,
-        test_helpers::heartbeat(3, Some(id)),
-        &mut storage,
-    );
-    assert!(engine.state.reset_barrier_ids.is_empty());
-    assert!(!engine.reset_ready(false, &storage));
-    assert!(engine.reset_ready(true, &storage));
+    assert_eq!(storage.next_sender_msg_seq_num().get(), 1);
+    assert_eq!(storage.next_target_msg_seq_num().get(), 1);
 }
 
 #[tokio::test]
@@ -202,53 +153,40 @@ async fn running_reset_probe_answer_at_the_ceiling_does_not_reset() {
     assert!(!engine.has_admin_output());
 }
 
-#[test]
-fn running_reset_logout_holds_sends_until_the_ack_and_keeps_its_deadline() {
-    let (mut engine, mut storage) = running_reset_sent_engine();
-    engine.on_control(ControlMsg::Logout {
-        disconnect: false,
-        session_status: None,
-        text: None,
-    });
-    let _ = commit_reset_admin(&mut engine, &mut storage);
-    engine.mark_logout_written();
-    let deadline = engine.logout_deadline();
-    assert!(deadline.is_some());
+#[rstest]
+fn local_logout_during_unconfirmed_reset_disconnects_immediately(
+    #[values(false, true)] running: bool,
+) {
+    let (mut engine, mut storage) = reset_waiting_engine_with_origin(running);
+    let before = engine.state.logon_state;
+    engine.on_control_logout(None, None, false);
+    assert!(engine.should_disconnect());
+    assert_eq!(engine.state.logon_state, before);
+    assert!(engine.logout_deadline().is_none());
     assert!(!engine.accepts_app_sends());
-    engine.on_input_timeout();
-    engine.on_output_timeout();
-    assert!(!engine.has_admin_output());
-    accept_input(&mut engine, reset_ack(1, Some(true), None), &mut storage);
-    assert!(engine.accepts_app_sends());
-    assert!(!engine.state.local_reset_unconfirmed);
-    assert_eq!(storage.next_sender_msg_seq_num().get(), 3);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
-    assert_eq!(engine.logout_deadline(), deadline);
-    assert!(!engine.has_admin_output());
-    accept_input(&mut engine, test_helpers::logout(2), &mut storage);
-    assert_eq!(storage.next_sender_msg_seq_num().get(), 3);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 3);
     assert_eq!(
         engine.session_end().map(|end| end.context),
-        Some(EndContext::LocalLogout)
+        Some(EndContext::Closing(
+            SessionEndReason::ApplicationForcedDisconnect
+        ))
     );
+    assert!(engine.session_end().unwrap().reset_unconfirmed);
+    let logout = commit_reset_admin(&mut engine, &mut storage);
+    assert_matches!(as_admin(&logout), AdminBase::Logout(_));
+    assert_eq!(logout.header.msg_seq_num, 2);
     assert!(!engine.has_admin_output());
 }
 
 #[rstest]
 #[tokio::test]
 async fn running_reset_timeout_distinguishes_preparation_and_confirmation(
-    #[values(ResetPhase::Pending, ResetPhase::Probe, ResetPhase::Sent)] phase: ResetPhase,
+    #[values(ResetPhase::Probe, ResetPhase::Sent)] phase: ResetPhase,
 ) {
     let (mut engine, mut storage) = if phase == ResetPhase::Sent {
         running_reset_sent_engine()
     } else {
         let (mut engine, mut storage, _) = reset_test_session(true);
-        if phase == ResetPhase::Probe {
-            let _ = running_reset_probe(&mut engine, &mut storage);
-        } else {
-            engine.on_control(ControlMsg::ResetRunningSession);
-        }
+        let _ = running_reset_probe(&mut engine, &mut storage);
         (engine, storage)
     };
     let sender = storage.next_sender_msg_seq_num().get();
@@ -258,23 +196,25 @@ async fn running_reset_timeout_distinguishes_preparation_and_confirmation(
         assert!(storage.fetch(nz_seq(40), nz_seq(40)).await.is_err());
     }
     engine.on_reset_timeout();
+    let expected_kind = if phase == ResetPhase::Sent {
+        TimeoutKind::Logon
+    } else {
+        TimeoutKind::ResetPreparation
+    };
+    let expected_text = if phase == ResetPhase::Sent {
+        fix_str!("Sequence number reset not acknowledged")
+    } else {
+        fix_str!("Sequence number reset preparation timed out (no response to TestRequest)")
+    };
     assert_eq!(
         engine.session_end().map(|end| end.context),
         Some(EndContext::Closing(SessionEndReason::Timeout(
-            if phase == ResetPhase::Sent {
-                TimeoutKind::Logon
-            } else {
-                TimeoutKind::ResetPreparation
-            }
+            expected_kind
         )))
     );
     let end = engine.session_end().unwrap();
     assert_eq!(end.reset_unconfirmed, phase == ResetPhase::Sent);
-    assert_matches!(end.termination, Termination::Timeout(kind) if kind == if phase == ResetPhase::Sent {
-        TimeoutKind::Logon
-    } else {
-        TimeoutKind::ResetPreparation
-    });
+    assert_matches!(end.termination, Termination::Timeout(kind) if kind == expected_kind);
     assert_eq!(storage.next_sender_msg_seq_num().get(), sender);
     assert_eq!(storage.next_target_msg_seq_num().get(), target);
     assert_eq!(
@@ -293,7 +233,7 @@ async fn running_reset_timeout_distinguishes_preparation_and_confirmation(
     assert!(engine.commit_send(logout.clone(), &mut storage).is_ok());
     assert_eq!(logout.header.msg_seq_num, sender);
     assert_matches!(as_admin(&logout), AdminBase::Logout(l)
-            if l.text.as_deref() == Some(fix_str!("Sequence number reset not acknowledged")));
+            if l.text.as_deref() == Some(expected_text));
     assert_eq!(storage.next_sender_msg_seq_num().get(), sender + 1);
     assert_eq!(storage.next_target_msg_seq_num().get(), target);
     assert_eq!(
@@ -304,5 +244,21 @@ async fn running_reset_timeout_distinguishes_preparation_and_confirmation(
         storage.fetch(nz_seq(sender), nz_seq(sender)).await.unwrap(),
         serialize_message(&logout).as_slice()
     );
+    assert!(!engine.has_admin_output());
+}
+
+#[test]
+fn on_reset_timeout_clears_probe_id_and_drops_unsent_probe() {
+    let (mut engine, storage) = EngineBuilder::new().logged_on().build();
+    engine.request_running_session_reset(true, &storage);
+    assert!(engine.state.reset_probe_id.is_some());
+    assert!(engine.has_admin_output());
+
+    engine.on_reset_timeout();
+
+    assert!(engine.state.reset_probe_id.is_none());
+    let logout = take_admin(&mut engine);
+    assert_matches!(as_admin(&logout), AdminBase::Logout(l)
+        if l.text.as_deref() == Some(fix_str!("Sequence number reset preparation timed out (no response to TestRequest)")));
     assert!(!engine.has_admin_output());
 }

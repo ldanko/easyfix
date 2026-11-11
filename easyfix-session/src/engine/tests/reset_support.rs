@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 use easyfix_core::{
     base_messages::{AdminBase, SessionRejectReasonBase},
     basic_types::{FixStr, FixString, SeqNum},
@@ -13,7 +11,6 @@ use crate::{
     application::InputAction,
     engine::{ResetPhase, SessionEngine},
     initiator::SessionStart,
-    io::ControlMsg,
     messages_storage::{InMemoryStorage, MessagesStorage},
     test_helpers,
     test_helpers::{EngineBuilder, accept_input, as_admin, nz_seq, take_admin},
@@ -35,10 +32,8 @@ pub(super) fn running_reset_probe(
     engine: &mut SessionEngine<Message>,
     storage: &mut InMemoryStorage,
 ) -> FixString {
-    engine.on_control(ControlMsg::ResetRunningSession);
-    assert_eq!(engine.reset_phase(), Some(ResetPhase::Pending));
-    assert!(engine.reset_ready(true, storage));
-    engine.start_reset_probe();
+    engine.request_running_session_reset(true, storage);
+    assert_eq!(engine.reset_phase(), Some(ResetPhase::Probe));
     committed_reset_probe_id(engine, storage)
 }
 
@@ -72,7 +67,7 @@ pub(super) fn running_reset_sent_engine() -> (SessionEngine<Message>, InMemorySt
 }
 
 // Send and commit an outgoing reset before isolating the receiving side.
-pub(super) fn reset_waiting_engine(logout_sent: bool) -> (SessionEngine<Message>, InMemoryStorage) {
+pub(super) fn reset_waiting_engine() -> (SessionEngine<Message>, InMemoryStorage) {
     let (mut engine, mut storage) = EngineBuilder::new().build();
     engine
         .send_logon_request(&mut storage, SessionStart::Reset)
@@ -82,33 +77,17 @@ pub(super) fn reset_waiting_engine(logout_sent: bool) -> (SessionEngine<Message>
     assert!(engine.commit_send(logon, &mut storage).is_ok());
     let _ = engine.take_pending();
     assert!(engine.state.local_reset_unconfirmed);
-    if logout_sent {
-        engine.send_logout(None, Some(Cow::Borrowed(fix_str!("First Logout"))));
-        let mut logout = take_admin(&mut engine);
-        assert!(engine.fill_header(&mut logout, &mut storage).unwrap());
-        assert!(engine.commit_send(logout, &mut storage).is_ok());
-        let _ = engine.take_pending();
-    }
     (engine, storage)
 }
 
 pub(super) fn reset_waiting_engine_with_origin(
-    logout_sent: bool,
     running: bool,
 ) -> (SessionEngine<Message>, InMemoryStorage) {
-    if !running {
-        return reset_waiting_engine(logout_sent);
+    if running {
+        running_reset_sent_engine()
+    } else {
+        reset_waiting_engine()
     }
-    let (mut engine, mut storage) = running_reset_sent_engine();
-    if logout_sent {
-        engine.on_control(ControlMsg::Logout {
-            disconnect: false,
-            session_status: None,
-            text: Some(Cow::Borrowed(fix_str!("First Logout"))),
-        });
-        let _ = commit_reset_admin(&mut engine, &mut storage);
-    }
-    (engine, storage)
 }
 
 pub(super) fn reset_ack(

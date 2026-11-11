@@ -9,7 +9,6 @@ use tokio::time;
 use super::{SessionTimers, TimerEvent};
 use crate::{
     io::{
-        ControlMsg,
         time::{Sleep, TimerBackend},
     },
     test_helpers,
@@ -70,11 +69,7 @@ async fn busywait_engine_and_timers_share_the_wall_clock() {
     assert!(timers.next_event().now_or_never().is_none());
 
     let before = Instant::now();
-    engine.on_control(ControlMsg::Logout {
-        disconnect: false,
-        session_status: None,
-        text: None,
-    });
+    engine.on_control_logout(None, None, false);
     timers.sync(&engine);
     assert!(timers.logout.is_none());
     engine.mark_logout_written();

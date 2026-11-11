@@ -390,9 +390,11 @@ pub struct SessionSettings {
     /// [session resets](crate::session_reset#reset-over-an-active-connection).
     pub accept_reset_in_session: bool,
 
-    /// Maximum preparation time for a requested in-session reset, counted
-    /// from acceptance of the request. Defaults to 30 seconds. Expiry ends
-    /// the connection for [`SessionEndReason::Timeout`](crate::SessionEndReason::Timeout)
+    /// Maximum time to wait for the reset probe `Heartbeat` before a running
+    /// reset, counted from queueing the probe (writing the probe spends that
+    /// budget). Defaults to 30 seconds. Expiry
+    /// ends the connection for
+    /// [`SessionEndReason::Timeout`](crate::SessionEndReason::Timeout)
     /// carrying [`TimeoutKind::ResetPreparation`](crate::TimeoutKind::ResetPreparation),
     /// before resetting the local counters or history. A failure sending the
     /// farewell Logout is reported separately in `SessionEnd::termination`.

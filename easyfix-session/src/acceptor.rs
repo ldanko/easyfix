@@ -98,7 +98,11 @@ pub enum ShutdownMode {
     /// session's logout deadline), then disconnect. Standard FIX
     /// graceful logout.
     /// If logout is already in progress, sends no additional Logout and
-    /// preserves the original acknowledgement deadline.
+    /// preserves the original acknowledgement deadline. While a local
+    /// sequence number reset remains unconfirmed, sends the farewell Logout
+    /// and closes immediately with
+    /// [`SessionEnd::reset_unconfirmed`](crate::SessionEnd::reset_unconfirmed)
+    /// set to `true`.
     GracefulLogout {
         session_status: Option<SessionStatusField>,
         text: Option<Cow<'static, FixStr>>,
@@ -854,15 +858,15 @@ where
         }
     }
 
-    /// Control-channel handle for `session_id`: `Ok(Some(tx))` if the
+    /// Control handle for `session_id`: `Ok(Some(handle))` if the
     /// session is active, `Ok(None)` if registered but inactive,
     /// `Err(UnknownSession)` if not registered.
     fn active_session_control(
         &self,
         session_id: &SessionId,
     ) -> Result<Option<mpsc::Sender<ControlMsg>>, AcceptorError> {
-        if let Some(tx) = self.inner.active_sessions.borrow().get(session_id) {
-            Ok(Some(tx.clone()))
+        if let Some(control) = self.inner.active_sessions.borrow().get(session_id) {
+            Ok(Some(control.clone()))
         } else if self.inner.sessions.borrow().contains_key(session_id) {
             Ok(None)
         } else {
@@ -875,7 +879,11 @@ where
     /// [`AcceptorError::UnknownSession`] if no matching session has
     /// been registered.
     /// If `disconnect` is true, close after sending Logout without waiting
-    /// for the peer's response. Otherwise wait for its response or timeout.
+    /// for the peer's response. Otherwise wait for its response or timeout,
+    /// except while a local sequence-number reset is unconfirmed, which closes
+    /// immediately and reports
+    /// [`SessionEnd::reset_unconfirmed`](crate::SessionEnd::reset_unconfirmed)
+    /// as `true`.
     /// Repeating the request sends no additional Logout. With `disconnect`
     /// true it ends the wait; otherwise the original deadline is unchanged.
     /// Closure without waiting reports
@@ -907,11 +915,16 @@ where
     /// Agree the timing and initiating side with the peer, which must accept
     /// in-session resets (FIX Session Layer Section 4.4.2).
     ///
-    /// Once preparation succeeds, resets the counters and discards resend
-    /// history. Queued outgoing application messages remain queued and are
-    /// sent in order with new sequence numbers after acknowledgement.
-    /// `Ok(())` does not confirm completion; requests outside an established
-    /// session or during another reset are ignored.
+    /// Sends a single `TestRequest` probe if the session is established and
+    /// clean; once its matching `Heartbeat` arrives, resets the counters and
+    /// discards resend history. Queued outgoing application messages remain
+    /// queued and are sent in order with new sequence numbers after
+    /// acknowledgement. If recovery or a keep-alive probe is active when the
+    /// request is processed, or interrupts the probe, the session sends Logout
+    /// and disconnects with
+    /// [`SessionEndReason::ResetPreparationAborted`](crate::SessionEndReason::ResetPreparationAborted)
+    /// before resetting storage. `Ok(())` does not confirm completion; requests
+    /// outside an established session or during another reset are ignored.
     ///
     /// See [session resets](crate::session_reset) for preparation, time limits,
     /// callbacks and recovery after failure.
@@ -1102,7 +1115,7 @@ where
         // so a waiter that arrives in between still sees the shutdown.
         self.inner.stop_notify.notify_waiters();
 
-        // Collect control channels while borrowing, then drop the
+        // Collect control handles while borrowing, then drop the
         // borrow before awaiting any sends.
         let targets: Vec<mpsc::Sender<ControlMsg>> = self
             .inner
@@ -1556,7 +1569,7 @@ async fn acceptor_session_task<M, S, F, H, R, W>(
 
     // Publish control before awaiting user initialization so close/logout can
     // cancel it and the session remains reserved against another connection.
-    let (control_tx, mut control_rx) = mpsc::channel::<ControlMsg>(4);
+    let (control_tx, mut control_rx) = mpsc::channel(4);
     inner
         .active_sessions
         .borrow_mut()

@@ -47,8 +47,9 @@ use crate::{
 mod fixtures;
 pub(crate) use fixtures::{
     DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_MESSAGE_SIZE_BYTES, ObservedStorage, RecordingObserver,
-    SessionEndSnapshot, TEST_PEER_ADDR, TerminationSnapshot, build_session_settings,
-    new_order_single_with_empty_header, read_one_message, serialize_message,
+    SerializeErrorSnapshot, SessionEndSnapshot, TEST_PEER_ADDR, TerminationSnapshot,
+    build_session_settings, new_order_single_with_empty_header, read_one_message,
+    serialize_message,
 };
 
 // ---------------------------------------------------------------------------

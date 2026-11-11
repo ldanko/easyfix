@@ -96,6 +96,10 @@ pub enum ValidationError {
     /// The session does not permit a reset while established.
     #[error("sequence number reset in an established session is not allowed")]
     ResetNotAllowedInSession,
+    /// The peer initiated a reset while a local running reset was already in
+    /// preparation.
+    #[error("simultaneous sequence number reset is not supported")]
+    SimultaneousReset,
     /// EncryptMethod requests an unsupported encryption method.
     #[error("unsupported EncryptMethod(98)")]
     UnsupportedEncryptMethod,
@@ -138,7 +142,8 @@ impl ValidationError {
             Self::ResetAcknowledgementRetransmitted => Some(43),
             Self::UnsolicitedReset
             | Self::ResetNotAllowedOnConnect
-            | Self::ResetNotAllowedInSession => Some(141),
+            | Self::ResetNotAllowedInSession
+            | Self::SimultaneousReset => Some(141),
             Self::UnsupportedEncryptMethod => Some(98),
             Self::InvalidHeartBtInt | Self::HeartBtIntMismatch { .. } => Some(108),
             Self::InvalidNextExpectedMsgSeqNum { .. } => Some(789),
@@ -174,16 +179,17 @@ pub enum InputAction {
     /// Accept the message.
     Accept,
     /// Reject with session-level `Reject<3>`.
-    /// On an acknowledgement of our reset, also send Logout (unless already
-    /// sent) and end the connection with [`SessionEndReason::ApplicationForcedDisconnect`].
+    /// On an acknowledgement of our reset, also send Logout and end the
+    /// connection with [`SessionEndReason::ApplicationForcedDisconnect`].
     Reject {
         /// Sent as `SessionRejectReason(373)`.
         reason: SessionRejectReasonField,
-        /// Sent as `Text(58)`, which `Reject<3>` marks optional
-        /// (FIX Transport §5.5). A diagnostic is strongly recommended
-        /// (FIX Session Layer §4.5.4), so prefer one where the reason
-        /// alone does not identify the problem. An empty string is
-        /// treated as `None` - a FIX field cannot carry an empty value.
+        /// Sent as `Text(58)`, which `Reject<3>` marks optional while
+        /// strongly recommending a diagnostic (FIX Transport §5.5;
+        /// FIX Session Layer §4.5.4 says one "should be provided"), so
+        /// prefer one where the reason alone does not identify the
+        /// problem. An empty string is treated as `None` - a FIX field
+        /// cannot carry an empty value.
         text: Option<Cow<'static, FixStr>>,
         /// Tag that triggered the reject, sent as `RefTagID(371)`.
         tag: Option<TagNum>,
@@ -199,7 +205,9 @@ pub enum InputAction {
         /// Sent as `Text(58)`. An empty string is treated as `None` - a FIX
         /// field cannot carry an empty value.
         text: Option<Cow<'static, FixStr>>,
-        /// If `true`, disconnect after sending the Logout.
+        /// If `true`, disconnect after sending the Logout. While a local
+        /// sequence-number reset is unconfirmed, `false` also disconnects
+        /// immediately and reports [`SessionEnd::reset_unconfirmed`] as `true`.
         disconnect: bool,
     },
     /// Force immediate disconnect without sending a response.
@@ -317,7 +325,9 @@ pub enum Termination {
     },
     /// A protocol wait exceeded its configured time budget.
     Timeout(TimeoutKind),
-    /// The Logout could not be serialized, so its exchange could not finish.
+    /// A critical session message (`Logon<A>`, `Logout<5>`, or running-reset
+    /// probe `TestRequest<1>`) could not be serialized, so its exchange could
+    /// not finish.
     SerializeError(SerializeError),
 }
 
@@ -339,13 +349,19 @@ pub enum TimeoutKind {
     LogoutResponse,
     /// Waiting for the peer to close after we acknowledged its Logout.
     PeerClose,
-    /// Waiting for recovery and probes before a running reset.
+    /// Waiting for the reset probe Heartbeat before a running reset.
     ResetPreparation,
 }
 
 /// Why the session decided to end its connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionEndReason {
+    /// Running-session reset preparation was aborted before local numbering
+    /// was reset - either because recovery or an outstanding keep-alive probe
+    /// was active when requested, or because recovery interrupted the reset
+    /// probe. The session sends a farewell `Logout<5>` and disconnects with
+    /// [`SessionEnd::reset_unconfirmed`] set to `false`.
+    ResetPreparationAborted,
     /// A new out-of-order message would exceed the inbound queue limit.
     /// The session sends a farewell Logout and disconnects without advancing
     /// its expected incoming sequence number or clearing stored history.
@@ -453,14 +469,16 @@ pub trait SessionHandler<M: SessionMessage> {
     /// transmitted in staging order (FIX Session Layer §4.3.10: no
     /// application message before the Logon acknowledgement). If the
     /// handshake fails instead, the held messages are stored for replay when
-    /// history is enabled and storage is healthy, otherwise discarded, and
+    /// history is enabled, storage is healthy, and `Logon<A>` serialization
+    /// did not fail; otherwise they are discarded, and
     /// [`on_session_end`](Self::on_session_end) follows.
     async fn on_session_ready(&mut self, session_id: &SessionId, sender: Sender<M>);
 
     /// The connection is over: disconnected, or the Logout exchange complete.
     /// The transport has been released and the sender is closed. Unsent
-    /// messages have been offered to storage when history is enabled and
-    /// storage is healthy; any remaining messages have been discarded.
+    /// messages have been offered to storage when history is enabled, storage
+    /// is healthy, and `Logon<A>` serialization did not fail; any remaining
+    /// messages have been discarded.
     /// See [`SessionEnd`] for the context, transport outcome, and reset status.
     ///
     /// This can be the first and only callback a connection's `SessionHandler`
@@ -586,8 +604,11 @@ pub trait SessionHandler<M: SessionMessage> {
     /// set itself stays. What to do is the application's call - e.g. panic,
     /// escalate, or drop with a log.
     ///
-    /// If an engine-generated Logout fails to serialize, the connection
-    /// closes after this callback instead of waiting for a reply.
+    /// If an engine-generated `Logon<A>`, `Logout<5>`, or running-reset probe
+    /// `TestRequest<1>` fails to serialize, the connection closes after this
+    /// callback instead of waiting for a reply. A failed `Logon<A>` also skips
+    /// archiving unsent application messages at session end so they cannot be
+    /// stored under the aborted sequence number.
     ///
     /// Transport and storage failures are reported through
     /// [`Self::on_session_end`], not this callback.

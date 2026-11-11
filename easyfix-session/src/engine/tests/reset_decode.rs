@@ -29,21 +29,14 @@ use crate::{
 #[case(1, Some(false), None)]
 #[case(1, Some(true), Some(40))]
 #[tokio::test]
-async fn malformed_reset_ack_is_refused_without_another_logout(
+async fn malformed_reset_ack_is_refused_with_logout(
     #[values(false, true)] running: bool,
-    #[values(false, true)] logout_sent: bool,
     #[case] seq: u32,
     #[case] flag: Option<bool>,
     #[case] next_expected: Option<u32>,
 ) {
-    let (mut engine, mut storage) = reset_waiting_engine_with_origin(logout_sent, running);
-    let initial_sender = if logout_sent { 3 } else { 2 };
+    let (mut engine, mut storage) = reset_waiting_engine_with_origin(running);
     let initial_logon = storage.fetch(nz_seq(1), nz_seq(1)).await.unwrap().to_vec();
-    let initial_logout = storage
-        .fetch(nz_seq(2), nz_seq(2))
-        .await
-        .map(<[u8]>::to_vec);
-    assert_eq!(initial_logout.is_ok(), logout_sent);
     engine.session_settings.enable_next_expected_msg_seq_num = true;
     let InputResult::ValidationError { msg, failure } = engine
         .on_input(reset_ack(seq, flag, next_expected), &mut storage)
@@ -54,9 +47,7 @@ async fn malformed_reset_ack_is_refused_without_another_logout(
     assert_eq!(
         failure.error,
         if next_expected.is_some() {
-            ValidationError::InvalidNextExpectedMsgSeqNum {
-                next_sender: initial_sender,
-            }
+            ValidationError::InvalidNextExpectedMsgSeqNum { next_sender: 2 }
         } else {
             ValidationError::InvalidResetAcknowledgement
         }
@@ -74,49 +65,26 @@ async fn malformed_reset_ack_is_refused_without_another_logout(
     );
     assert!(engine.session_end().unwrap().reset_unconfirmed);
     assert!(engine.state.local_reset_unconfirmed);
-    assert_eq!(storage.next_sender_msg_seq_num().get(), initial_sender);
+    assert_eq!(storage.next_sender_msg_seq_num().get(), 2);
     assert_eq!(storage.next_target_msg_seq_num().get(), 1);
-    assert_eq!(
-        storage.fetch(nz_seq(1), nz_seq(1)).await.unwrap(),
-        initial_logon.as_slice()
-    );
-    assert_eq!(
-        storage.fetch(nz_seq(2), nz_seq(2)).await.as_deref(),
-        initial_logout.as_deref()
-    );
-    if !logout_sent {
-        let expected = if next_expected.is_some() {
-            fix_str!("NextExpectedMsgSeqNum(789) too high (expected 2, got 40)")
-        } else {
-            fix_str!(
-                "Sequence number reset acknowledgement requires ResetSeqNumFlag=Y and MsgSeqNum=1"
-            )
-        };
-        let mut reply = take_admin(&mut engine);
-        assert_matches!(as_admin(&reply), AdminBase::Logout(logout) if logout.text.as_deref() == Some(expected));
-        assert!(engine.fill_header(&mut reply, &mut storage).unwrap());
-        assert_eq!(reply.header.msg_seq_num, 2);
-        assert_eq!(storage.next_sender_msg_seq_num().get(), 3);
-        assert_eq!(storage.next_target_msg_seq_num().get(), 1);
-        assert_eq!(
-            storage.fetch(nz_seq(1), nz_seq(1)).await.unwrap(),
-            initial_logon.as_slice()
-        );
-        assert!(storage.fetch(nz_seq(2), nz_seq(2)).await.is_err());
-        let reply_bytes = serialize_message(&reply);
-        assert!(engine.commit_send(reply, &mut storage).is_ok());
-        assert_eq!(
-            storage.fetch(nz_seq(2), nz_seq(2)).await.unwrap(),
-            reply_bytes.as_slice()
-        );
+    let expected = if next_expected.is_some() {
+        fix_str!("NextExpectedMsgSeqNum(789) too high (expected 2, got 40)")
     } else {
-        assert_eq!(
-            storage.fetch(nz_seq(2), nz_seq(2)).await.as_deref(),
-            initial_logout.as_deref()
-        );
-    }
+        fix_str!(
+            "Sequence number reset acknowledgement requires ResetSeqNumFlag=Y and MsgSeqNum=1"
+        )
+    };
+    let mut reply = take_admin(&mut engine);
+    assert_matches!(as_admin(&reply), AdminBase::Logout(logout) if logout.text.as_deref() == Some(expected));
+    assert!(engine.fill_header(&mut reply, &mut storage).unwrap());
+    assert_eq!(reply.header.msg_seq_num, 2);
     assert_eq!(storage.next_sender_msg_seq_num().get(), 3);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 1);
+    let reply_bytes = serialize_message(&reply);
+    assert!(engine.commit_send(reply, &mut storage).is_ok());
+    assert_eq!(
+        storage.fetch(nz_seq(2), nz_seq(2)).await.unwrap(),
+        reply_bytes.as_slice()
+    );
     assert_eq!(
         storage.fetch(nz_seq(1), nz_seq(1)).await.unwrap(),
         initial_logon.as_slice()
@@ -127,10 +95,9 @@ async fn malformed_reset_ack_is_refused_without_another_logout(
 #[rstest]
 fn retransmitted_logon_cannot_acknowledge_a_local_reset(
     #[values(false, true)] running: bool,
-    #[values(false, true)] logout_sent: bool,
     #[values(1, 2)] seq: u32,
 ) {
-    let (mut engine, mut storage) = reset_waiting_engine_with_origin(logout_sent, running);
+    let (mut engine, mut storage) = reset_waiting_engine_with_origin(running);
     let mut ack = reset_ack(seq, Some(true), None);
     ack.header.poss_dup_flag = Some(true);
     ack.header.orig_sending_time = Some(ack.header.sending_time);
@@ -158,13 +125,11 @@ fn retransmitted_logon_cannot_acknowledge_a_local_reset(
         storage.next_target_msg_seq_num().get(),
         if seq == 1 { 2 } else { 1 }
     );
-    if !logout_sent {
-        let mut logout = take_admin(&mut engine);
-        assert_matches!(as_admin(&logout), AdminBase::Logout(lo)
-                if lo.text.as_deref() == Some(fix_str!("Retransmitted Logon cannot acknowledge sequence number reset")));
-        assert!(engine.fill_header(&mut logout, &mut storage).unwrap());
-        assert!(engine.commit_send(logout, &mut storage).is_ok());
-    }
+    let mut logout = take_admin(&mut engine);
+    assert_matches!(as_admin(&logout), AdminBase::Logout(lo)
+            if lo.text.as_deref() == Some(fix_str!("Retransmitted Logon cannot acknowledge sequence number reset")));
+    assert!(engine.fill_header(&mut logout, &mut storage).unwrap());
+    assert!(engine.commit_send(logout, &mut storage).is_ok());
     assert_eq!(storage.next_sender_msg_seq_num().get(), 3);
     assert!(!engine.has_admin_output());
     assert!(!engine.has_pending_resends());
@@ -179,9 +144,8 @@ fn retransmitted_logon_cannot_acknowledge_a_local_reset(
 async fn refusing_logout_is_accepted_without_sequence_checks(
     #[case] running: bool,
     #[case] seq: u32,
-    #[values(false, true)] logout_sent: bool,
 ) {
-    let (mut engine, mut storage) = reset_waiting_engine_with_origin(logout_sent, running);
+    let (mut engine, mut storage) = reset_waiting_engine_with_origin(running);
     let initial_logon = storage.fetch(nz_seq(1), nz_seq(1)).await.unwrap().to_vec();
     if running {
         assert!(storage.fetch(nz_seq(40), nz_seq(40)).await.is_err());
@@ -194,40 +158,31 @@ async fn refusing_logout_is_accepted_without_sequence_checks(
     assert!(engine.state.local_reset_unconfirmed);
     assert!(!engine.has_pending_resends());
     assert!(engine.state.queue.is_empty());
-    if logout_sent {
-        assert_eq!(
-            engine.session_end().map(|end| end.context),
-            Some(EndContext::LocalLogout)
-        );
-        assert!(engine.session_end().unwrap().reset_unconfirmed);
-        assert!(!engine.has_admin_output());
-    } else {
-        assert_matches!(
-            engine.state.logon_state,
-            LogonState::LogoutAcknowledged { .. }
-        );
-        assert!(engine.session_end().map(|end| end.context).is_none());
-        assert_eq!(storage.next_sender_msg_seq_num().get(), 2);
-        let mut logout = take_admin(&mut engine);
-        assert_msg_type(&logout, MsgTypeBase::Logout);
-        assert!(engine.fill_header(&mut logout, &mut storage).unwrap());
-        assert_eq!(logout.header.msg_seq_num, 2);
-        let logout_bytes = serialize_message(&logout);
-        assert!(storage.fetch(nz_seq(2), nz_seq(2)).await.is_err());
-        assert!(engine.commit_send(logout, &mut storage).is_ok());
-        assert_eq!(
-            storage.fetch(nz_seq(2), nz_seq(2)).await.unwrap(),
-            logout_bytes.as_slice()
-        );
-        engine.end_session_if_reset_ack_number_consumed(&storage);
-        assert!(engine.session_end().map(|end| end.context).is_none());
-        engine.end_transport(Termination::PeerClose);
-        assert_eq!(
-            engine.session_end().map(|end| end.context),
-            Some(EndContext::RemoteLogout)
-        );
-        assert!(engine.session_end().unwrap().reset_unconfirmed);
-    }
+    assert_matches!(
+        engine.state.logon_state,
+        LogonState::LogoutAcknowledged { .. }
+    );
+    assert!(engine.session_end().map(|end| end.context).is_none());
+    assert_eq!(storage.next_sender_msg_seq_num().get(), 2);
+    let mut logout = take_admin(&mut engine);
+    assert_msg_type(&logout, MsgTypeBase::Logout);
+    assert!(engine.fill_header(&mut logout, &mut storage).unwrap());
+    assert_eq!(logout.header.msg_seq_num, 2);
+    let logout_bytes = serialize_message(&logout);
+    assert!(storage.fetch(nz_seq(2), nz_seq(2)).await.is_err());
+    assert!(engine.commit_send(logout, &mut storage).is_ok());
+    assert_eq!(
+        storage.fetch(nz_seq(2), nz_seq(2)).await.unwrap(),
+        logout_bytes.as_slice()
+    );
+    engine.end_session_if_reset_ack_number_consumed(&storage);
+    assert!(engine.session_end().map(|end| end.context).is_none());
+    engine.end_transport(Termination::PeerClose);
+    assert_eq!(
+        engine.session_end().map(|end| end.context),
+        Some(EndContext::RemoteLogout)
+    );
+    assert!(engine.session_end().unwrap().reset_unconfirmed);
     assert_eq!(storage.next_sender_msg_seq_num().get(), 3);
     assert_eq!(storage.next_target_msg_seq_num().get(), 2);
     assert_eq!(
@@ -240,10 +195,9 @@ async fn refusing_logout_is_accepted_without_sequence_checks(
 #[rstest]
 fn reset_refusal_still_validates_headers_when_logout_verification_is_disabled(
     #[values(false, true)] running: bool,
-    #[values(false, true)] logout_sent: bool,
     #[values(false, true)] wrong_comp_id: bool,
 ) {
-    let (mut engine, mut storage) = reset_waiting_engine_with_origin(logout_sent, running);
+    let (mut engine, mut storage) = reset_waiting_engine_with_origin(running);
     engine.session_settings.verify_logout = false;
     let mut logout = test_helpers::logout(1);
     logout.header.poss_dup_flag = Some(true);
@@ -269,9 +223,7 @@ fn reset_refusal_still_validates_headers_when_logout_verification_is_disabled(
     assert!(engine.state.local_reset_unconfirmed);
     assert_matches!(as_admin(&take_admin(&mut engine)), AdminBase::Reject(reject)
             if reject.ref_tag_id == Some(if wrong_comp_id { 49 } else { 122 }));
-    if !logout_sent {
-        assert_msg_type(&take_admin(&mut engine), MsgTypeBase::Logout);
-    }
+    assert_msg_type(&take_admin(&mut engine), MsgTypeBase::Logout);
     assert!(!engine.has_admin_output());
 }
 
@@ -279,18 +231,14 @@ fn reset_refusal_still_validates_headers_when_logout_verification_is_disabled(
 #[tokio::test]
 async fn undecodable_reset_response_is_terminal_with_or_without_a_header(
     #[values(false, true)] running: bool,
-    #[values(false, true)] logout_sent: bool,
     #[values(Some(fix_str!("A")), Some(fix_str!("5")), None)] msg_type: Option<&'static FixStr>,
     #[values(false, true)] with_header: bool,
     #[values(1, 40)] seq: u32,
 ) {
-    let (mut engine, mut storage) = reset_waiting_engine_with_origin(logout_sent, running);
+    let (mut engine, mut storage) = reset_waiting_engine_with_origin(running);
     let initial_logon = storage.fetch(nz_seq(1), nz_seq(1)).await.unwrap().to_vec();
-    let initial_sender = if logout_sent { 3 } else { 2 };
     let expected_text = match msg_type {
-        Some(mt) if mt == "A" => {
-            fix_str!("IncorrectDataFormatForValue (tag=108)")
-        }
+        Some(mt) if mt == "A" => fix_str!("IncorrectDataFormatForValue (tag=108)"),
         Some(_) => fix_str!("IncorrectDataFormatForValue (tag=1409)"),
         None => fix_str!("InvalidMsgType"),
     };
@@ -310,7 +258,7 @@ async fn undecodable_reset_response_is_terminal_with_or_without_a_header(
         if seq == 1 { 2 } else { 1 }
     );
     assert!(engine.state.local_reset_unconfirmed);
-    assert_eq!(storage.next_sender_msg_seq_num().get(), initial_sender);
+    assert_eq!(storage.next_sender_msg_seq_num().get(), 2);
     let mut reject = take_admin(&mut engine);
     assert_matches!(as_admin(&reject), AdminBase::Reject(reject)
             if reject.session_reject_reason == Some(if msg_type.is_none() {
@@ -318,15 +266,13 @@ async fn undecodable_reset_response_is_terminal_with_or_without_a_header(
                         } else { SessionRejectReasonBase::IncorrectDataFormatForValue }.into())
                         && reject.text.as_deref() == Some(expected_text));
     assert!(engine.fill_header(&mut reject, &mut storage).unwrap());
-    assert_eq!(reject.header.msg_seq_num, initial_sender);
+    assert_eq!(reject.header.msg_seq_num, 2);
     assert!(engine.commit_send(reject, &mut storage).is_ok());
-    if !logout_sent {
-        let mut logout = take_admin(&mut engine);
-        assert_matches!(as_admin(&logout), AdminBase::Logout(logout) if logout.text.as_deref() == Some(expected_text));
-        assert!(engine.fill_header(&mut logout, &mut storage).unwrap());
-        assert_eq!(logout.header.msg_seq_num, 3);
-        assert!(engine.commit_send(logout, &mut storage).is_ok());
-    }
+    let mut logout = take_admin(&mut engine);
+    assert_matches!(as_admin(&logout), AdminBase::Logout(logout) if logout.text.as_deref() == Some(expected_text));
+    assert!(engine.fill_header(&mut logout, &mut storage).unwrap());
+    assert_eq!(logout.header.msg_seq_num, 3);
+    assert!(engine.commit_send(logout, &mut storage).is_ok());
     assert_eq!(storage.next_sender_msg_seq_num().get(), 4);
     assert_eq!(
         storage.next_target_msg_seq_num().get(),
@@ -349,9 +295,8 @@ async fn undecodable_reset_response_is_terminal_with_or_without_a_header(
 #[rstest]
 fn unknown_wire_message_type_preserves_its_decoder_reject_during_reset(
     #[values(false, true)] running: bool,
-    #[values(false, true)] logout_sent: bool,
 ) {
-    let (mut engine, mut storage) = reset_waiting_engine_with_origin(logout_sent, running);
+    let (mut engine, mut storage) = reset_waiting_engine_with_origin(running);
     let bytes = test_helpers::frame_message(
         "FIXT.1.1",
         "35=ZZ|49=TARGET|56=SENDER|34=1|52=20260909-12:00:00.000|",
@@ -371,9 +316,7 @@ fn unknown_wire_message_type_preserves_its_decoder_reject_during_reset(
     assert_eq!(storage.next_target_msg_seq_num().get(), 2);
     assert_matches!(as_admin(&take_admin(&mut engine)), AdminBase::Reject(reject)
             if reject.session_reject_reason == Some(SessionRejectReasonBase::InvalidMsgType.into()));
-    if !logout_sent {
-        assert_msg_type(&take_admin(&mut engine), MsgTypeBase::Logout);
-    }
+    assert_msg_type(&take_admin(&mut engine), MsgTypeBase::Logout);
     assert!(!engine.has_admin_output());
 }
 
@@ -387,20 +330,14 @@ fn unknown_wire_message_type_preserves_its_decoder_reject_during_reset(
 #[tokio::test]
 async fn known_wire_type_without_a_header_preserves_the_reset_state_verdict(
     #[values(false, true)] running: bool,
-    #[values(false, true)] logout_sent: bool,
     #[values(1, 501)] seq: u32,
     #[case] msg_type: &'static str,
     #[case] expected_text: &'static FixStr,
 ) {
-    let (mut engine, mut storage) = reset_waiting_engine_with_origin(logout_sent, running);
+    let (mut engine, mut storage) = reset_waiting_engine_with_origin(running);
     let initial_state = engine.state.logon_state;
-    let initial_sender = storage.next_sender_msg_seq_num().get();
     let initial_logon = storage.fetch(nz_seq(1), nz_seq(1)).await.unwrap().to_vec();
-    let initial_logout = storage
-        .fetch(nz_seq(2), nz_seq(2))
-        .await
-        .map(<[u8]>::to_vec);
-    assert_eq!(initial_sender, if logout_sent { 3 } else { 2 });
+    assert_eq!(storage.next_sender_msg_seq_num().get(), 2);
     assert_eq!(storage.next_target_msg_seq_num().get(), 1);
     assert!(storage.fetch(nz_seq(40), nz_seq(40)).await.is_err());
 
@@ -428,13 +365,13 @@ async fn known_wire_type_without_a_header_preserves_the_reset_state_verdict(
     assert!(engine.session_end().unwrap().reset_unconfirmed);
     assert!(engine.state.local_reset_unconfirmed);
     assert_eq!(engine.state.logon_state, initial_state);
-    assert_eq!(storage.next_sender_msg_seq_num().get(), initial_sender);
+    assert_eq!(storage.next_sender_msg_seq_num().get(), 2);
     assert_eq!(storage.next_target_msg_seq_num().get(), 1);
     assert!(engine.state.queue.is_empty());
     assert!(engine.state.resend_range.is_none());
     assert!(!engine.has_pending_resends());
 
-    if running && !logout_sent {
+    if running {
         let mut logout = take_admin(&mut engine);
         assert_matches!(as_admin(&logout), AdminBase::Logout(logout)
                 if logout.text.as_deref() == Some(expected_text)
@@ -449,16 +386,11 @@ async fn known_wire_type_without_a_header_preserves_the_reset_state_verdict(
             storage.fetch(nz_seq(2), nz_seq(2)).await.unwrap(),
             logout_bytes.as_slice()
         );
-    } else {
-        assert_eq!(
-            storage.fetch(nz_seq(2), nz_seq(2)).await.as_deref(),
-            initial_logout.as_deref()
-        );
     }
     assert!(!engine.has_admin_output());
     assert_eq!(
         storage.next_sender_msg_seq_num().get(),
-        if running || logout_sent { 3 } else { 2 }
+        if running { 3 } else { 2 }
     );
     assert_eq!(storage.next_target_msg_seq_num().get(), 1);
     assert_eq!(
@@ -471,11 +403,10 @@ async fn known_wire_type_without_a_header_preserves_the_reset_state_verdict(
 #[rstest]
 fn header_reject_with_broken_reset_response_body_is_terminal(
     #[values(false, true)] running: bool,
-    #[values(false, true)] logout_sent: bool,
     #[values(fix_str!("A"), fix_str!("5"))] msg_type: &'static FixStr,
     #[values(false, true)] wrong_comp_id: bool,
 ) {
-    let (mut engine, mut storage) = reset_waiting_engine_with_origin(logout_sent, running);
+    let (mut engine, mut storage) = reset_waiting_engine_with_origin(running);
     let mut error = broken_reset_response(Some(msg_type), 1, true);
     let header = error.header.as_mut().unwrap();
     header.poss_dup_flag = Some(true);
@@ -499,8 +430,6 @@ fn header_reject_with_broken_reset_response_body_is_terminal(
             && reject.session_reject_reason == Some(if wrong_comp_id {
                         SessionRejectReasonBase::CompIdProblem
                     } else { SessionRejectReasonBase::RequiredTagMissing }.into()));
-    if !logout_sent {
-        assert_msg_type(&take_admin(&mut engine), MsgTypeBase::Logout);
-    }
+    assert_msg_type(&take_admin(&mut engine), MsgTypeBase::Logout);
     assert!(!engine.has_admin_output());
 }

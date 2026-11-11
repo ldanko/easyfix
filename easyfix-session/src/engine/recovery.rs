@@ -251,8 +251,8 @@ impl<M: SessionMessage> SessionEngine<M> {
         // connection start the loop has not begun. Live resets run during
         // input dispatch: an accepted peer Logon or a fresh probe Heartbeat.
         // The loop holds both fresh input and the queued drain until active
-        // and pending replays finish; queued work makes a probe stale and
-        // cannot start our reset. Keep those gates:
+        // and pending replays finish; recovery aborts an active reset probe
+        // and blocks starting a new reset. Keep those gates:
         // dispatching input during a replay could renumber the session while
         // its remaining output still names the old numbering.
         self.pending_resends.clear();

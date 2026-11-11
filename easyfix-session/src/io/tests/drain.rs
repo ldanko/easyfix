@@ -1,23 +1,36 @@
-use std::{assert_matches, str::from_utf8, thread, time::Duration};
+use std::{assert_matches, borrow::Cow, cell::Cell, rc::Rc, str::from_utf8, thread, time::Duration};
 
 use chrono::Utc;
-use easyfix_core::{message::HeaderAccess, serializer::SerializeError};
+use easyfix_core::{
+    base_messages::MsgTypeBase,
+    basic_types::FixString,
+    message::{HeaderAccess, SessionMessage},
+    serializer::SerializeError,
+};
 use easyfix_test_messages::Message;
-use tokio::io;
+use tokio::{
+    io::{self, AsyncReadExt, AsyncWriteExt},
+    sync::mpsc,
+    task,
+};
 
 use super::{
-    harness::{TestEvent, build_harness},
+    harness::{AdminGate, TestEvent, build_harness, build_harness_with_settings},
     wire::{build_peer_logon, logon_handshake, read_lone_message, wire_bytes},
 };
 use crate::{
     application::{EndContext, InputAction, SessionEnd, SessionEndReason, SessionHandler},
     io::{
-        ControlMsg, drain_and_flush_admin_output, drain_and_flush_app_sends, sender,
-        time::TimerBackend,
+        ControlMsg, InputStream, SessionOpening, drain_and_flush_admin_output,
+        drain_and_flush_app_sends, finish_staged_sends, sender, session_loop, time::TimerBackend,
     },
+    messages_storage::MessagesStorage,
     session_id::SessionId,
     test_helpers,
-    test_helpers::{EngineBuilder, SessionEndSnapshot, TerminationSnapshot},
+    test_helpers::{
+        DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_MESSAGE_SIZE_BYTES, EngineBuilder,
+        SerializeErrorSnapshot, SessionEndSnapshot, TerminationSnapshot, nz_seq,
+    },
 };
 
 /// With history disabled every commit must be flushed before the next
@@ -159,11 +172,7 @@ impl SessionHandler<Message> for InvalidLogoutHandler {
 #[tokio::test]
 async fn failed_logout_serialization_ends_without_waiting_for_an_impossible_ack() {
     let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    engine.on_control(ControlMsg::Logout {
-        disconnect: false,
-        session_status: None,
-        text: None,
-    });
+    engine.on_control_logout(None, None, false);
     let mut handler = InvalidLogoutHandler::default();
     let (mut writer, reader) = io::duplex(16384);
 
@@ -281,4 +290,302 @@ async fn sending_time_is_stamped_at_transmission_not_at_staging() {
         })
     );
     session_task.await.unwrap();
+}
+
+/// If a `Logout<5>` fails serialization, any admin messages queued behind it
+/// must be dropped rather than stamped under the rolled-back sequence number.
+#[tokio::test]
+async fn logout_serialize_error_drops_remaining_admin_output() {
+    struct CorruptLogoutHandler {
+        output_errors: usize,
+    }
+
+    impl SessionHandler<Message> for CorruptLogoutHandler {
+        async fn on_session_ready(&mut self, _: &SessionId, _: sender::Sender<Message>) {}
+        async fn on_session_end(&mut self, _: &SessionId, _: SessionEnd) {}
+        async fn on_app_msg_in(&mut self, _: Box<Message>) -> InputAction {
+            InputAction::Accept
+        }
+        fn on_admin_msg_out(&mut self, msg: &mut Message) {
+            if SessionMessage::msg_type(&*msg) == MsgTypeBase::Logout {
+                msg.header.sender_comp_id = Default::default();
+            }
+        }
+        fn on_output_error(&mut self, _: Box<Message>, _: &SerializeError) {
+            self.output_errors += 1;
+        }
+    }
+
+    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
+    engine.on_control_logout(None, None, false);
+    // Simulate a second admin message queued behind Logout (e.g. a ResendRequest
+    // from request_next_queued_gap).
+    engine.send_heartbeat(None);
+
+    let mut handler = CorruptLogoutHandler { output_errors: 0 };
+    let (mut writer, reader) = io::duplex(8192);
+    let written =
+        drain_and_flush_admin_output(&mut writer, &mut storage, &mut engine, &mut handler)
+            .await
+            .expect("SerializeError ends the session without returning OutputError");
+    assert!(!written);
+    assert_eq!(handler.output_errors, 1);
+    assert!(!engine.has_admin_output());
+    assert_eq!(storage.next_sender_msg_seq_num().get(), 1);
+    assert!(engine.allows_final_archive());
+    assert_eq!(
+        engine.session_end().map(SessionEndSnapshot::from),
+        Some(SessionEndSnapshot {
+            context: EndContext::LocalLogout,
+            termination: TerminationSnapshot::SerializeError(SerializeErrorSnapshot::EmptyValue),
+            reset_unconfirmed: false,
+        })
+    );
+    assert!(wire_bytes(writer, reader).await.is_empty());
+}
+
+/// A `Logout<5>` serialization failure in `LogoutSent` must close the
+/// transport without draining staged application sends onto the wire, while
+/// still archiving them in storage for later recovery.
+#[tokio::test(flavor = "local")]
+async fn logout_serialize_error_in_logout_sent_archives_staged_app_without_sending() {
+    let mut harness = build_harness();
+    let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+    let (action_tx, action_rx) = mpsc::unbounded_channel();
+    harness.handler.admin_gate = Some(AdminGate {
+        kind: MsgTypeBase::Heartbeat,
+        skip: 0,
+        entered: entered_tx,
+        action: action_rx,
+    });
+    let sender = harness.sender.clone();
+    let mut events_rx = harness.events_rx;
+    let _control_tx = harness.control_tx;
+
+    let (server_io, mut client_io) = io::duplex(16384);
+    let (server_reader, server_writer) = io::split(server_io);
+    let first_msg = build_peer_logon(1, 30);
+    let session_task = task::spawn_local(async move {
+        let input = InputStream::new(server_reader, DEFAULT_MAX_MESSAGE_SIZE);
+        let mut storage = harness.storage;
+        session_loop(
+            SessionOpening::FirstMessage(Ok(first_msg)),
+            input,
+            server_writer,
+            harness.engine,
+            &mut storage,
+            harness.handler,
+            harness.sender,
+            harness.app_rx,
+            harness.control_rx,
+        )
+        .await;
+        storage
+    });
+
+    logon_handshake(&mut client_io, &mut events_rx).await;
+
+    let hb_bytes = test_helpers::serialize_message(&test_helpers::heartbeat(2, None));
+    client_io.write_all(&hb_bytes).await.unwrap();
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::Heartbeat)
+    );
+    entered_rx.recv().await.unwrap();
+
+    sender
+        .send(test_helpers::new_order_single_with_empty_header())
+        .unwrap();
+    let oversized_text = FixString::from_ascii_lossy(vec![b'x'; DEFAULT_MAX_MESSAGE_SIZE_BYTES]);
+    action_tx
+        .send(InputAction::Logout {
+            session_status: None,
+            text: Some(Cow::Owned(oversized_text)),
+            disconnect: false,
+        })
+        .unwrap();
+
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::SessionEnd(SessionEndSnapshot {
+            context: EndContext::LocalLogout,
+            termination: TerminationSnapshot::SerializeError(
+                SerializeErrorSnapshot::MaxMessageSizeExceeded
+            ),
+            reset_unconfirmed: false,
+        })
+    );
+    let mut storage = session_task.await.unwrap();
+
+    let mut trailing = Vec::new();
+    client_io.read_to_end(&mut trailing).await.unwrap();
+    assert!(
+        trailing.is_empty(),
+        "neither the failed Logout nor staged app sends may reach the wire: {:?}",
+        String::from_utf8_lossy(&trailing)
+    );
+    assert_eq!(storage.next_sender_msg_seq_num().get(), 3);
+    let archived = storage.fetch(nz_seq(2), nz_seq(2)).await.unwrap();
+    assert!(
+        from_utf8(archived)
+            .expect("wire is ASCII")
+            .contains("\x0135=D\x01")
+    );
+}
+
+/// If the running-reset probe `TestRequest<1>` fails serialization, the loop
+/// must close immediately with `EndContext::ResetPreparation` and
+/// `Termination::SerializeError` rather than stalling in `ResetProbe` until
+/// `running_session_reset_timeout` (or indefinitely under `Duration::MAX`).
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn reset_probe_serialize_error_closes_immediately_even_with_unbounded_timeout() {
+    struct CorruptResetProbeHandler {
+        events_tx: mpsc::UnboundedSender<TestEvent>,
+        sender: sender::Sender<Message>,
+        output_errors: Rc<Cell<usize>>,
+    }
+
+    impl SessionHandler<Message> for CorruptResetProbeHandler {
+        async fn on_session_ready(&mut self, _: &SessionId, _: sender::Sender<Message>) {
+            self.events_tx.send(TestEvent::SessionReady).unwrap();
+        }
+        async fn on_session_end(&mut self, _: &SessionId, end: SessionEnd) {
+            self.events_tx
+                .send(TestEvent::SessionEnd(SessionEndSnapshot::from(&end)))
+                .unwrap();
+        }
+        async fn on_app_msg_in(&mut self, _: Box<Message>) -> InputAction {
+            InputAction::Accept
+        }
+        async fn on_admin_msg_in(&mut self, msg: &Message) -> InputAction {
+            if SessionMessage::msg_type(msg) == MsgTypeBase::Logon {
+                self.events_tx
+                    .send(TestEvent::AdminMsgIn(MsgTypeBase::Logon))
+                    .unwrap();
+            }
+            InputAction::Accept
+        }
+        fn on_admin_msg_out(&mut self, msg: &mut Message) {
+            if SessionMessage::msg_type(&*msg) == MsgTypeBase::TestRequest {
+                // Stage while ResetProbe is definitely active.
+                self.sender
+                    .send(test_helpers::new_order_single_with_empty_header())
+                    .unwrap();
+                msg.header.sender_comp_id = Default::default();
+            }
+        }
+        fn on_output_error(&mut self, _: Box<Message>, _: &SerializeError) {
+            self.output_errors.set(self.output_errors.get() + 1);
+        }
+    }
+
+    let mut settings = test_helpers::default_session_settings();
+    settings.running_session_reset_timeout = Duration::MAX;
+    let harness = build_harness_with_settings(settings);
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let output_errors = Rc::new(Cell::new(0));
+    let handler = CorruptResetProbeHandler {
+        events_tx,
+        sender: harness.sender.clone(),
+        output_errors: Rc::clone(&output_errors),
+    };
+    let control_tx = harness.control_tx;
+
+    let (server_io, mut client_io) = io::duplex(16384);
+    let (server_reader, server_writer) = io::split(server_io);
+    let first_msg = build_peer_logon(1, 30);
+    let session_task = task::spawn_local(async move {
+        let input = InputStream::new(server_reader, DEFAULT_MAX_MESSAGE_SIZE);
+        let mut storage = harness.storage;
+        session_loop(
+            SessionOpening::FirstMessage(Ok(first_msg)),
+            input,
+            server_writer,
+            harness.engine,
+            &mut storage,
+            handler,
+            harness.sender,
+            harness.app_rx,
+            harness.control_rx,
+        )
+        .await;
+        storage
+    });
+
+    logon_handshake(&mut client_io, &mut events_rx).await;
+
+    control_tx
+        .send(ControlMsg::ResetRunningSession)
+        .await
+        .unwrap();
+
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::SessionEnd(SessionEndSnapshot {
+            context: EndContext::ResetPreparation,
+            termination: TerminationSnapshot::SerializeError(SerializeErrorSnapshot::EmptyValue),
+            reset_unconfirmed: false,
+        })
+    );
+    let mut storage = session_task.await.unwrap();
+    assert_eq!(output_errors.get(), 1);
+
+    let mut trailing = Vec::new();
+    client_io.read_to_end(&mut trailing).await.unwrap();
+    assert!(
+        trailing.is_empty(),
+        "unsent reset probe and staged app send must not reach the wire: {:?}",
+        String::from_utf8_lossy(&trailing)
+    );
+    assert_eq!(storage.next_sender_msg_seq_num().get(), 3);
+    let archived = storage.fetch(nz_seq(2), nz_seq(2)).await.unwrap();
+    assert!(
+        from_utf8(archived)
+            .expect("wire is ASCII")
+            .contains("\x0135=D\x01")
+    );
+}
+
+/// `finish_staged_sends` closes `app_rx` before running finalization callbacks,
+/// so a callback that attempts to re-stage through `Sender` gets
+/// `SendError::Closed` instead of extending the archive loop indefinitely.
+#[tokio::test]
+async fn finish_staged_sends_closes_queue_before_callbacks_can_restage() {
+    struct RestageDuringArchive {
+        tx: sender::Sender<Message>,
+        restage_closed: usize,
+    }
+
+    impl SessionHandler<Message> for RestageDuringArchive {
+        async fn on_session_ready(&mut self, _: &SessionId, _: sender::Sender<Message>) {}
+        async fn on_session_end(&mut self, _: &SessionId, _: SessionEnd) {}
+        async fn on_app_msg_in(&mut self, _: Box<Message>) -> InputAction {
+            InputAction::Accept
+        }
+        fn on_app_msg_out(&mut self, _msg: &mut Message) {
+            if matches!(
+                self.tx
+                    .send(test_helpers::new_order_single_with_empty_header()),
+                Err(sender::SendError::Closed(_))
+            ) {
+                self.restage_closed += 1;
+            }
+        }
+        fn on_output_error(&mut self, _msg: Box<Message>, _error: &SerializeError) {}
+    }
+
+    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
+    let (tx, mut app_rx) = sender::channel::<Message>(TimerBackend::Tokio);
+    tx.send(test_helpers::new_order_single_with_empty_header())
+        .unwrap();
+
+    let mut handler = RestageDuringArchive {
+        tx,
+        restage_closed: 0,
+    };
+    finish_staged_sends(&mut engine, &mut storage, &mut handler, &mut app_rx);
+
+    assert_eq!(handler.restage_closed, 1);
+    assert_eq!(app_rx.len(), 0);
+    assert_eq!(storage.next_sender_msg_seq_num().get(), 2);
 }

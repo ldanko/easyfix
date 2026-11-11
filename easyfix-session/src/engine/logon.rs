@@ -187,8 +187,11 @@ impl<M: SessionMessage> SessionEngine<M> {
         let reset_seq_num_flag = logon.reset_seq_num_flag.unwrap_or(false);
 
         // Verify the header before judging reset permission and ACK fields.
-        // Logon's too-high handling follows its acknowledgement. A local
-        // reset ACK has its sequence number checked together with tag 141.
+        // Logon's too-high handling follows its acknowledgement (including
+        // retransmitted reset Logons in `ResetProbe`, so a malformed
+        // PossDupFlag=Y header such as missing OrigSendingTime(122) draws its
+        // normal Reject rather than aborting preparation). A local reset ACK
+        // has its sequence number checked together with tag 141.
         if let Some(hr) = self.validate(
             header,
             MsgTypeField::from(MsgTypeBase::Logon),
@@ -207,7 +210,7 @@ impl<M: SessionMessage> SessionEngine<M> {
                 return Ok(Some(ValidationResult::Failure(failure)));
             }
         } else if reset_seq_num_flag
-            && self.answers_logon()
+            && (self.answers_logon() || self.state.logon_state == LogonState::ResetProbe)
             && header.poss_dup_flag.unwrap_or(false)
         {
             return self
@@ -287,6 +290,12 @@ impl<M: SessionMessage> SessionEngine<M> {
             return Ok(ValidationResult::Handled);
         }
         if header.msg_seq_num > next_target {
+            if self.state.logon_state == LogonState::ResetProbe {
+                self.abort_reset_preparation(fix_str!(
+                    "Sequence number reset preparation aborted by sequence gap"
+                ));
+                return Ok(ValidationResult::Handled);
+            }
             return Ok(ValidationResult::Enqueue);
         }
         self.consume_seq_num(MsgTypeBase::Logon.into(), header.msg_seq_num, storage)?;
@@ -295,7 +304,12 @@ impl<M: SessionMessage> SessionEngine<M> {
 
     /// Check the numbering and permission for a new peer reset request.
     fn check_peer_reset(&self, seq_num: SeqNum) -> Option<ValidationFailure> {
-        let (error, text) = if seq_num != 1 {
+        let (error, text) = if matches!(self.state.logon_state, LogonState::ResetProbe) {
+            (
+                ValidationError::SimultaneousReset,
+                Cow::Borrowed(fix_str!("Simultaneous sequence number reset is not supported")),
+            )
+        } else if seq_num != 1 {
             (
                 ValidationError::InvalidResetSequenceNumber,
                 Cow::Owned(FixString::from_ascii_lossy(
@@ -316,10 +330,8 @@ impl<M: SessionMessage> SessionEngine<M> {
                     "Resetting the sequence number upon FIX connection establishment is not supported"
                 )),
             )
-        } else if matches!(
-            self.state.logon_state,
-            LogonState::Established | LogonState::ResetPending | LogonState::ResetProbe
-        ) && !self.session_settings.accept_reset_in_session
+        } else if matches!(self.state.logon_state, LogonState::Established)
+            && !self.session_settings.accept_reset_in_session
         {
             (
                 ValidationError::ResetNotAllowedInSession,
@@ -396,23 +408,19 @@ impl<M: SessionMessage> SessionEngine<M> {
     // initial one on the acceptor (Idle) and a mid-session reset from either
     // peer (Established). The connection role does not decide it - §4.4.2
     // has the counterparties agree which side initiates the daily reset, and
-    // "the peer receiving the Logon(35=A) message ... should send a
+    // "The peer receiving the Logon(35=A) message should ... send a
     // Logon(35=A) acknowledgement". LogonSent and ResetSent await an answer
     // to our own Logon; in LogoutSent the session is going down and must not
     // be revived with an ACK.
     pub(super) fn answers_logon(&self) -> bool {
         matches!(
             self.state.logon_state,
-            LogonState::Idle
-                | LogonState::Established
-                | LogonState::ResetPending
-                | LogonState::ResetProbe
+            LogonState::Idle | LogonState::Established
         )
     }
 
     /// Apply a validated, application-accepted Logon: acknowledge a peer
-    /// request or complete our exchange. In LogoutSent, preserve the
-    /// existing state and deadline instead of reviving the connection.
+    /// request or complete our exchange.
     pub(super) fn process_logon<S: MessagesStorage>(
         &mut self,
         header: &HeaderBase<'_>,
@@ -449,12 +457,8 @@ impl<M: SessionMessage> SessionEngine<M> {
         }
 
         // 2. Transition to Established.
-        if !matches!(self.state.logon_state, LogonState::LogoutSent { .. }) {
-            self.state.logon_state = LogonState::Established;
-        }
+        self.state.logon_state = LogonState::Established;
         self.state.reset_probe_id = None;
-        self.state.reset_barrier_ids.clear();
-        self.state.probe_stale = false;
 
         // Whether tag 789 is in play at all: the setting, plus the peer
         // having offered one (we mirror its capability rather than impose
@@ -663,9 +667,9 @@ impl<M: SessionMessage> SessionEngine<M> {
         };
 
         // In Idle, adopt and echo the initiator's HeartBtInt verbatim. In
-        // Established/ResetPending/ResetProbe, validate_logon has required the
-        // existing effective value. Refusal is via Logout, never a counter-
-        // proposal (Session Layer Sections 4.3.4 and 4.3.5.1).
+        // Established, validate_logon has required the existing effective
+        // value. Refusal is via Logout, never a counter-proposal (Session
+        // Layer Sections 4.3.4 and 4.3.5.1).
         // Rewriting tag 108 from on_admin_msg_out would disagree with timers.
         // Echo 141 only for the peer-requested renumbering; our own reset ACK
         // never comes through this path (Session Layer Section 4.4.2).

@@ -537,7 +537,7 @@ where
         };
         // Publish control with the reservation, before the task's first poll,
         // so an immediately following logout or disconnect reaches this task.
-        let (control_tx, control_rx) = mpsc::channel::<ControlMsg>(4);
+        let (control_tx, control_rx) = mpsc::channel(4);
         *self.inner.current_session.borrow_mut() = Some(control_tx);
 
         Ok(ReservedSession {
@@ -558,7 +558,11 @@ where
     /// session has closed; use [`await_session_closed`](Self::await_session_closed)
     /// to wait for closure.
     /// If `disconnect` is true, close after sending Logout without waiting
-    /// for the peer's response. Otherwise wait for its response or timeout.
+    /// for the peer's response. Otherwise wait for its response or timeout,
+    /// except while a local sequence-number reset is unconfirmed, which closes
+    /// immediately and reports
+    /// [`SessionEnd::reset_unconfirmed`](crate::SessionEnd::reset_unconfirmed)
+    /// as `true`.
     /// Repeating the request sends no additional Logout. With `disconnect`
     /// true it ends the wait; otherwise the original deadline is unchanged.
     /// Closure without waiting reports
@@ -588,11 +592,16 @@ where
     /// Agree the timing and initiating side with the peer, which must accept
     /// in-session resets (FIX Session Layer Section 4.4.2).
     ///
-    /// Once preparation succeeds, resets the counters and discards resend
-    /// history. Queued outgoing application messages remain queued and are
-    /// sent in order with new sequence numbers after acknowledgement.
-    /// `Ok(())` does not confirm completion; requests outside an established
-    /// session or during another reset are ignored.
+    /// Sends a single `TestRequest` probe if the session is established and
+    /// clean; once its matching `Heartbeat` arrives, resets the counters and
+    /// discards resend history. Queued outgoing application messages remain
+    /// queued and are sent in order with new sequence numbers after
+    /// acknowledgement. If recovery or a keep-alive probe is active when the
+    /// request is processed, or interrupts the probe, the session sends Logout
+    /// and disconnects with
+    /// [`SessionEndReason::ResetPreparationAborted`](crate::SessionEndReason::ResetPreparationAborted)
+    /// before resetting storage. `Ok(())` does not confirm completion; requests
+    /// outside an established session or during another reset are ignored.
     ///
     /// See [session resets](crate::session_reset) for preparation, time limits,
     /// callbacks and recovery after failure.
