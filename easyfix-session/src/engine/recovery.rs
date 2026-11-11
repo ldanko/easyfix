@@ -1,6 +1,8 @@
 //! Incoming gap recovery and outgoing retransmission.
 
-use std::{borrow::Cow, mem, ops::RangeInclusive, time::Instant};
+#[cfg(test)]
+use std::ops::RangeInclusive;
+use std::{borrow::Cow, collections::BTreeMap, mem, ops::Range};
 
 use easyfix_core::{
     base_messages::{AdminBase, HeaderBase, MsgTypeBase, ResendRequestBase, SequenceResetBase},
@@ -10,13 +12,31 @@ use easyfix_core::{
 use tracing::{debug, error, info, warn};
 
 use super::{
-    FatalError, HandlerResult, InboundRecovery, InputResult, PendingOutput, SessionEngine,
-    ValidationResult,
+    ClosingMode, FatalError, HandlerResult, InputResult, PendingOutput, QueuedEntry, SessionEngine,
 };
-use crate::{application::TimeoutKind, messages_storage::MessagesStorage, session_id::SessionId};
+use crate::{
+    application::{SessionHandler, TimeoutKind},
+    messages_storage::MessagesStorage,
+    session_id::SessionId,
+};
+
+/// Next action for driving outgoing replay in [`SessionEngine`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResendStep {
+    /// No active or pending resend work remains.
+    Done,
+    /// One resend slot was processed synchronously without a storage read.
+    Advanced,
+    /// Fetch stored message `seq` (with prefetch hint `end`) and pass its
+    /// bytes to [`SessionEngine::process_resend_bytes`].
+    Fetch {
+        seq: NonZeroSeqNum,
+        end: NonZeroSeqNum,
+    },
+}
 
 /// Build the `SequenceReset`-GapFill message serialized by both the
-/// runtime scratch path and the registration-time size probe
+/// runtime transient path and the registration-time size probe
 /// ([`validate_gap_fill_fits`]).
 fn build_gap_fill<M: SessionMessage>(
     session_id: &SessionId,
@@ -51,29 +71,13 @@ fn build_gap_fill<M: SessionMessage>(
     ))
 }
 
-/// Validate at registration time that `max_message_size` can hold the
-/// largest possible `SequenceReset`-GapFill for this session identity.
-///
-/// The gap-fill's only variable-length parts are the seq num digit counts
-/// (maximal at `SeqNum::MAX - 1` and `SeqNum::MAX`), the optional
-/// `PossDupFlag` (included), and
-/// `SendingTime`, whose width is fixed by `time_precision`. A successful
-/// probe therefore proves every gap-fill the engine can emit fits the
-/// scratch buffer, which is what lets `write_gap_fill_to_scratch` treat
-/// serialization failure as unreachable. Keep it a real serialization
-/// rather than a size calculation - that is what makes the other failure
-/// modes unreachable too.
-///
-/// That proof holds only while `time_precision` is the value the session
-/// will actually run with - pass it from the same `SessionSettings`. The
-/// error is one-sided: a probe wider than the runtime merely overestimates,
-/// but a narrower one (`Millis` probing for a `Nanos` session: six bytes)
-/// under-measures and the unreachability claim goes with it.
-///
-/// On failure returns the approximate number of bytes required (measured
-/// with a wider BodyLength placeholder, so it may overcount by a few
-/// bytes).
-pub(crate) fn validate_gap_fill_fits<M: SessionMessage>(
+/// Validate at registration time that `max_message_size` can serialize the
+/// worst-case `SequenceReset`-GapFill (`SeqNum::MAX - 1` -> `SeqNum::MAX`,
+/// `PossDupFlag=Y`) at `time_precision`. Returns the approximate required size
+/// on failure.
+// Must run real serialization with the session's `time_precision` so runtime
+// gap-fill serialization failure remains unreachable.
+pub(super) fn validate_gap_fill_fits<M: SessionMessage>(
     session_id: &SessionId,
     max_message_size: usize,
     time_precision: TimePrecision,
@@ -106,38 +110,25 @@ impl<M: SessionMessage> SessionEngine<M> {
             .as_ref()
             .is_none_or(|range| next_expected > *range.end())
         {
-            self.state.inbound_recovery = None;
+            self.state.inbound_recovery_target = None;
+            self.timers.disarm_inbound_recovery();
         } else if self
             .state
-            .inbound_recovery
-            .as_ref()
-            .is_none_or(|recovery| next_expected > recovery.next_expected)
+            .inbound_recovery_target
+            .is_none_or(|prev| next_expected > prev)
         {
-            self.state.inbound_recovery = Some(InboundRecovery {
-                next_expected,
-                progressed_at: self.timer_backend.now(),
-            });
+            self.state.inbound_recovery_target = Some(next_expected);
+            self.timers
+                .arm_inbound_recovery(self.session_settings.inbound_recovery_timeout);
         }
     }
 
-    pub(crate) fn inbound_recovery_deadline(&self) -> Option<Instant> {
-        if self.should_leave_loop() {
-            return None;
+    pub(super) fn on_inbound_recovery_timeout(&mut self) {
+        if self.loop_exit().is_some() {
+            return;
         }
-        self.state
-            .inbound_recovery
-            .as_ref()?
-            .progressed_at
-            .checked_add(self.session_settings.inbound_recovery_timeout)
-    }
-
-    pub(crate) fn check_inbound_recovery_timeout(&mut self) {
-        if self
-            .inbound_recovery_deadline()
-            .is_some_and(|at| self.timer_backend.now() >= at)
-            && let Some(recovery) = &self.state.inbound_recovery
-        {
-            let expected = recovery.next_expected;
+        if let Some(expected) = self.state.inbound_recovery_target.take() {
+            self.timers.disarm_inbound_recovery();
             warn!(
                 expected,
                 "Inbound recovery made no progress before its deadline"
@@ -146,7 +137,15 @@ impl<M: SessionMessage> SessionEngine<M> {
                 format!("Inbound recovery timeout, expecting MsgSeqNum {expected}").into_bytes(),
             );
             self.push_logout(None, Some(Cow::Owned(text)));
-            self.end_timeout(TimeoutKind::InboundRecovery);
+            self.end_timeout(TimeoutKind::InboundRecovery, ClosingMode::FlushAdmin);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn check_inbound_recovery_timeout(&mut self) {
+        let now = self.timers.now();
+        if self.loop_exit().is_none() && self.timers.take_expired_inbound_recovery(now) {
+            self.on_inbound_recovery_timeout();
         }
     }
 
@@ -159,8 +158,8 @@ impl<M: SessionMessage> SessionEngine<M> {
 
     // Completing one range may expose another gap among messages already
     // parked. Request it now: the peer need not send any further fresh input.
-    pub(crate) fn request_next_queued_gap(&mut self, storage: &impl MessagesStorage) {
-        if !self.should_leave_loop()
+    pub(super) fn request_next_queued_gap(&mut self, storage: &impl MessagesStorage) {
+        if self.loop_exit().is_none()
             && self.inbound_recovery_finished(storage)
             && let Some(seq) = self.lowest_queued_seq_num()
             && seq > storage.next_target_msg_seq_num().get()
@@ -169,28 +168,35 @@ impl<M: SessionMessage> SessionEngine<M> {
         }
     }
 
-    pub(crate) fn has_pending_resends(&self) -> bool {
-        !self.pending_resends.is_empty()
+    /// Whether an outgoing replay range is currently active.
+    pub(crate) fn has_active_resend(&self) -> bool {
+        self.state.active_resend.is_some()
     }
 
-    /// Whether `seq_num` is parked in the out-of-order queue.
-    ///
-    /// Passed the next expected target, this answers whether
-    /// [`Self::next_queued_message`] would return `Some` - which is how the IO
-    /// loop decides the queue can still make progress and keeps iterating
-    /// rather than blocking on the event select mid-drain. Note it is a
-    /// question about one sequence number, not "is the queue non-empty":
-    /// messages parked beyond a still-open gap are not processable, and
-    /// treating them as work would spin the loop.
+    /// Whether an outgoing replay range is active or queued.
+    pub(crate) fn has_resend_work(&self) -> bool {
+        self.state.active_resend.is_some() || !self.pending_resends.is_empty()
+    }
+
+    /// Promote the next non-empty queued resend range into `active_resend` if
+    /// no range is currently active.
+    pub(crate) fn activate_pending_resend(&mut self) {
+        let _ = self.current_resend_slot();
+    }
+
+    /// Enqueue a resend range directly for IO-layer replay unit tests.
+    #[cfg(test)]
+    pub(crate) fn queue_resend(&mut self, range: RangeInclusive<SeqNum>) {
+        self.pending_resends.push_back(range);
+    }
+
+    /// Whether `seq_num` is parked in the out-of-order queue (i.e. whether
+    /// [`Self::next_queued_message`] can make progress at `seq_num`).
     pub(crate) fn has_queued_message(&self, seq_num: SeqNum) -> bool {
         self.state.queue.contains_key(&seq_num)
     }
 
-    pub(crate) fn take_pending_resend(&mut self) -> Option<RangeInclusive<SeqNum>> {
-        self.pending_resends.pop_front()
-    }
-
-    /// Push a ResendRequest<2> to admin_output.
+    /// Push a `ResendRequest<2>` to the outbound queue.
     pub(super) fn send_resend_request(&mut self, begin_seq_no: SeqNum, end_seq_no: SeqNum) {
         self.push_admin(AdminBase::ResendRequest(ResendRequestBase {
             begin_seq_no,
@@ -203,27 +209,14 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.state.queue.first_key_value().map(|(&k, _)| k)
     }
 
-    /// Drop parked out-of-order messages the incoming counter has jumped
-    /// over. Call after every jump of `NextNumIn` that is not a plain
-    /// increment.
+    /// Drop parked out-of-order messages skipped by a `NextNumIn` jump
+    /// (Test Cases Scenarios 10(b), 11(a)), logging any lost deferred entries.
     fn discard_queued_below(&mut self, next_target: SeqNum) {
-        // The queue is drained only at exactly `NextNumIn`, and the counter
-        // never goes down, so an entry below it can never be dispatched
-        // again - it would only pin memory and defeat the clamp in
-        // `request_resend`, which reads the lowest key in the queue.
-        //
-        // Reaching this with a non-empty cut means the peer's SequenceReset
-        // skipped over numbers it had already transmitted, and those
-        // messages are lost to the application. The spec still mandates
-        // honouring the jump (Session Test Cases Scenario 10b / 11a), so
-        // reporting it is the only lever left.
         let kept = self.state.queue.split_off(&next_target);
         let discarded = mem::replace(&mut self.state.queue, kept);
-        if let (Some((&first, _)), Some((&last, _))) =
-            (discarded.first_key_value(), discarded.last_key_value())
-        {
+        if let Some((count, first, last)) = deferred_discard_summary(&discarded) {
             error!(
-                count = discarded.len(),
+                count,
                 first,
                 last,
                 next_target,
@@ -234,43 +227,20 @@ impl<M: SessionMessage> SessionEngine<M> {
         }
     }
 
-    /// Drop every piece of in-flight recovery state. Call wherever the
-    /// sequence counters are renumbered on a live connection.
+    /// Drop all in-flight recovery state when counters are renumbered on a live
+    /// connection (FIX Session Layer §4.4.2).
     pub(super) fn discard_recovery_state(&mut self) {
-        // A reset starts "a new set of sequence numbers" on both sides
-        // (Session Layer 4.4.2), so anything naming the old numbering is
-        // meaningless afterwards: the ranges the peer asked us to resend
-        // (the store they came from is cleared together with the counters -
-        // draining them would put gap-fills stamped with discarded numbers
-        // on the wire), the gap-fill accumulating over such a range, the
-        // range we asked the peer for (kept, it would only suppress requests
-        // for new-numbering gaps that happen to fall inside it), and the
-        // messages parked behind a gap the reset closed by fiat.
-        //
-        // The IO loop's own `active_resend` needs no clearing here. At
-        // connection start the loop has not begun. Live resets run during
-        // input dispatch: an accepted peer Logon or a fresh probe Heartbeat.
-        // The loop holds both fresh input and the queued drain until active
-        // and pending replays finish; queued work makes a probe stale and
-        // cannot start our reset. Keep those gates:
-        // dispatching input during a replay could renumber the session while
-        // its remaining output still names the old numbering.
+        self.state.active_resend = None;
         self.pending_resends.clear();
         self.gap_fill_range = None;
         self.state.resend_range = None;
-        self.state.inbound_recovery = None;
+        self.state.inbound_recovery_target = None;
+        self.timers.disarm_inbound_recovery();
 
-        // Parked messages were received and are now lost to the application.
-        // The peer was supposed to close its gaps before resetting (4.4.2
-        // suggests a TestRequest/Heartbeat round trip for exactly that), so
-        // a non-empty cut is the peer's doing and worth reporting, as in
-        // `discard_queued_below`.
         let discarded = mem::take(&mut self.state.queue);
-        if let (Some((&first, _)), Some((&last, _))) =
-            (discarded.first_key_value(), discarded.last_key_value())
-        {
+        if let Some((count, first, last)) = deferred_discard_summary(&discarded) {
             error!(
-                count = discarded.len(),
+                count,
                 first,
                 last,
                 "Discarding parked out-of-order messages on sequence reset; they \
@@ -336,7 +306,8 @@ impl<M: SessionMessage> SessionEngine<M> {
             && begin_seq_no > *range.end()
         {
             self.state.resend_range = None;
-            self.state.inbound_recovery = None;
+            self.state.inbound_recovery_target = None;
+            self.timers.disarm_inbound_recovery();
         }
 
         // Suppress only a request fully covered by the still-outstanding
@@ -367,22 +338,12 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.track_inbound_recovery(begin_seq_no);
     }
 
-    pub(super) fn on_resend_request<S: MessagesStorage>(
-        &mut self,
-        header: &HeaderBase<'_>,
-        resend_request: ResendRequestBase,
-        storage: &mut S,
-    ) -> Option<ValidationResult> {
-        self.validate_resend_request(header, resend_request, storage)
-    }
-
     pub(super) fn process_resend_request<S: MessagesStorage>(
         &mut self,
-        header: &HeaderBase<'_>,
+        msg_seq_num: SeqNum,
         resend_request: ResendRequestBase,
         storage: &mut S,
     ) -> Result<HandlerResult, FatalError> {
-        let msg_seq_num = header.msg_seq_num;
         let begin_seq_no = resend_request.begin_seq_no;
         let end_seq_no = resend_request.end_seq_no;
 
@@ -396,11 +357,7 @@ impl<M: SessionMessage> SessionEngine<M> {
             end_seq_no
         };
 
-        // A begin at or above our sender counter asks for messages we never
-        // sent. The value is well-formed, and a peer that outlived our
-        // storage produces it legitimately, so it is not a Reject - but
-        // the resulting range is empty and the peer gets nothing back.
-        // Say so, or the condition passes unrecorded on both sides.
+        // Valid request for messages we never sent: empty range, warn only.
         if begin_seq_no >= next_sender {
             warn!(
                 "ResendRequest BeginSeqNo<7> {begin_seq_no} at or above next sender \
@@ -409,15 +366,15 @@ impl<M: SessionMessage> SessionEngine<M> {
         }
 
         info!("Received ResendRequest FROM: {begin_seq_no} TO: {adjusted_end}");
-        self.pending_resends.push_back(begin_seq_no..=adjusted_end);
+        if begin_seq_no <= adjusted_end {
+            self.pending_resends.push_back(begin_seq_no..=adjusted_end);
+        }
 
-        // Manual too-high check - `validate_resend_request` skipped it during
-        // the validation phase. `apply_processing_outcome` handles enqueue
-        // and ResendRequest
-        // for the gap.
+        // `SeqPolicy::SkipTooHigh` deferred gap detection so replay executes
+        // first (§4.8.8); park `QueuedEntry::AlreadyProcessed` on a gap.
         let next_target = storage.next_target_msg_seq_num().get();
         if msg_seq_num > next_target {
-            return Ok(HandlerResult::Enqueue);
+            return Ok(HandlerResult::EnqueueProcessed);
         }
 
         if next_target == msg_seq_num {
@@ -427,18 +384,8 @@ impl<M: SessionMessage> SessionEngine<M> {
         Ok(HandlerResult::Handled)
     }
 
-    pub(super) fn on_sequence_reset<S: MessagesStorage>(
-        &mut self,
-        header: &HeaderBase<'_>,
-        sequence_reset: SequenceResetBase,
-        storage: &mut S,
-    ) -> Option<ValidationResult> {
-        self.validate_sequence_reset(header, sequence_reset, storage)
-    }
-
     pub(super) fn process_sequence_reset<S: MessagesStorage>(
         &mut self,
-        _header: &HeaderBase<'_>,
         sequence_reset: SequenceResetBase,
         storage: &mut S,
     ) -> Result<HandlerResult, FatalError> {
@@ -467,14 +414,12 @@ impl<M: SessionMessage> SessionEngine<M> {
 
     /// Should this message be gap-filled during resend? Returns true
     /// for admin messages except Reject.
-    pub(crate) fn resend_as_gap_fill(&self, msg: &M) -> bool {
+    fn resend_as_gap_fill(&self, msg: &M) -> bool {
         msg.msg_cat() == MsgCat::Admin && msg.msg_type() != MsgTypeBase::Reject
     }
 
     /// Accumulate a seq num into the current gap-fill range.
-    /// Called by the resend IO loop when [`Self::resend_as_gap_fill`] or the
-    /// application's `should_gap_fill` elects gap-fill, or history is disabled.
-    pub(crate) fn accumulate_resend_gap(&mut self, seq_num: SeqNum) {
+    fn accumulate_resend_gap(&mut self, seq_num: SeqNum) {
         match &mut self.gap_fill_range {
             Some((_begin, end)) => *end = seq_num,
             None => self.gap_fill_range = Some((seq_num, seq_num)),
@@ -482,17 +427,17 @@ impl<M: SessionMessage> SessionEngine<M> {
     }
 
     /// Whether skipped messages await a gap-fill response.
-    pub(crate) fn has_accumulated_resend_gap(&self) -> bool {
+    pub(super) fn has_accumulated_resend_gap(&self) -> bool {
         self.gap_fill_range.is_some()
     }
 
-    /// Serialize a `SequenceReset`-GapFill into the scratch buffer.
-    fn write_gap_fill_to_scratch(
+    /// Serialize a `SequenceReset`-GapFill into the transient arena.
+    fn write_gap_fill_to_transient(
         &mut self,
         msg_seq_num: SeqNum,
         new_seq_no: SeqNum,
         poss_dup_flag: Option<bool>,
-    ) -> Result<usize, FatalError> {
+    ) -> Result<Range<usize>, FatalError> {
         let gap_fill = build_gap_fill::<M>(
             &self.session_id,
             msg_seq_num,
@@ -500,8 +445,7 @@ impl<M: SessionMessage> SessionEngine<M> {
             poss_dup_flag,
             self.session_settings.time_precision,
         );
-        self.scratch
-            .write(|buf| gap_fill.serialize(buf))
+        self.write_transient(|buf| gap_fill.serialize(buf))
             .map_err(|error| {
                 error!(
                     msg_seq_num,
@@ -512,10 +456,9 @@ impl<M: SessionMessage> SessionEngine<M> {
     }
 
     /// Flush any accumulated gap-fill range as a SequenceReset-GapFill
-    /// written to the scratch buffer and pushed as `PendingOutput::Transient`.
-    /// No-op if no gap is accumulating.
-    /// Flush pending scratch output before calling. Serialization failure is fatal.
-    pub(crate) fn flush_resend_gap(&mut self) -> Result<(), FatalError> {
+    /// written to the transient arena and pushed as `PendingOutput::Transient`.
+    /// No-op if no gap is accumulating. Serialization failure is fatal.
+    fn flush_resend_gap(&mut self) -> Result<(), FatalError> {
         self.ensure_healthy()?;
         let Some((begin, end)) = self.gap_fill_range.take() else {
             return Ok(());
@@ -527,73 +470,168 @@ impl<M: SessionMessage> SessionEngine<M> {
         let new_seq_no = end + 1;
         debug!("Resending messages from {begin} to {end} as gap fill (NewSeqNo={new_seq_no})");
 
-        let len = self.write_gap_fill_to_scratch(begin, new_seq_no, Some(true))?;
-        self.output.push_back(PendingOutput::Transient { len });
+        let range = self.write_gap_fill_to_transient(begin, new_seq_no, Some(true))?;
+        self.output.push_back(PendingOutput::Transient(range));
         Ok(())
     }
 
-    /// Resend one stored message. Deserializes the stored bytes, sets
-    /// PossDupFlag=Y and OrigSendingTime, re-serializes into scratch,
-    /// and pushes `PendingOutput::Transient`.
-    ///
-    /// Flush pending scratch output before calling. Decoding or serialization
-    /// failure is fatal. The stored bytes remain unchanged.
-    pub(crate) fn process_resend_message(
+    /// Ensure `active_resend` holds a non-empty range, promoting from
+    /// `pending_resends` as needed, and return its current `(seq_num, end)`.
+    fn current_resend_slot(&mut self) -> Option<(SeqNum, SeqNum)> {
+        loop {
+            if let Some(range) = &self.state.active_resend {
+                let start = *range.start();
+                let end = *range.end();
+                if start <= end {
+                    return Some((start, end));
+                }
+                self.state.active_resend = None;
+            }
+            self.state.active_resend = Some(self.pending_resends.pop_front()?);
+        }
+    }
+
+    /// Advance `active_resend` past `seq_num`, flushing any trailing
+    /// accumulated gap-fill when the active range finishes.
+    fn advance_resend_cursor(
         &mut self,
         seq_num: SeqNum,
-        msg_bytes: &[u8],
+        range_end: SeqNum,
     ) -> Result<(), FatalError> {
-        self.ensure_healthy()?;
-        let mut msg = M::from_bytes(msg_bytes).map_err(|error| {
-            error!(seq_num, "Failed to decode stored message for resend");
-            self.fail_storage("replay_decode", &error)
-        })?;
-        msg.set_orig_sending_time(Some(msg.sending_time()));
-        msg.set_sending_time(UtcTimestamp::now(self.session_settings.time_precision));
-        msg.set_poss_dup_flag(Some(true));
-        let len = self
-            .scratch
-            .write(|buf| msg.serialize(buf))
-            .map_err(|error| {
-                error!(
-                    seq_num,
-                    %error,
-                    "Failed to serialize stored message for resend"
-                );
-                self.fail_storage("replay_serialize", &error)
-            })?;
-        self.output.push_back(PendingOutput::Transient { len });
+        if seq_num < range_end {
+            self.state.active_resend = Some((seq_num + 1)..=range_end);
+        } else {
+            self.state.active_resend = None;
+            if self.gap_fill_range.is_some() {
+                self.flush_resend_gap()?;
+            }
+        }
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(super) fn queued_count(&self) -> usize {
-        self.state.queue.len()
+    /// Prepare the next outgoing resend slot.
+    ///
+    /// Automatically promotes queued ranges from `pending_resends`. When
+    /// history is disabled (`!persist_messages`), accumulates the gap, advances
+    /// the cursor, flushes any trailing gap-fill at range end, and returns
+    /// [`ResendStep::Advanced`] without touching storage.
+    pub(crate) fn next_resend_step(&mut self) -> Result<ResendStep, FatalError> {
+        self.ensure_healthy()?;
+        if self.expire_terminating_timeouts() {
+            return Ok(ResendStep::Done);
+        }
+        let Some((seq_num, range_end)) = self.current_resend_slot() else {
+            return Ok(ResendStep::Done);
+        };
+
+        if !self.session_settings.persist_messages {
+            self.accumulate_resend_gap(seq_num);
+            self.advance_resend_cursor(seq_num, range_end)?;
+            return Ok(ResendStep::Advanced);
+        }
+
+        let (Some(seq), Some(end)) = (NonZeroSeqNum::new(seq_num), NonZeroSeqNum::new(range_end))
+        else {
+            return Err(self.fail_storage("replay range", &"zero sequence number"));
+        };
+        Ok(ResendStep::Fetch { seq, end })
+    }
+
+    /// Complete a [`ResendStep::Fetch`] with the stored message bytes.
+    ///
+    /// Decodes the stored message once, applies gap-fill policy, flushes any
+    /// preceding accumulated gap-fill and serializes the PossDup retransmission
+    /// into the transient arena in the same step when resending, advances the
+    /// resend cursor, and flushes any trailing gap-fill if the active range
+    /// just completed. Decoding or serialization failure is fatal; the stored
+    /// bytes remain unchanged.
+    pub(crate) fn process_resend_bytes<H: SessionHandler<M>>(
+        &mut self,
+        msg_bytes: &[u8],
+        handler: &mut H,
+    ) -> Result<(), FatalError> {
+        self.ensure_healthy()?;
+        let Some(range) = &self.state.active_resend else {
+            return Ok(());
+        };
+        let seq_num = *range.start();
+        let range_end = *range.end();
+
+        let mut msg = M::from_bytes(msg_bytes).map_err(|error| {
+            error!(%error, seq_num, operation = "decode replay", "failed to decode stored message");
+            self.fail_storage("decode replay", &error)
+        })?;
+
+        if self.resend_as_gap_fill(&msg) || handler.should_gap_fill(&msg) {
+            self.accumulate_resend_gap(seq_num);
+        } else {
+            if self.gap_fill_range.is_some() {
+                self.flush_resend_gap()?;
+            }
+            msg.set_orig_sending_time(Some(msg.sending_time()));
+            msg.set_sending_time(UtcTimestamp::now(self.session_settings.time_precision));
+            msg.set_poss_dup_flag(Some(true));
+            let range = self
+                .write_transient(|buf| msg.serialize(buf))
+                .map_err(|error| {
+                    error!(
+                        seq_num,
+                        %error,
+                        "Failed to serialize stored message for resend"
+                    );
+                    self.fail_storage("replay_serialize", &error)
+                })?;
+            self.output.push_back(PendingOutput::Transient(range));
+        }
+
+        self.advance_resend_cursor(seq_num, range_end)
     }
 
     /// Take the next queued out-of-order message after gap recovery.
-    /// Returns None when the queue is empty or the next message's
+    /// Returns `None` when the queue is empty or the next message's
     /// seq num hasn't been reached yet.
-    pub(crate) fn next_queued_message<S: MessagesStorage>(
+    pub(crate) fn next_queued_message<S: MessagesStorage, H: SessionHandler<M>>(
         &mut self,
         storage: &mut S,
+        handler: &mut H,
     ) -> Result<Option<InputResult<M>>, FatalError> {
         self.ensure_healthy()?;
+        if self.expire_terminating_timeouts() {
+            return Ok(None);
+        }
 
         let next_target = storage.next_target_msg_seq_num().get();
-        let Some(msg) = self.state.queue.remove(&next_target) else {
+        let Some(entry) = self.state.queue.remove(&next_target) else {
             return Ok(None);
         };
 
-        // Logon and ResendRequest were processed or deliberately ignored at
-        // initial receipt (a replayed reset Logon) - just consume the number.
-        let msg_type = msg.msg_type();
-        if msg_type == MsgTypeBase::Logon || msg_type == MsgTypeBase::ResendRequest {
-            self.advance_target(storage)?;
-            return Ok(Some(InputResult::Handled));
+        match entry {
+            QueuedEntry::AlreadyProcessed => {
+                self.advance_target(storage)?;
+                self.finish_input_step(storage)?;
+                Ok(Some(InputResult::Handled))
+            }
+            // Re-validate and dispatch in sequence without resetting inbound
+            // keep-alive tracking: wire receipt happened when first parked.
+            QueuedEntry::Deferred(msg) => {
+                self.dispatch_decoded_input(msg, storage, handler).map(Some)
+            }
         }
-
-        // All other messages: re-dispatch through on_input.
-        Ok(Some(self.on_input(msg, storage)?))
     }
+}
+
+fn deferred_discard_summary<M>(
+    discarded: &BTreeMap<SeqNum, QueuedEntry<M>>,
+) -> Option<(usize, SeqNum, SeqNum)> {
+    let mut count = 0;
+    let mut first = None;
+    let mut last = 0;
+    for (&seq, entry) in discarded {
+        if matches!(entry, QueuedEntry::Deferred(_)) {
+            count += 1;
+            first.get_or_insert(seq);
+            last = seq;
+        }
+    }
+    first.map(|first| (count, first, last))
 }

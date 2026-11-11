@@ -1,43 +1,73 @@
-use std::{assert_matches, borrow::Cow, num::NonZeroU16};
+use std::{assert_matches, borrow::Cow, io, num::NonZeroU16};
 
 use easyfix_core::{
-    base_messages::{
-        AdminBase, EncryptMethodBase, MsgTypeBase, SessionRejectReasonBase, SessionStatusBase,
-    },
-    basic_types::ApplVerId,
+    base_messages::{EncryptMethodBase, MsgTypeBase, SessionRejectReasonBase, SessionStatusBase},
+    basic_types::{ApplVerId, FixStr, Int, SeqNum},
     deserializer::raw_message,
     fix_str,
-    message::SessionMessage,
+    message::{HeaderAccess, SessionMessage},
 };
 use easyfix_test_messages::Message;
 use rstest::rstest;
-use tokio::time::Duration;
+use tokio::time::{self, Duration};
 
-use super::{
-    reset_support::reset_waiting_engine,
-    support::{assert_msg_type, limit},
+use super::support::{
+    EngineDriver, TimeoutEvent, assert_gap_fill, assert_logout_text, assert_msg_type,
+    assert_reject, assert_resend_request, assert_single_resend_request, expect_logon,
+    expect_logout, inbound_logon, inbound_logon_with,
 };
 use crate::{
-    application::{EndContext, InputAction, SessionEndReason, ValidationError},
-    engine::InputResult,
+    application::{
+        EndContext, InputAction, IoOperation, SessionEndReason, Termination, ValidationError,
+    },
     initiator::SessionStart,
-    messages_storage::MessagesStorage,
-    test_helpers,
-    test_helpers::{EngineBuilder, accept_input, as_admin, nz_seq, take_admin},
+    io::ControlMsg,
+    messages_storage::{InMemoryStorage, MessagesStorage},
+    settings::SessionSettings,
+    test_helpers::{self, nz_len, nz_seq},
 };
+
+#[derive(Clone, Copy, Debug)]
+enum OpeningRole {
+    Acceptor,
+    InitiatorResume,
+    InitiatorReset,
+}
+
+#[track_caller]
+fn seed_history_heartbeat() -> (InMemoryStorage, Vec<u8>) {
+    let mut seed = EngineDriver::logged_on(SessionSettings::default());
+    let out = seed.step_timeout(TimeoutEvent::Output);
+    assert_eq!(out.len(), 1);
+    let history = seed.last_raw_wire()[0].clone();
+    (seed.into_storage(), history)
+}
+
+#[track_caller]
+fn seed_sent_orders(count: usize) -> InMemoryStorage {
+    let mut seed = EngineDriver::logged_on(SessionSettings::default());
+    for _ in 0..count {
+        assert_eq!(seed.send_app_order().len(), 1);
+    }
+    seed.into_storage()
+}
+
+fn step_raw_bytes(driver: &mut EngineDriver, bytes: &[u8]) -> Vec<Message> {
+    match Message::from_raw_message(raw_message(bytes).unwrap().1) {
+        Ok(msg) => driver.step_input(msg),
+        Err(error) => driver.step_deserialize_error(error),
+    }
+}
 
 #[test]
 fn send_logon_request_produces_logon_and_sets_logon_sent() {
-    let (mut engine, mut store) = EngineBuilder::new().build();
-    assert!(!engine.is_logged_on());
-    engine
-        .send_logon_request(&mut store, SessionStart::Resume)
-        .unwrap();
-    let msg = take_admin(&mut engine);
-    assert_msg_type(&msg, MsgTypeBase::Logon);
-    // logon_sent should be set after send_logon_request
-    // (is_logged_on still false because logon_received is false)
-    assert!(!engine.is_logged_on());
+    let mut driver = EngineDriver::new(SessionSettings::default());
+    assert!(driver.send_app_order().is_empty());
+    let out = driver.open_initiator(SessionStart::Resume);
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logon);
+    // Still awaiting peer's Logon response, so app sends remain held.
+    assert!(driver.send_app_order().is_empty());
 }
 
 #[rstest]
@@ -45,38 +75,24 @@ fn unsupported_encrypt_method_logs_out_before_application_input(
     #[values(false, true)] initiator: bool,
     #[values("1", "2", "3", "4", "5", "6")] method: &'static str,
 ) {
-    let (mut engine, mut storage) = EngineBuilder::new().build();
+    let mut driver = EngineDriver::new(SessionSettings::default());
     if initiator {
-        engine
-            .send_logon_request(&mut storage, SessionStart::Resume)
-            .unwrap();
-        let _ = take_admin(&mut engine);
+        let _ = driver.open_initiator(SessionStart::Resume);
     }
     let bytes = test_helpers::logon_bytes_with_encrypt_method(1, method, false);
     let msg = Message::from_raw_message(raw_message(&bytes).unwrap().1).unwrap();
-    let InputResult::ValidationError { msg, failure } = engine.on_input(msg, &mut storage).unwrap()
-    else {
-        panic!("expected validation failure: {method}");
-    };
-    assert_eq!(failure.error, ValidationError::UnsupportedEncryptMethod);
-    assert!(!engine.has_admin_output());
-    assert!(!engine.should_disconnect());
-    assert_eq!(storage.next_target_msg_seq_num().get(), 1);
-    engine
-        .process_validation_failure(msg, failure, &mut storage)
-        .unwrap();
-    assert_eq!(
-        engine.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::InvalidLogonState)),
-        "{method}"
-    );
-    assert!(!engine.is_logged_on());
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
-    let logout = take_admin(&mut engine);
+    let out = driver.step_input(msg);
+
+    driver.assert_validation_error(1, ValidationError::UnsupportedEncryptMethod);
+    assert!(driver.handler().admin_in().is_empty());
+    driver.assert_closing(SessionEndReason::InvalidLogonState);
+    assert_eq!(driver.next_target(), 2);
+    assert_eq!(out.len(), 1);
     let expected = format!("Unsupported EncryptMethod(98) value {method}; only 0 is supported");
-    assert_matches!(as_admin(&logout), AdminBase::Logout(l)
-            if l.text.as_deref().is_some_and(|text| text.as_utf8() == expected));
-    assert!(engine.take_admin_output().is_none());
+    assert_eq!(
+        expect_logout(&out[0]).text.as_deref().map(FixStr::as_utf8),
+        Some(expected.as_str())
+    );
 }
 
 #[rstest]
@@ -90,125 +106,32 @@ fn invalid_encrypt_method_keeps_parser_reasons(
     #[case] method: &'static str,
     #[case] expected: SessionRejectReasonBase,
 ) {
-    let (mut engine, mut storage) = EngineBuilder::new().build();
+    let mut driver = EngineDriver::new(SessionSettings::default());
     let bytes = test_helpers::logon_bytes_with_encrypt_method(1, method, false);
     let error = Message::from_raw_message(raw_message(&bytes).unwrap().1).unwrap_err();
-    engine.on_deserialize_error(error, &mut storage).unwrap();
-    let reject = take_admin(&mut engine);
-    assert_matches!(as_admin(&reject), AdminBase::Reject(r)
-            if r.session_reject_reason == Some(expected.into()) && r.ref_tag_id == Some(98)
-                && r.ref_seq_num == 1 && r.ref_msg_type.as_deref() == Some(fix_str!("A")));
-    assert_msg_type(&take_admin(&mut engine), MsgTypeBase::Logout);
-    assert!(engine.take_admin_output().is_none());
-    assert_eq!(
-        engine.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
-    );
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
-}
+    let out = driver.step_deserialize_error(error);
 
-#[rstest]
-#[case(ValidationError::InvalidHeartBtInt, EngineBuilder::new(), 1, -1, None, None, false)]
-#[case(
-    ValidationError::HeartBtIntMismatch { expected: 30 },
-    EngineBuilder::new()
-        .logged_on()
-        .accept_reset_in_session(true),
-    1,
-    20,
-    Some(true),
-    None,
-    false,
-)]
-#[case(ValidationError::InvalidNextExpectedMsgSeqNum { next_sender: 1 }, EngineBuilder::new().enable_next_expected_msg_seq_num(), 1, 30, None, Some(0), false)]
-#[case(ValidationError::InvalidResetSequenceNumber, EngineBuilder::new().accept_reset_on_connect(true), 2, 30, Some(true), None, false)]
-#[case(
-    ValidationError::UnsolicitedReset,
-    EngineBuilder::new(),
-    1,
-    30,
-    Some(true),
-    None,
-    true
-)]
-#[case(ValidationError::ResetNotAllowedOnConnect, EngineBuilder::new().accept_reset_on_connect(false), 1, 30, Some(true), None, false)]
-#[case(
-    ValidationError::ResetNotAllowedInSession,
-    EngineBuilder::new()
-        .logged_on()
-        .accept_reset_in_session(false),
-    1,
-    30,
-    Some(true),
-    None,
-    false,
-)]
-fn logon_validation_reports_typed_failure_before_reacting(
-    #[case] expected: ValidationError,
-    #[case] builder: EngineBuilder,
-    #[case] seq: u32,
-    #[case] heartbeat: i64,
-    #[case] reset: Option<bool>,
-    #[case] next_expected: Option<u32>,
-    #[case] initiator: bool,
-) {
-    let (mut engine, mut storage) = builder.build();
-    if initiator {
-        engine
-            .send_logon_request(&mut storage, SessionStart::Resume)
-            .unwrap();
-        let _ = take_admin(&mut engine);
-    }
-    let before = engine.state.logon_state;
-    let msg = test_helpers::logon_with_options(
-        seq,
-        fix_str!("TARGET"),
-        fix_str!("SENDER"),
-        heartbeat,
-        reset,
-        next_expected,
-    );
-    let InputResult::ValidationError { msg, failure } = engine.on_input(msg, &mut storage).unwrap()
-    else {
-        panic!("expected validation failure: {expected:?}");
-    };
-    assert_eq!(failure.error, expected);
-    assert_eq!(msg.header.msg_seq_num, seq);
-    assert_eq!(engine.state.logon_state, before);
-    assert!(!engine.has_admin_output());
-    assert!(!engine.should_disconnect());
-    assert_eq!(storage.next_target_msg_seq_num().get(), 1);
-    engine
-        .process_validation_failure(msg, failure, &mut storage)
-        .unwrap();
-    assert!(engine.should_disconnect(), "{expected:?}");
-    assert!(engine.has_admin_output(), "{expected:?}");
+    assert_eq!(out.len(), 2);
+    let reject = assert_reject(&out[0], 1, Some(98), expected);
+    assert_eq!(reject.ref_msg_type.as_deref(), Some(fix_str!("A")));
+    assert_msg_type(&out[1], MsgTypeBase::Logout);
+    driver.assert_closing(SessionEndReason::InvalidLogonState);
+    assert_eq!(driver.next_target(), 2);
 }
 
 #[rstest]
 fn invalid_encrypt_method_does_not_override_header_verdict(
     #[values("1", "99")] method: &'static str,
 ) {
-    let (mut engine, mut storage) = EngineBuilder::new().build();
-    storage.set_next_target_msg_seq_num(nz_seq(5)).unwrap();
+    let mut driver = EngineDriver::new(SessionSettings::default());
+    driver.set_next_target(5);
     let bytes = test_helpers::logon_bytes_with_encrypt_method(1, method, false);
-    match Message::from_raw_message(raw_message(&bytes).unwrap().1) {
-        Ok(msg) => {
-            engine
-                .process_input_without_callback(msg, &mut storage)
-                .unwrap();
-        }
-        Err(error) => {
-            engine.on_deserialize_error(error, &mut storage).unwrap();
-        }
-    }
-    assert_eq!(
-        engine.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::MsgSeqNumTooLow))
-    );
-    assert_eq!(storage.next_target_msg_seq_num().get(), 5);
-    assert_msg_type(&take_admin(&mut engine), MsgTypeBase::Logout);
-    assert!(engine.take_admin_output().is_none());
+    let out = step_raw_bytes(&mut driver, &bytes);
+
+    driver.assert_closing(SessionEndReason::MsgSeqNumTooLow);
+    assert_eq!(driver.next_target(), 5);
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
 }
 
 #[rstest]
@@ -217,642 +140,397 @@ async fn unsupported_encrypt_method_reset_preserves_history(
     #[values(false, true)] running: bool,
     #[values("1", "99")] method: &'static str,
 ) {
-    let builder = EngineBuilder::new()
-        .accept_reset_on_connect(true)
-        .accept_reset_in_session(true);
-    let (mut engine, mut storage) = if running {
-        builder.logged_on().build()
-    } else {
-        builder.build()
-    };
-    let history = test_helpers::commit_heartbeat(&mut engine, &mut storage);
-    let _ = engine.take_pending();
+    let (mut storage, history) = seed_history_heartbeat();
     storage.set_next_sender_msg_seq_num(nz_seq(40)).unwrap();
+
+    let settings = SessionSettings {
+        accept_reset_on_connect: true,
+        accept_reset_in_session: true,
+        ..Default::default()
+    };
+    let mut driver = if running {
+        EngineDriver::logged_on_with_storage(settings, storage)
+    } else {
+        EngineDriver::with_storage(settings, storage)
+    };
+
     let bytes = test_helpers::logon_bytes_with_encrypt_method(1, method, true);
-    match Message::from_raw_message(raw_message(&bytes).unwrap().1) {
-        Ok(msg) => {
-            engine
-                .process_input_without_callback(msg, &mut storage)
-                .unwrap();
-        }
-        Err(error) => {
-            engine.on_deserialize_error(error, &mut storage).unwrap();
-        }
-    }
+    let out = step_raw_bytes(&mut driver, &bytes);
+    driver.assert_closing(SessionEndReason::InvalidLogonState);
     assert_eq!(
-        engine.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
-    );
-    assert_eq!(storage.next_sender_msg_seq_num().get(), 40);
-    assert_eq!(
-        storage.fetch(nz_seq(1), nz_seq(1)).await.unwrap(),
+        driver
+            .storage_mut()
+            .fetch(nz_seq(1), nz_seq(1))
+            .await
+            .unwrap(),
         history.as_slice()
     );
     if running && method == "99" {
-        // A failed body cannot establish ResetSeqNumFlag=Y. The
-        // existing logon-state gate wins before the body verdict.
-        assert_eq!(storage.next_target_msg_seq_num().get(), 1);
-        assert!(engine.take_admin_output().is_none());
+        // A failed body cannot establish ResetSeqNumFlag=Y; logon-state gate wins.
+        assert_eq!(driver.next_sender(), 40);
+        assert_eq!(driver.next_target(), 1);
+        assert!(out.is_empty());
         return;
     }
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
+    assert_eq!(driver.next_target(), 2);
     if method == "99" {
-        let reject = take_admin(&mut engine);
-        assert_matches!(as_admin(&reject), AdminBase::Reject(r)
-                if r.session_reject_reason == Some(SessionRejectReasonBase::ValueIsIncorrect.into()));
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].msg_seq_num(), 40);
+        assert_reject(
+            &out[0],
+            1,
+            Some(98),
+            SessionRejectReasonBase::ValueIsIncorrect,
+        );
+        assert_eq!(out[1].msg_seq_num(), 41);
+        assert_msg_type(&out[1], MsgTypeBase::Logout);
+        assert_eq!(driver.next_sender(), 42);
+    } else {
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].msg_seq_num(), 40);
+        assert_msg_type(&out[0], MsgTypeBase::Logout);
+        assert_eq!(driver.next_sender(), 41);
     }
-    assert_msg_type(&take_admin(&mut engine), MsgTypeBase::Logout);
-    assert!(engine.take_admin_output().is_none());
 }
 
 #[rstest]
 fn unsupported_encrypt_method_respects_reset_acknowledgement_boundary(
     #[values("1", "99")] method: &'static str,
 ) {
-    let (mut engine, mut storage) = reset_waiting_engine(false);
+    let mut driver = EngineDriver::new(SessionSettings::default());
+    let _ = driver.open_initiator(SessionStart::Reset);
+
     let bytes = test_helpers::logon_bytes_with_encrypt_method(1, method, true);
-    match Message::from_raw_message(raw_message(&bytes).unwrap().1) {
-        Ok(msg) => {
-            engine
-                .process_input_without_callback(msg, &mut storage)
-                .unwrap();
-        }
-        Err(error) => {
-            engine.on_deserialize_error(error, &mut storage).unwrap();
-        }
-    }
+    let out = step_raw_bytes(&mut driver, &bytes);
     // Only a decoded, valid acknowledgement confirms the previous reset.
     let confirmed = method == "1";
-    assert_eq!(engine.state.local_reset_unconfirmed, !confirmed);
-    assert_eq!(
-        engine.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
-    );
-    assert_eq!(engine.session_end().unwrap().reset_unconfirmed, !confirmed);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
+    driver.assert_closing_reset(SessionEndReason::InvalidLogonState, !confirmed);
+    assert_eq!(driver.next_target(), 2);
     if !confirmed {
-        let reject = take_admin(&mut engine);
-        assert_matches!(as_admin(&reject), AdminBase::Reject(r)
-                if r.session_reject_reason == Some(SessionRejectReasonBase::ValueIsIncorrect.into()));
+        assert_eq!(out.len(), 2);
+        assert_reject(
+            &out[0],
+            1,
+            Some(98),
+            SessionRejectReasonBase::ValueIsIncorrect,
+        );
+        assert_msg_type(&out[1], MsgTypeBase::Logout);
+    } else {
+        assert_eq!(out.len(), 1);
+        assert_msg_type(&out[0], MsgTypeBase::Logout);
     }
-    assert_msg_type(&take_admin(&mut engine), MsgTypeBase::Logout);
-    assert!(engine.take_admin_output().is_none());
 }
 
 #[rstest]
 #[case(0, ValidationError::InvalidHeartBtInt, true)]
 #[case(40, ValidationError::InvalidNextExpectedMsgSeqNum { next_sender: 2 }, false)]
 fn reset_ack_validation_preserves_error_precedence_across_confirmation(
-    #[case] next_expected: u32,
+    #[case] next_expected: SeqNum,
     #[case] expected: ValidationError,
     #[case] confirmed: bool,
 ) {
-    let (mut engine, mut storage) = reset_waiting_engine(false);
-    engine.session_settings.enable_next_expected_msg_seq_num = true;
+    let mut driver = EngineDriver::new(SessionSettings {
+        enable_next_expected_msg_seq_num: true,
+        ..Default::default()
+    });
+    let _ = driver.open_initiator(SessionStart::Reset);
     // Both fields are invalid. A too-high 789 prevents confirmation;
     // zero is a body error, so the earlier heartbeat check wins after it.
-    let ack = test_helpers::logon_with_options(
-        1,
-        fix_str!("TARGET"),
-        fix_str!("SENDER"),
-        -1,
-        Some(true),
-        Some(next_expected),
-    );
-    let InputResult::ValidationError { msg, failure } = engine.on_input(ack, &mut storage).unwrap()
-    else {
-        panic!("expected validation failure for tag 789 = {next_expected}");
-    };
-    assert_eq!(failure.error, expected);
-    assert_eq!(engine.state.local_reset_unconfirmed, !confirmed);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 1);
-    assert!(!engine.should_disconnect());
-    assert!(!engine.has_admin_output());
+    let out = driver.step_input(inbound_logon_with(1, -1, Some(true), Some(next_expected)));
 
-    engine
-        .process_validation_failure(msg, failure, &mut storage)
-        .unwrap();
-    assert_eq!(
-        engine.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
-    );
-    assert_eq!(engine.session_end().unwrap().reset_unconfirmed, !confirmed);
-    assert_eq!(
-        storage.next_target_msg_seq_num().get(),
-        if confirmed { 2 } else { 1 }
-    );
+    driver.assert_validation_error(1, expected);
+    assert!(driver.handler().admin_in().is_empty());
+    driver.assert_closing_reset(SessionEndReason::InvalidLogonState, !confirmed);
+    assert_eq!(driver.next_target(), if confirmed { 2 } else { 1 });
     if confirmed {
-        assert_msg_type(&take_admin(&mut engine), MsgTypeBase::Reject);
+        assert_eq!(out.len(), 2);
+        assert_msg_type(&out[0], MsgTypeBase::Reject);
+        assert_msg_type(&out[1], MsgTypeBase::Logout);
+    } else {
+        assert_eq!(out.len(), 1);
+        assert_msg_type(&out[0], MsgTypeBase::Logout);
     }
-    assert_msg_type(&take_admin(&mut engine), MsgTypeBase::Logout);
-    assert!(!engine.has_admin_output());
 }
 
-#[test]
-fn send_logon_response_produces_logon_and_sets_logon_sent() {
-    let (mut engine, _store) = EngineBuilder::new().build();
-    engine.send_logon_response(30, false, None);
-    let msg = take_admin(&mut engine);
-    assert_msg_type(&msg, MsgTypeBase::Logon);
-    let AdminBase::Logon(logon) = as_admin(&msg) else {
-        panic!("expected Logon");
+/// Outgoing `Logon<A>` carries configured `DefaultApplVerID(1137)` (defaulting
+/// to wire-compatible `1137=9` for FIX50SP2) and mandatory `EncryptMethod(98)=0`.
+#[rstest]
+#[case::initiator_default(true, None, ApplVerId::Fix50Sp2, b"9")]
+#[case::initiator_custom(true, Some(ApplVerId::Fix50), ApplVerId::Fix50, b"7")]
+#[case::acceptor_custom(false, Some(ApplVerId::Fix50), ApplVerId::Fix50, b"7")]
+fn outgoing_logon_advertises_configured_default_appl_ver_id(
+    #[case] initiator: bool,
+    #[case] override_ver: Option<ApplVerId>,
+    #[case] expected: ApplVerId,
+    #[case] expected_wire: &'static [u8],
+) {
+    let mut settings = SessionSettings::default();
+    if let Some(ver) = override_ver {
+        settings.sender_default_appl_ver_id = ver;
+    }
+    let mut driver = EngineDriver::new(settings);
+    let out = if initiator {
+        driver.open_initiator(SessionStart::Resume)
+    } else {
+        driver.step_input(inbound_logon(1))
     };
+    assert_eq!(out.len(), 1);
+    let logon = expect_logon(&out[0]);
+    assert_eq!(logon.default_appl_ver_id, Some(expected));
+    assert_eq!(logon.default_appl_ver_id.unwrap().as_bytes(), expected_wire);
     assert_eq!(logon.heart_bt_int, 30);
     assert!(logon.reset_seq_num_flag.is_none());
-    // The emitted Logon must carry the mandatory EncryptMethod(98)=0.
     assert_eq!(logon.encrypt_method, EncryptMethodBase::None);
 }
 
 #[test]
-fn outgoing_logon_request_carries_configured_default_appl_ver_id() {
-    let (mut engine, mut store) = EngineBuilder::new()
-        .sender_default_appl_ver_id(ApplVerId::Fix50)
-        .build();
-    engine
-        .send_logon_request(&mut store, SessionStart::Resume)
-        .unwrap();
-    let msg = take_admin(&mut engine);
-    let AdminBase::Logon(logon) = as_admin(&msg) else {
-        panic!("expected Logon");
-    };
-    assert_eq!(logon.default_appl_ver_id, Some(ApplVerId::Fix50));
-}
-
-/// Wire-compatibility pin: unconfigured default settings must keep
-/// emitting `1137=9` (FIX50SP2), exactly as before the ApplVerId retyping.
-#[test]
-fn default_settings_emit_wire_compatible_appl_ver_id() {
-    let (mut engine, mut store) = EngineBuilder::new().build(); // no override
-    engine
-        .send_logon_request(&mut store, SessionStart::Resume)
-        .unwrap();
-    let msg = take_admin(&mut engine);
-    let AdminBase::Logon(logon) = as_admin(&msg) else {
-        panic!("expected Logon");
-    };
-    assert_eq!(logon.default_appl_ver_id, Some(ApplVerId::Fix50Sp2));
-    assert_eq!(logon.default_appl_ver_id.unwrap().as_bytes(), b"9");
-}
-
-#[test]
-fn outgoing_logon_response_carries_configured_default_appl_ver_id() {
-    let (mut engine, _store) = EngineBuilder::new()
-        .sender_default_appl_ver_id(ApplVerId::Fix50)
-        .build();
-    engine.send_logon_response(30, false, None);
-    let msg = take_admin(&mut engine);
-    let AdminBase::Logon(logon) = as_admin(&msg) else {
-        panic!("expected Logon");
-    };
-    assert_eq!(logon.default_appl_ver_id, Some(ApplVerId::Fix50));
-}
-
-#[test]
-fn send_logon_response_with_reset_flag() {
-    let (mut engine, _store) = EngineBuilder::new().build();
-    engine.send_logon_response(30, true, None);
-    let msg = take_admin(&mut engine);
-    let AdminBase::Logon(logon) = as_admin(&msg) else {
-        panic!("expected Logon");
-    };
+fn acceptor_logon_response_echoes_reset_flag_and_next_expected_seq_num() {
+    let mut driver = EngineDriver::new(SessionSettings {
+        accept_reset_on_connect: true,
+        enable_next_expected_msg_seq_num: true,
+        ..Default::default()
+    });
+    let out = driver.step_input(inbound_logon_with(1, 30, Some(true), Some(1)));
+    assert_eq!(out.len(), 1);
+    let logon = expect_logon(&out[0]);
     assert_eq!(logon.reset_seq_num_flag, Some(true));
+    assert_eq!(logon.next_expected_msg_seq_num, Some(2));
 }
 
-#[test]
-fn send_logon_response_with_next_expected_seq_num() {
-    let (mut engine, _store) = EngineBuilder::new().build();
-    engine.send_logon_response(30, false, Some(5));
-    let msg = take_admin(&mut engine);
-    let AdminBase::Logon(logon) = as_admin(&msg) else {
-        panic!("expected Logon");
+#[rstest]
+#[case::acceptor(false)]
+#[case::initiator(true)]
+fn opening_logon_establishes_session(#[case] initiator: bool) {
+    let mut driver = EngineDriver::new(SessionSettings::default());
+    if initiator {
+        let opening = driver.open_initiator(SessionStart::Resume);
+        assert_eq!(opening.len(), 1);
+        assert_msg_type(&opening[0], MsgTypeBase::Logon);
+    }
+    let out = driver.step_input(inbound_logon(1));
+    if initiator {
+        assert!(out.is_empty());
+    } else {
+        assert_eq!(out.len(), 1);
+        assert_msg_type(&out[0], MsgTypeBase::Logon);
+    }
+    assert!(driver.session_end().is_none());
+    // Established: application sends now flow.
+    assert_eq!(driver.send_app_order().len(), 1);
+}
+
+/// The session never judges the peer's `MaxMessageSize(383)` (whether huge or
+/// omitted) - tag 383 states the *sender's* receive capacity.
+#[rstest]
+fn on_logon_accepts_any_or_absent_peer_max_message_size(
+    #[values(None, Some(u16::MAX))] peer_max: Option<u16>,
+) {
+    let mut driver = EngineDriver::new(SessionSettings {
+        max_message_size: const { nz_len(4096) },
+        ..Default::default()
+    });
+    let msg = match peer_max {
+        Some(limit) => test_helpers::logon_with_max_message_size(
+            1,
+            fix_str!("TARGET"),
+            fix_str!("SENDER"),
+            limit,
+        ),
+        None => inbound_logon(1),
     };
-    assert_eq!(logon.next_expected_msg_seq_num, Some(5));
+    let out = driver.step_input(msg);
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logon);
+    assert!(driver.session_end().is_none());
 }
 
-#[test]
-fn on_logon_acceptor() {
-    let (mut engine, mut storage) = EngineBuilder::new().build();
-    let msg = test_helpers::logon(1, fix_str!("TARGET"), fix_str!("SENDER"));
-    let result = accept_input(&mut engine, msg, &mut storage);
-    assert_matches!(result, InputResult::Handled);
-    assert!(engine.is_logged_on());
-
-    // Logon response in admin_output
-    let logon_msg = take_admin(&mut engine);
-    assert_msg_type(&logon_msg, MsgTypeBase::Logon);
+/// Both initiator and acceptor advertise their own `MaxMessageSize(383)`
+/// (FIX Session Layer Section 4.3.6).
+#[rstest]
+#[case::initiator(true, 8192)]
+#[case::acceptor(false, 4096)]
+fn outgoing_logon_advertises_max_message_size(#[case] initiator: bool, #[case] limit: u16) {
+    let mut driver = EngineDriver::new(SessionSettings {
+        max_message_size: nz_len(limit),
+        ..Default::default()
+    });
+    let out = if initiator {
+        driver.open_initiator(SessionStart::Resume)
+    } else {
+        driver.step_input(inbound_logon(1))
+    };
+    assert_eq!(out.len(), 1);
+    assert_eq!(expect_logon(&out[0]).max_message_size, Some(limit));
 }
 
-/// The session never judges the peer's `MaxMessageSize<383>` - not even a
-/// value far above our own limit. Tag 383 states the *sender's* receive
-/// capacity, so a peer able to take in more than us breaks nothing, and
-/// whether any value is acceptable is the application's call (it gets the
-/// Logon in `on_admin_msg_in`, ahead of the state transition). Pinned so
-/// the check is not "restored" later.
-#[test]
-fn on_logon_peer_max_message_size_is_not_judged() {
-    let (mut engine, mut storage) = EngineBuilder::new().max_message_size(limit(4096)).build();
+/// Initiator proposes its configured `HeartBtInt` (or `0` when heartbeats are
+/// disabled; FIX Transport Section 5.1).
+#[rstest]
+#[case::configured(NonZeroU16::new(30), 30, Some(Duration::from_secs(30)))]
+#[case::disabled(None, 0, None)]
+fn send_logon_request_proposes_configured_heart_bt_int(
+    #[case] configured: Option<NonZeroU16>,
+    #[case] expected_wire: Int,
+    #[case] expected_interval: Option<Duration>,
+) {
+    let mut driver = EngineDriver::new(SessionSettings {
+        heartbeat_interval: configured,
+        ..Default::default()
+    });
+    assert_eq!(driver.heartbeat_interval(), expected_interval);
 
-    let msg = test_helpers::logon_with_max_message_size(
+    let out = driver.open_initiator(SessionStart::Resume);
+    assert_eq!(out.len(), 1);
+    assert_eq!(expect_logon(&out[0]).heart_bt_int, expected_wire);
+    assert_eq!(driver.heartbeat_interval(), expected_interval);
+}
+
+/// The acceptor adopts and echoes the *initiator's* `HeartBtInt` (including `0`,
+/// which disables regular heartbeats and parks deadlines), ignoring its own
+/// configured `heartbeat_interval` setting.
+#[rstest]
+#[case::nonzero(45, Some(Duration::from_secs(45)))]
+#[case::disabled_zero(0, None)]
+fn on_logon_acceptor_adopts_and_echoes_initiator_heart_bt_int(
+    #[case] offered: Int,
+    #[case] expected_interval: Option<Duration>,
+) {
+    let mut driver = EngineDriver::new(SessionSettings::default());
+    let out = driver.step_input(inbound_logon_with(1, offered, None, None));
+
+    assert!(driver.session_end().is_none());
+    assert_eq!(driver.heartbeat_interval(), expected_interval);
+    if expected_interval.is_none() {
+        assert!(driver.next_deadline().is_none());
+    }
+    assert_eq!(out.len(), 1);
+    assert_eq!(expect_logon(&out[0]).heart_bt_int, offered);
+}
+
+/// A negative `HeartBtInt(108)` draws `Reject(ValueIsIncorrect, tag 108)` +
+/// `Logout("Invalid HeartBtInt(108)")` + disconnect, consumes the expected
+/// sequence number, and preserves storage history (Scenarios 1S(d), 14(e)).
+#[tokio::test]
+async fn on_logon_acceptor_negative_heart_bt_int_rejects_and_preserves_history() {
+    let (mut storage, history) = seed_history_heartbeat();
+    storage.set_next_sender_msg_seq_num(nz_seq(5000)).unwrap();
+    storage.set_next_target_msg_seq_num(nz_seq(5000)).unwrap();
+
+    let mut driver = EngineDriver::with_storage(SessionSettings::default(), storage);
+    let out = driver.step_input(inbound_logon_with(5000, -1, None, None));
+
+    driver.assert_validation_error(5000, ValidationError::InvalidHeartBtInt);
+    assert!(driver.handler().admin_in().is_empty());
+    driver.assert_closing(SessionEndReason::InvalidLogonState);
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].msg_seq_num(), 5000);
+    assert_reject(
+        &out[0],
+        5000,
+        Some(108),
+        SessionRejectReasonBase::ValueIsIncorrect,
+    );
+    assert_eq!(out[1].msg_seq_num(), 5001);
+    assert_logout_text(&out[1], fix_str!("Invalid HeartBtInt(108)"));
+    assert_eq!(driver.next_sender(), 5002);
+    assert_eq!(driver.next_target(), 5001);
+    assert_eq!(
+        driver
+            .storage_mut()
+            .fetch(nz_seq(1), nz_seq(1))
+            .await
+            .unwrap(),
+        history.as_slice()
+    );
+}
+
+/// Scenario 1S(d) + 2(k): an opening `Logon<A>` with a CompID mismatch draws
+/// `Reject(CompIdProblem)` + `Logout` carrying the same `Text(58)`, consumes
+/// `NextNumIn`, and disconnects.
+#[test]
+fn on_logon_bad_comp_id_rejects_increments_and_logs_out_with_text() {
+    let mut driver = EngineDriver::new(SessionSettings::default());
+    let out = driver.step_input(test_helpers::logon(
         1,
-        fix_str!("TARGET"),
+        fix_str!("WRONG"),
         fix_str!("SENDER"),
-        u16::MAX,
-    );
-    assert_matches!(
-        accept_input(&mut engine, msg, &mut storage),
-        InputResult::Handled
-    );
-    assert!(engine.is_logged_on());
-    assert!(!engine.should_disconnect());
+    ));
+
+    driver.assert_closing(SessionEndReason::InvalidCompId);
+    assert_eq!(driver.next_target(), 2);
+    assert_eq!(out.len(), 2);
+    let reject = assert_reject(&out[0], 1, Some(49), SessionRejectReasonBase::CompIdProblem);
+    let reject_text = reject.text.expect("Reject must carry Text");
+    assert_logout_text(&out[1], &reject_text);
 }
 
-/// A peer that states no limit is equally unremarkable - our own limit is
-/// technical and stands regardless, it is simply never spoken of.
-#[test]
-fn on_logon_without_peer_max_message_size_is_accepted() {
-    let (mut engine, mut storage) = EngineBuilder::new().max_message_size(limit(4096)).build();
-
-    let msg = test_helpers::logon(1, fix_str!("TARGET"), fix_str!("SENDER"));
-    assert_matches!(
-        accept_input(&mut engine, msg, &mut storage),
-        InputResult::Handled
-    );
-    assert!(engine.is_logged_on());
-}
-
-/// The session states its own limit unconditionally - there is no setting
-/// that silences tag 383, only a dictionary without the slot.
-#[test]
-fn send_logon_request_advertises_max_message_size() {
-    let (mut engine, mut store) = EngineBuilder::new().max_message_size(limit(8192)).build();
-    engine
-        .send_logon_request(&mut store, SessionStart::Resume)
-        .unwrap();
-    let msg = take_admin(&mut engine);
-    let AdminBase::Logon(logon) = as_admin(&msg) else {
-        panic!("expected Logon");
-    };
-    assert_eq!(logon.max_message_size, Some(8192));
-}
-
-/// The acceptor states its own limit too - Section 4.3.6 has both peers specify
-/// the maximum they support.
-#[test]
-fn acceptor_logon_response_advertises_max_message_size() {
-    let (mut engine, mut storage) = EngineBuilder::new().max_message_size(limit(4096)).build();
-
-    let msg = test_helpers::logon(1, fix_str!("TARGET"), fix_str!("SENDER"));
-    assert_matches!(
-        accept_input(&mut engine, msg, &mut storage),
-        InputResult::Handled
-    );
-
-    let response = take_admin(&mut engine);
-    let AdminBase::Logon(logon) = as_admin(&response) else {
-        panic!("expected Logon");
-    };
-    assert_eq!(logon.max_message_size, Some(4096));
-}
-
-/// The acceptor adopts and echoes the *initiator's* HeartBtInt
-/// and does not consult its own `heartbeat_interval` setting - whether the
-/// offered value is acceptable is the application's call (`on_admin_msg_in` /
-/// `on_admin_msg_out`). The setting is `Some(30)` yet the initiator offers 45,
-/// which must be echoed.
-#[test]
-fn on_logon_acceptor_echoes_initiator_heart_bt_int() {
-    // Default settings configure heartbeat_interval = Some(30).
-    let (mut engine, mut storage) = EngineBuilder::new().build();
-
-    let msg =
-        test_helpers::logon_with_options(1, fix_str!("TARGET"), fix_str!("SENDER"), 45, None, None);
-    let result = accept_input(&mut engine, msg, &mut storage);
-    assert_matches!(result, InputResult::Handled);
-    assert!(engine.is_logged_on());
-
-    let logon_resp = take_admin(&mut engine);
-    let AdminBase::Logon(logon) = as_admin(&logon_resp) else {
-        panic!("expected Logon");
-    };
-    assert_eq!(
-        logon.heart_bt_int, 45,
-        "acceptor must echo the initiator's HeartBtInt, ignoring its own setting"
-    );
-}
-
-/// A structurally invalid (negative) HeartBtInt is an invalid field value -
-/// answered per Test Cases Section 4.4.1 Scenario 1S(d): the optional
-/// `Reject(35=3)` with `SessionRejectReason=ValueIsIncorrect`, then the
-/// mandatory `Logout(35=5)` with `Text(58)` referencing the error, then
-/// disconnect. This is a session-layer concern, distinct from *policy*
-/// refusal (acceptable-or-not), which is the application's via
-/// `on_admin_msg_in`.
-#[test]
-fn on_logon_acceptor_negative_heart_bt_int_rejected() {
-    let (mut engine, mut storage) = EngineBuilder::new().build();
-
-    let msg =
-        test_helpers::logon_with_options(1, fix_str!("TARGET"), fix_str!("SENDER"), -1, None, None);
-    assert_matches!(
-        engine.process_input_without_callback(msg, &mut storage),
-        Ok(InputResult::Handled)
-    );
-    assert_eq!(
-        engine.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
-    );
-    assert!(engine.should_disconnect());
-
-    let out = take_admin(&mut engine);
-    assert_msg_type(&out, MsgTypeBase::Reject);
-    let AdminBase::Reject(ref rj) = as_admin(&out) else {
-        panic!("expected Reject");
-    };
-    assert_eq!(
-        rj.session_reject_reason.expect("reject reason must be set"),
-        SessionRejectReasonBase::ValueIsIncorrect
-    );
-    assert_eq!(rj.ref_tag_id, Some(108)); // HeartBtInt
-
-    let out = take_admin(&mut engine);
-    assert_msg_type(&out, MsgTypeBase::Logout);
-    let AdminBase::Logout(ref lo) = as_admin(&out) else {
-        panic!("expected Logout");
-    };
-    assert_eq!(
-        lo.text.as_deref(),
-        Some(fix_str!("Invalid HeartBtInt(108)"))
-    );
-}
-
-/// The same Scenario 1S(d) shape for a Logon refused by the header checks
-/// rather than by a body field: the Logout is not optional and must carry
-/// the `Text(58)` that says why.
-#[test]
-fn on_logon_bad_comp_id_rejects_then_logs_out_with_text() {
-    let (mut engine, mut storage) = EngineBuilder::new().build();
-
-    let msg = test_helpers::logon(1, fix_str!("WRONG"), fix_str!("SENDER"));
-    let result = accept_input(&mut engine, msg, &mut storage);
-    assert_matches!(result, InputResult::Handled);
-    assert!(engine.should_disconnect());
-
-    let reject = take_admin(&mut engine);
-    assert_msg_type(&reject, MsgTypeBase::Reject);
-    let AdminBase::Reject(ref rj) = as_admin(&reject) else {
-        panic!("expected Reject");
-    };
-    let reject_text = rj.text.clone().expect("Reject must carry Text");
-
-    let out = take_admin(&mut engine);
-    assert_msg_type(&out, MsgTypeBase::Logout);
-    let AdminBase::Logout(ref lo) = as_admin(&out) else {
-        panic!("expected Logout");
-    };
-    assert_eq!(lo.text, Some(reject_text));
-}
-
-/// Initiator proposes its configured HeartBtInt (FIX Transport Section 5.1).
-#[test]
-fn send_logon_request_heart_bt_int_from_settings() {
-    // Default settings configure Some(30).
-    let (mut engine, mut store) = EngineBuilder::new().build();
-    engine
-        .send_logon_request(&mut store, SessionStart::Resume)
-        .unwrap();
-    let msg = take_admin(&mut engine);
-    let AdminBase::Logon(logon) = as_admin(&msg) else {
-        panic!("expected Logon");
-    };
-    assert_eq!(logon.heart_bt_int, 30);
-}
-
-/// With no configured interval the initiator proposes HeartBtInt=0, i.e. no
-/// heartbeats (FIX Transport Section 5.1).
-#[test]
-fn send_logon_request_no_heartbeat_interval_proposes_zero() {
-    let (mut engine, mut store) = EngineBuilder::new().heartbeat_interval(None).build();
-    engine
-        .send_logon_request(&mut store, SessionStart::Resume)
-        .unwrap();
-    let msg = take_admin(&mut engine);
-    let AdminBase::Logon(logon) = as_admin(&msg) else {
-        panic!("expected Logon");
-    };
-    assert_eq!(logon.heart_bt_int, 0);
-}
-
-/// HeartBtInt=0 is valid and disables regular heartbeats (FIX Transport Section 5.1).
-/// The acceptor adopts it, echoes 0, stays logged on, and reports heartbeats as
-/// disabled so the IO loop parks its deadlines.
-#[test]
-fn on_logon_acceptor_zero_heart_bt_int_disables_heartbeats() {
-    let (mut engine, mut storage) = EngineBuilder::new().build();
-
-    let msg =
-        test_helpers::logon_with_options(1, fix_str!("TARGET"), fix_str!("SENDER"), 0, None, None);
-    let result = accept_input(&mut engine, msg, &mut storage);
-    assert_matches!(result, InputResult::Handled);
-    assert!(engine.is_logged_on());
-    assert!(engine.heartbeat_interval().is_none());
-
-    let logon_resp = take_admin(&mut engine);
-    let AdminBase::Logon(logon) = as_admin(&logon_resp) else {
-        panic!("expected Logon");
-    };
-    assert_eq!(
-        logon.heart_bt_int, 0,
-        "acceptor echoes the disabled (0) interval"
-    );
-}
-
-/// `heartbeat_interval()` is `Some` for a positive configured interval.
-#[test]
-fn heartbeat_interval_some_when_configured() {
-    let (engine, _store) = EngineBuilder::new().build();
-    assert!(engine.heartbeat_interval().is_some());
-}
-
-/// `heartbeat_interval()` is `None` when the configured interval is `None`
-/// (heartbeats disabled).
-#[test]
-fn heartbeat_interval_none_when_disabled() {
-    let (engine, _store) = EngineBuilder::new().heartbeat_interval(None).build();
-    assert!(engine.heartbeat_interval().is_none());
-}
-
-#[test]
-fn on_logon_initiator_response() {
-    let (mut engine, mut storage) = EngineBuilder::new().build();
-    // Initiator sends logon first
-    engine
-        .send_logon_request(&mut storage, SessionStart::Resume)
-        .unwrap();
-    let _ = take_admin(&mut engine); // drain the outgoing Logon
-
-    // Receive logon response
-    let msg = test_helpers::logon(1, fix_str!("TARGET"), fix_str!("SENDER"));
-    let result = accept_input(&mut engine, msg, &mut storage);
-    assert_matches!(result, InputResult::Handled);
-    assert!(engine.is_logged_on());
-
-    // No additional Logon in admin_output (initiator doesn't send response)
-    assert!(engine.take_admin_output().is_none());
-}
-
-/// An invalid Logon acknowledgement is refused with Logout and disconnect
-/// (FIX Session Layer Test Cases Scenario 1B(d)); both peers must share the
-/// HeartBtInt value within the connection (Session Layer Section 4.3.4).
+/// Scenario 1B(d) / Section 4.3.4: an initiator refuses a Logon ACK that does
+/// not echo its proposed `HeartBtInt` with Logout + disconnect, keeping its own
+/// proposed interval intact.
 #[test]
 fn on_logon_initiator_refuses_an_ack_that_does_not_echo_its_heart_bt_int() {
-    let (mut engine, mut storage) = EngineBuilder::new()
-        .heartbeat_interval(NonZeroU16::new(30))
-        .build();
-    engine
-        .send_logon_request(&mut storage, SessionStart::Resume)
-        .unwrap();
-    let _ = take_admin(&mut engine);
+    let mut driver = EngineDriver::new(SessionSettings {
+        heartbeat_interval: NonZeroU16::new(30),
+        ..Default::default()
+    });
+    let _ = driver.open_initiator(SessionStart::Resume);
 
-    let msg =
-        test_helpers::logon_with_options(1, fix_str!("TARGET"), fix_str!("SENDER"), 5, None, None);
-    assert_matches!(
-        engine.process_input_without_callback(msg, &mut storage),
-        Ok(InputResult::Handled)
+    let out = driver.step_input(inbound_logon_with(1, 5, None, None));
+    driver.assert_validation_error(1, ValidationError::HeartBtIntMismatch { expected: 30 });
+    assert!(driver.handler().admin_in().is_empty());
+    driver.assert_closing(SessionEndReason::InvalidLogonState);
+    assert_eq!(out.len(), 1);
+    assert_logout_text(
+        &out[0],
+        fix_str!("HeartBtInt(108) not echoed: expected 30, got 5"),
     );
-    assert!(!engine.is_logged_on());
-    assert_eq!(
-        engine.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
-    );
-    let logout = take_admin(&mut engine);
-    assert_matches!(as_admin(&logout), AdminBase::Logout(logout)
-        if logout.text.as_deref() == Some(fix_str!("HeartBtInt(108) not echoed: expected 30, got 5")));
-    assert_eq!(storage.next_target_msg_seq_num().get(), 1);
-
-    assert_eq!(
-        engine.heartbeat_interval(),
-        Some(Duration::from_secs(30)),
-        "the proposed interval stays in force; the peer's counter-proposal has \
-         no standing"
-    );
+    assert_eq!(driver.next_target(), 1);
+    assert_eq!(driver.heartbeat_interval(), Some(Duration::from_secs(30)));
 }
 
-#[test]
-fn on_logon_wrong_comp_id() {
-    let (mut engine, mut storage) = EngineBuilder::new().build();
-    let msg = test_helpers::logon(1, fix_str!("WRONG"), fix_str!("SENDER"));
-    let result = engine
-        .process_input_without_callback(msg, &mut storage)
-        .unwrap();
-    assert_matches!(result, InputResult::Handled);
-    assert_eq!(
-        engine.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::InvalidCompId))
-    );
-    assert!(engine.should_disconnect());
+#[rstest]
+#[case::acceptor(false)]
+#[case::initiator(true)]
+fn on_logon_too_high_seq_triggers_resend_and_drains_parked_logon(#[case] initiator: bool) {
+    let mut driver = EngineDriver::new(SessionSettings::default());
+    if initiator {
+        let _ = driver.open_initiator(SessionStart::Resume);
+    }
+
+    let out = driver.step_input(inbound_logon(5));
+    assert!(driver.session_end().is_none());
+    assert_eq!(driver.next_target(), 1);
+
+    if initiator {
+        assert_single_resend_request(&out, 1, 4);
+    } else {
+        assert_eq!(out.len(), 2);
+        assert_msg_type(&out[0], MsgTypeBase::Logon);
+        assert_resend_request(&out[1], 1, 4);
+    }
+
+    // Filling 1..=4 drains the parked Logon at seq 5 so NextNumIn advances to 6.
+    for seq in 1..=4 {
+        assert!(
+            driver
+                .step_input(test_helpers::heartbeat(seq, None))
+                .is_empty()
+        );
+    }
+    assert_eq!(driver.next_target(), 6);
 }
 
-#[test]
-fn on_logon_too_high_seq() {
-    let (mut engine, mut storage) = EngineBuilder::new().build();
-    // msg seq=5 but target expects 1
-    let msg = test_helpers::logon(5, fix_str!("TARGET"), fix_str!("SENDER"));
-    let result = accept_input(&mut engine, msg, &mut storage);
-    // Validation passes (too-high check is skipped for Logon), so the
-    // app callback fires and Accept is fed back here. process_logon
-    // handles the too-high case via Enqueue -> apply_processing_outcome -> Handled,
-    // and the message lands in the out-of-order queue.
-    assert_matches!(result, InputResult::Handled);
-    assert!(engine.is_logged_on());
-    assert_eq!(engine.queued_count(), 1);
-    // Target seq NOT incremented (handled later by next_queued_message)
-    assert_eq!(storage.next_target_msg_seq_num().get(), 1);
-
-    // Logon response + ResendRequest in admin_output
-    let logon_resp = take_admin(&mut engine);
-    assert_msg_type(&logon_resp, MsgTypeBase::Logon);
-    let rr_msg = take_admin(&mut engine);
-    assert_msg_type(&rr_msg, MsgTypeBase::ResendRequest);
-}
-
-/// A Logon whose MsgSeqNum is too low (below NextNumIn, no reset, no PossDup)
-/// is a fatal desync - Logout + disconnect, no Logon ack.
+/// A Logon whose `MsgSeqNum` is too low (no reset, no PossDup) is a fatal
+/// desync - Logout + disconnect, no Logon ACK.
 #[test]
 fn on_logon_too_low_logs_out_and_disconnects() {
-    let (mut engine, mut storage) = EngineBuilder::new().build();
-    storage.set_next_target_msg_seq_num(nz_seq(5)).unwrap();
-    // Logon seq 1 << expected 5; no ResetSeqNumFlag, no PossDup.
-    let msg = test_helpers::logon(1, fix_str!("TARGET"), fix_str!("SENDER"));
-    let result = accept_input(&mut engine, msg, &mut storage);
-    assert_matches!(result, InputResult::Handled);
-    assert_eq!(
-        engine.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::MsgSeqNumTooLow))
-    );
-    assert!(engine.should_disconnect());
-    let logout = take_admin(&mut engine);
-    assert_msg_type(&logout, MsgTypeBase::Logout);
-    // No Logon ack is sent on the abort path.
-    assert!(engine.take_admin_output().is_none());
-}
+    let mut driver = EngineDriver::new(SessionSettings::default());
+    driver.set_next_target(5);
 
-/// Scenario 2(k): an in-sequence Logon with a CompID mismatch is rejected
-/// with `CompIDProblem`, NextNumIn is INCREMENTED (step 2 of 2(k);
-/// Session Layer 4.5.4 has no Logon exception), then Logout + disconnect.
-#[test]
-fn on_logon_comp_id_mismatch_rejects_increments_and_disconnects() {
-    let (mut engine, mut storage) = EngineBuilder::new().build();
-    let msg = test_helpers::logon(1, fix_str!("EVIL"), fix_str!("SENDER"));
-    let result = accept_input(&mut engine, msg, &mut storage);
-    assert_matches!(result, InputResult::Handled);
-    assert_eq!(
-        engine.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::InvalidCompId))
-    );
-    let reject_msg = take_admin(&mut engine);
-    assert_msg_type(&reject_msg, MsgTypeBase::Reject);
-    let AdminBase::Reject(ref reject) = as_admin(&reject_msg) else {
-        panic!("expected Reject");
-    };
-    assert_eq!(
-        reject.session_reject_reason,
-        Some(SessionRejectReasonBase::CompIdProblem.into())
-    );
-    let logout_msg = take_admin(&mut engine);
-    assert_msg_type(&logout_msg, MsgTypeBase::Logout);
-    // Scenario 2(k) step 2: the rejected in-sequence Logon consumed its
-    // seq num.
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
-}
-
-/// An in-sequence Logon rejected BY THE APPLICATION (InputAction::Reject)
-/// must also increment NextNumIn - Session Layer 4.5.4: "Rejected messages
-/// must be logged and NextNumIn incremented by 1", with no Logon
-/// exception. `process_logon` never ran on this path, so nothing else
-/// consumes the seq num.
-#[test]
-fn app_rejected_logon_increments_next_num_in() {
-    let (mut engine, mut storage) = EngineBuilder::new().build();
-    let msg = test_helpers::logon(1, fix_str!("TARGET"), fix_str!("SENDER"));
-    let result = engine.on_input(msg, &mut storage).unwrap();
-    let InputResult::AdminMsg(msg) = result else {
-        panic!("expected AdminMsg, got {result:?}");
-    };
-    let result = engine
-        .process_admin_input(
-            msg,
-            InputAction::Reject {
-                reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
-                text: Some(Cow::Borrowed(fix_str!("rejected by application"))),
-                tag: None,
-            },
-            &mut storage,
-        )
-        .unwrap();
-    assert_matches!(result, InputResult::Handled);
-    let reject_msg = take_admin(&mut engine);
-    assert_msg_type(&reject_msg, MsgTypeBase::Reject);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
+    let out = driver.step_input(inbound_logon(1));
+    driver.assert_closing(SessionEndReason::MsgSeqNumTooLow);
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
 }
 
 #[rstest]
@@ -861,66 +539,49 @@ fn app_rejected_logon_increments_next_num_in() {
 #[case::reset(0, true)]
 #[tokio::test]
 async fn refused_logons_can_preserve_incoming_sequence_and_history(
-    #[values(false, true)] send_logout: bool,
-    #[values(1, 40)] next_target: u32,
-    #[case] seq_offset: u32,
+    #[values(None, Some(false), Some(true))] logout_disconnect: Option<bool>,
+    #[values(1, 40)] next_target: SeqNum,
+    #[case] seq_offset: SeqNum,
     #[case] reset: bool,
 ) {
+    let send_logout = logout_disconnect.is_some();
     let seq_num = if reset { 1 } else { next_target + seq_offset };
-    let (mut engine, mut storage) = EngineBuilder::new().build();
-    let history = test_helpers::commit_heartbeat(&mut engine, &mut storage);
-    let _ = engine.take_pending();
+    let (mut storage, history) = seed_history_heartbeat();
     storage.set_next_sender_msg_seq_num(nz_seq(20)).unwrap();
     storage
         .set_next_target_msg_seq_num(nz_seq(next_target))
         .unwrap();
 
     for attempt in 1..=3 {
-        let (mut engine, _) = EngineBuilder::new().accept_reset_on_connect(true).build();
-        engine.session_settings.preserve_seq_num_on_logon_refusal = true;
-        let msg = test_helpers::logon_with_options(
-            seq_num,
-            fix_str!("TARGET"),
-            fix_str!("SENDER"),
-            30,
-            Some(reset),
-            None,
+        let mut driver = EngineDriver::with_storage(
+            SessionSettings {
+                accept_reset_on_connect: true,
+                preserve_seq_num_on_logon_refusal: true,
+                ..Default::default()
+            },
+            storage,
         );
-        let InputResult::AdminMsg(msg) = engine.on_input(msg, &mut storage).unwrap() else {
-            panic!("expected Logon callback");
-        };
-        let action = if send_logout {
-            InputAction::Logout {
+        let action = match logout_disconnect {
+            Some(disconnect) => InputAction::Logout {
                 session_status: None,
                 text: Some(Cow::Borrowed(fix_str!("Logon refused"))),
-                disconnect: true,
-            }
-        } else {
-            InputAction::Disconnect
+                disconnect,
+            },
+            None => InputAction::Disconnect,
         };
-        assert_matches!(
-            engine
-                .process_admin_input(msg, action, &mut storage)
-                .unwrap(),
-            InputResult::Handled
-        );
-        assert_eq!(
-            engine.session_end().map(|end| end.context),
-            Some(EndContext::Closing(
-                SessionEndReason::ApplicationForcedDisconnect
-            ))
-        );
-        assert!(!engine.is_logged_on());
+        driver.handler_mut().push_admin_action(action);
+
+        let out = driver.step_input(inbound_logon_with(seq_num, 30, Some(reset), None));
+        driver.assert_closing(SessionEndReason::ApplicationForcedDisconnect);
+        assert!(driver.next_deadline().is_none());
         if send_logout {
-            let mut logout = take_admin(&mut engine);
-            assert_msg_type(&logout, MsgTypeBase::Logout);
-            assert!(engine.fill_header(&mut logout, &mut storage).unwrap());
-            assert_eq!(logout.header.msg_seq_num, 20 + attempt - 1);
-            engine.commit_send(logout, &mut storage).unwrap();
-            assert!(engine.take_pending().is_some());
+            assert_eq!(out.len(), 1);
+            assert_msg_type(&out[0], MsgTypeBase::Logout);
+            assert_eq!(out[0].header.msg_seq_num, 20 + attempt - 1);
+        } else {
+            assert!(out.is_empty());
         }
-        assert!(engine.take_admin_output().is_none());
-        assert!(engine.take_pending().is_none());
+        storage = driver.into_storage();
         assert_eq!(storage.next_target_msg_seq_num().get(), next_target);
         assert_eq!(
             storage.next_sender_msg_seq_num().get(),
@@ -932,21 +593,13 @@ async fn refused_logons_can_preserve_incoming_sequence_and_history(
         );
     }
 
-    let (mut engine, _) = EngineBuilder::new().build();
-    accept_input(
-        &mut engine,
-        test_helpers::logon(next_target, fix_str!("TARGET"), fix_str!("SENDER")),
-        &mut storage,
-    );
-    assert!(engine.is_logged_on());
-    assert!(!engine.should_disconnect());
-    assert_eq!(storage.next_target_msg_seq_num().get(), next_target + 1);
-    let mut logon = take_admin(&mut engine);
-    assert_msg_type(&logon, MsgTypeBase::Logon);
-    assert!(engine.fill_header(&mut logon, &mut storage).unwrap());
-    assert_eq!(logon.header.msg_seq_num, if send_logout { 23 } else { 20 });
-    engine.commit_send(logon, &mut storage).unwrap();
-    assert!(engine.take_admin_output().is_none());
+    let mut driver = EngineDriver::with_storage(SessionSettings::default(), storage);
+    let out = driver.step_input(inbound_logon(next_target));
+    assert!(driver.session_end().is_none());
+    assert_eq!(driver.next_target(), next_target + 1);
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logon);
+    assert_eq!(out[0].header.msg_seq_num, if send_logout { 23 } else { 20 });
 }
 
 #[rstest]
@@ -954,8 +607,8 @@ async fn refused_logons_can_preserve_incoming_sequence_and_history(
 #[case::above_sequence(3, false)]
 #[case::reset(0, true)]
 fn logon_refusal_consumes_only_the_expected_incoming_sequence_by_default(
-    #[values(1, 40)] next_target: u32,
-    #[case] seq_offset: u32,
+    #[values(1, 40)] next_target: SeqNum,
+    #[case] seq_offset: SeqNum,
     #[case] reset: bool,
     #[values(
         InputAction::Disconnect,
@@ -964,311 +617,591 @@ fn logon_refusal_consumes_only_the_expected_incoming_sequence_by_default(
             text: None,
             disconnect: true,
         },
+        InputAction::Logout {
+            session_status: None,
+            text: None,
+            disconnect: false,
+        },
+        InputAction::Reject {
+            reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
+            text: None,
+            tag: None,
+        },
     )]
     action: InputAction,
 ) {
     let seq_num = if reset { 1 } else { next_target + seq_offset };
 
-    let (mut engine, mut storage) = EngineBuilder::new().accept_reset_on_connect(true).build();
-    storage
-        .set_next_target_msg_seq_num(nz_seq(next_target))
-        .unwrap();
-    let msg = test_helpers::logon_with_options(
-        seq_num,
-        fix_str!("TARGET"),
-        fix_str!("SENDER"),
-        30,
-        Some(reset),
-        None,
-    );
-    let InputResult::AdminMsg(msg) = engine.on_input(msg, &mut storage).unwrap() else {
-        panic!("expected Logon callback");
-    };
-    engine
-        .process_admin_input(msg, action, &mut storage)
-        .unwrap();
+    let mut driver = EngineDriver::new(SessionSettings {
+        accept_reset_on_connect: true,
+        ..Default::default()
+    });
+    driver.set_next_target(next_target);
+    driver.handler_mut().push_admin_action(action);
+
+    let _ = driver.step_input(inbound_logon_with(seq_num, 30, Some(reset), None));
     assert_eq!(
-        storage.next_target_msg_seq_num().get(),
+        driver.next_target(),
         if seq_num == next_target {
             next_target + 1
         } else {
             next_target
         }
     );
-    assert_eq!(
-        engine.session_end().map(|end| end.context),
-        Some(EndContext::Closing(
-            SessionEndReason::ApplicationForcedDisconnect
-        ))
-    );
-    assert!(!engine.is_logged_on());
+    driver.assert_closing(SessionEndReason::ApplicationForcedDisconnect);
+    assert!(driver.send_app_order().is_empty());
 }
 
 #[rstest]
-fn nonterminal_logon_refusals_consume_sequence_regardless_of_policy(
+#[case::no_text(None, None)]
+#[case::empty_text(Some(fix_str!("")), None)]
+#[case::custom_text(Some(fix_str!("Bad credentials")), Some(fix_str!("Bad credentials")))]
+fn rejected_logon_consumes_sequence_regardless_of_preserve_policy(
     #[values(false, true)] preserve: bool,
+    #[values(false, true)] initiator: bool,
+    #[case] reject_text: Option<&'static FixStr>,
+    #[case] expected_reject_text: Option<&'static FixStr>,
+) {
+    let mut driver = EngineDriver::new(SessionSettings {
+        preserve_seq_num_on_logon_refusal: preserve,
+        ..Default::default()
+    });
+    if initiator {
+        assert_eq!(driver.open_initiator(SessionStart::Resume).len(), 1);
+    }
+    driver.handler_mut().push_admin_action(InputAction::Reject {
+        reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
+        text: reject_text.map(Cow::Borrowed),
+        tag: Some(554),
+    });
+
+    let out = driver.step_input(inbound_logon(1));
+    assert_eq!(driver.next_target(), 2);
+    driver.assert_closing(SessionEndReason::ApplicationForcedDisconnect);
+    assert_eq!(out.len(), 2);
+    let first_seq = if initiator { 2 } else { 1 };
+    assert_eq!(driver.next_sender(), first_seq + 2);
+    assert_eq!(out[0].msg_seq_num(), first_seq);
+    let reject = assert_reject(
+        &out[0],
+        1,
+        Some(554),
+        SessionRejectReasonBase::ValueIsIncorrect,
+    );
+    assert_eq!(reject.ref_msg_type.as_deref(), Some(fix_str!("A")));
+    assert_eq!(reject.text.as_deref(), expected_reject_text);
+
+    let expected_logout_text =
+        expected_reject_text.unwrap_or(fix_str!("Logon rejected by application"));
+    assert_eq!(out[1].msg_seq_num(), first_seq + 1);
+    let logout = assert_logout_text(&out[1], expected_logout_text);
+    assert!(logout.session_status.is_none());
+}
+
+#[rstest]
+#[case::reject(0)]
+#[case::logout_disconnect(1)]
+#[case::logout_no_disconnect(2)]
+#[case::disconnect(3)]
+fn opening_logon_refusal_closes_immediately_and_holds_staged_app(
     #[values(
-        InputAction::Reject {
+        OpeningRole::Acceptor,
+        OpeningRole::InitiatorResume,
+        OpeningRole::InitiatorReset
+    )]
+    role: OpeningRole,
+    #[case] mode: u8,
+) {
+    let mut driver = EngineDriver::new(SessionSettings::default());
+    match role {
+        OpeningRole::Acceptor => {}
+        OpeningRole::InitiatorResume => {
+            assert_eq!(driver.open_initiator(SessionStart::Resume).len(), 1);
+        }
+        OpeningRole::InitiatorReset => {
+            assert_eq!(driver.open_initiator(SessionStart::Reset).len(), 1);
+        }
+    }
+    driver.stage_app_order();
+    let action = match mode {
+        0 => InputAction::Reject {
             reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
-            text: None,
+            text: Some(Cow::Borrowed(fix_str!("Not authorized"))),
             tag: None,
         },
-        InputAction::Logout {
-            session_status: None,
-            text: None,
-            disconnect: false,
+        1 | 2 => InputAction::Logout {
+            session_status: Some(SessionStatusBase::SessionLogoutComplete.into()),
+            text: Some(Cow::Borrowed(fix_str!("Session refused"))),
+            disconnect: mode == 1,
         },
-    )]
-    action: InputAction,
-) {
-    let (mut engine, mut storage) = EngineBuilder::new().build();
-    engine.session_settings.preserve_seq_num_on_logon_refusal = preserve;
-    let msg = test_helpers::logon(1, fix_str!("TARGET"), fix_str!("SENDER"));
-    let InputResult::AdminMsg(msg) = engine.on_input(msg, &mut storage).unwrap() else {
-        panic!("expected Logon callback");
+        _ => InputAction::Disconnect,
     };
-    let waiting_for_logout = matches!(action, InputAction::Logout { .. });
-    engine
-        .process_admin_input(msg, action, &mut storage)
-        .unwrap();
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
-    assert!(!engine.should_disconnect());
-    assert_msg_type(
-        &take_admin(&mut engine),
-        if waiting_for_logout {
-            MsgTypeBase::Logout
-        } else {
-            MsgTypeBase::Reject
-        },
-    );
-    if waiting_for_logout {
-        accept_input(&mut engine, test_helpers::logout(2), &mut storage);
-        assert_eq!(storage.next_target_msg_seq_num().get(), 3);
-        assert_eq!(
-            engine.session_end().map(|end| end.context),
-            Some(EndContext::LocalLogout)
-        );
+    driver.handler_mut().push_admin_action(action);
+
+    let reset_start = matches!(role, OpeningRole::InitiatorReset);
+    let out = driver.step_input(inbound_logon_with(1, 30, reset_start.then_some(true), None));
+
+    driver.assert_closing_reset(SessionEndReason::ApplicationForcedDisconnect, false);
+    assert!(driver.next_deadline().is_none());
+    assert_eq!(driver.handler().app_out_count(), 0);
+    assert_eq!(driver.next_target(), 2);
+
+    let first_seq = if matches!(role, OpeningRole::Acceptor) {
+        1
+    } else {
+        2
+    };
+    match mode {
+        0 => {
+            assert_eq!(out.len(), 2);
+            assert_eq!(out[0].msg_seq_num(), first_seq);
+            assert_msg_type(&out[0], MsgTypeBase::Reject);
+            assert_eq!(out[1].msg_seq_num(), first_seq + 1);
+            let expected_logout = if reset_start {
+                fix_str!("Reset Logon acknowledgement rejected by application")
+            } else {
+                fix_str!("Not authorized")
+            };
+            assert_logout_text(&out[1], expected_logout);
+        }
+        1 | 2 => {
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].msg_seq_num(), first_seq);
+            let logout = assert_logout_text(&out[0], fix_str!("Session refused"));
+            assert_eq!(
+                logout.session_status,
+                Some(SessionStatusBase::SessionLogoutComplete.into())
+            );
+        }
+        _ => assert!(out.is_empty()),
     }
-    assert!(engine.take_admin_output().is_none());
 }
 
-/// An initiator that has sent its Logon and receives a Logon-ack with a
-/// too-high MsgSeqNum accepts the Logon, then issues a ResendRequest to
-/// recover the gap - and (unlike the acceptor) sends no Logon response.
-#[test]
-fn on_logon_initiator_too_high_response_triggers_resend() {
-    let (mut engine, mut storage) = EngineBuilder::new().build();
-    engine
-        .send_logon_request(&mut storage, SessionStart::Resume)
-        .unwrap();
-    let _ = take_admin(&mut engine); // drain the outgoing Logon
-
-    // Logon response with seq 5 while we expect 1 -> too high.
-    let msg = test_helpers::logon(5, fix_str!("TARGET"), fix_str!("SENDER"));
-    let result = accept_input(&mut engine, msg, &mut storage);
-    assert_matches!(result, InputResult::Handled);
-    assert!(engine.is_logged_on());
-    assert_eq!(engine.queued_count(), 1);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 1);
-
-    // Initiator emits a ResendRequest and NO Logon response.
-    let rr = take_admin(&mut engine);
-    assert_msg_type(&rr, MsgTypeBase::ResendRequest);
-    assert!(engine.take_admin_output().is_none());
-}
-
-/// An invalid HeartBtInt must not reset storage; its Reject consumes the
-/// expected number (FIX Session Layer Test Cases Scenario 14(e)).
+#[rstest]
+#[case::default_text(None, fix_str!("Logon rejected by application"))]
+#[case::custom_text(Some(fix_str!("Reset policy violation")), fix_str!("Reset policy violation"))]
 #[tokio::test]
-async fn on_logon_invalid_heart_bt_int_preserves_history_and_consumes_sequence() {
-    let (mut engine, mut storage) = EngineBuilder::new().build();
-    let history = test_helpers::commit_heartbeat(&mut engine, &mut storage);
-    let _ = engine.take_pending();
-    storage.set_next_sender_msg_seq_num(nz_seq(5000)).unwrap();
-    storage.set_next_target_msg_seq_num(nz_seq(5000)).unwrap();
+async fn rejected_peer_reset_logon_in_established_closes_without_resetting_storage(
+    #[values(1, 9)] next_target: SeqNum,
+    #[case] text: Option<&'static FixStr>,
+    #[case] expected_logout: &'static FixStr,
+) {
+    let (mut storage, history) = seed_history_heartbeat();
+    storage.set_next_sender_msg_seq_num(nz_seq(5)).unwrap();
+    storage
+        .set_next_target_msg_seq_num(nz_seq(next_target))
+        .unwrap();
 
-    let msg = test_helpers::logon_with_options(
-        5000,
-        fix_str!("TARGET"),
-        fix_str!("SENDER"),
-        -1,
-        None,
-        None,
+    let mut driver = EngineDriver::logged_on_with_storage(
+        SessionSettings {
+            accept_reset_in_session: true,
+            ..Default::default()
+        },
+        storage,
     );
-    assert_matches!(
-        engine.process_input_without_callback(msg, &mut storage),
-        Ok(InputResult::Handled)
+    driver.stage_app_order();
+    driver.handler_mut().push_admin_action(InputAction::Reject {
+        reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
+        text: text.map(Cow::Borrowed),
+        tag: Some(141),
+    });
+
+    let out = driver.step_input(inbound_logon_with(1, 30, Some(true), None));
+
+    driver.assert_closing_reset(SessionEndReason::ApplicationForcedDisconnect, false);
+    assert_eq!(driver.handler().app_out_count(), 1);
+    assert_eq!(out.len(), 3);
+    assert_eq!(out[0].msg_seq_num(), 5);
+    assert_eq!(out[1].msg_seq_num(), 6);
+    assert_reject(
+        &out[1],
+        1,
+        Some(141),
+        SessionRejectReasonBase::ValueIsIncorrect,
+    );
+    assert_eq!(out[2].msg_seq_num(), 7);
+    assert_logout_text(&out[2], expected_logout);
+    assert_eq!(driver.next_sender(), 8);
+    assert_eq!(
+        driver.next_target(),
+        if next_target == 1 { 2 } else { next_target }
     );
     assert_eq!(
-        engine.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
-    );
-    assert_msg_type(&take_admin(&mut engine), MsgTypeBase::Reject);
-    assert_msg_type(&take_admin(&mut engine), MsgTypeBase::Logout);
-    assert!(engine.take_admin_output().is_none());
-    assert_eq!(storage.next_sender_msg_seq_num().get(), 5000);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 5001);
-    assert_eq!(
-        storage.fetch(nz_seq(1), nz_seq(1)).await.unwrap(),
+        driver
+            .storage_mut()
+            .fetch(nz_seq(1), nz_seq(1))
+            .await
+            .unwrap(),
         history.as_slice()
     );
 }
 
-#[test]
-fn on_logon_with_tag_789() {
-    let (mut engine, mut storage) = EngineBuilder::new()
-        .enable_next_expected_msg_seq_num()
-        .build();
+#[rstest]
+fn opening_logon_missing_orig_sending_time_rejects_logs_out_and_disconnects(
+    #[values(false, true)] initiator: bool,
+    #[values(false, true)] body_error: bool,
+) {
+    let mut driver = EngineDriver::new(SessionSettings::default());
+    if initiator {
+        assert_eq!(driver.open_initiator(SessionStart::Resume).len(), 1);
+    }
 
-    // Set sender seq higher - peer says it expects seq 1 but we're at 5
-    storage.set_next_sender_msg_seq_num(nz_seq(5)).unwrap();
-
-    let msg = test_helpers::logon_with_options(
-        1,
-        fix_str!("TARGET"),
-        fix_str!("SENDER"),
-        30,
-        None,
-        Some(1), // NextExpectedMsgSeqNum=1
-    );
-    let result = accept_input(&mut engine, msg, &mut storage);
-    assert_matches!(result, InputResult::Handled);
-    assert!(engine.is_logged_on());
-
-    // Implicit resend range pushed to pending_resends
-    assert!(engine.has_pending_resends());
-    let range = engine.take_pending_resend().unwrap();
-    assert_eq!(range, 1..=4); // from 1 to next_sender-1=4
-}
-
-/// EP124: a Logon whose `NextExpectedMsgSeqNum(789)` is GREATER than our
-/// `NextNumOut` claims the peer has seen messages we never sent - fatal.
-/// The session sends `Logout(SessionStatus=ReceivedNextExpectedMsgSeqNumTooHigh)`
-/// and disconnects.
-#[test]
-fn on_logon_tag_789_too_high_logs_out_and_disconnects() {
-    let (mut engine, mut storage) = EngineBuilder::new()
-        .enable_next_expected_msg_seq_num()
-        .build();
-
-    // We have only sent up to seq 2 (next_sender=3); the peer claims to expect
-    // seq 5 (NextExpectedMsgSeqNum=5 > next_sender=3) - impossible.
-    storage.set_next_sender_msg_seq_num(nz_seq(3)).unwrap();
-    let msg = test_helpers::logon_with_options(
-        1,
-        fix_str!("TARGET"),
-        fix_str!("SENDER"),
-        30,
-        None,
-        Some(5),
-    );
-    assert_matches!(
-        engine.process_input_without_callback(msg, &mut storage),
-        Ok(InputResult::Handled)
-    );
-    assert_eq!(
-        engine.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
-    );
-    assert!(engine.should_disconnect());
-
-    let logout = take_admin(&mut engine);
-    assert_msg_type(&logout, MsgTypeBase::Logout);
-    let AdminBase::Logout(lo) = as_admin(&logout) else {
-        panic!("expected Logout");
+    let out = if body_error {
+        let mut header = test_helpers::inbound_header(1);
+        header.poss_dup_flag = Some(true);
+        let error = test_helpers::body_reject_error(
+            fix_str!("A"),
+            header,
+            Some(108),
+            SessionRejectReasonBase::IncorrectDataFormatForValue,
+        );
+        driver.step_deserialize_error(error)
+    } else {
+        let mut logon = inbound_logon(1);
+        logon.set_poss_dup_flag(Some(true));
+        driver.step_input(logon)
     };
-    assert_eq!(
-        lo.session_status,
-        Some(SessionStatusBase::ReceivedNextExpectedMsgSeqNumTooHigh.into())
-    );
-}
 
-/// `NextExpectedMsgSeqNum(789)=0` names no message - sequence numbers start
-/// at 1 (Section 4.1) - so the Logon is invalid: Logout + disconnect (Testcases
-/// Section 4.4.1 Scenario 1S(d)). Left through, step 6 would queue an implicit
-/// resend from 0 and emit a gap-fill stamped `MsgSeqNum(34)=0`.
-#[test]
-fn on_logon_tag_789_zero_logs_out_and_disconnects() {
-    let (mut engine, mut storage) = EngineBuilder::new()
-        .enable_next_expected_msg_seq_num()
-        .build();
-
-    let msg = test_helpers::logon_with_options(
+    if !body_error {
+        driver.assert_validation_error(1, ValidationError::MissingOrigSendingTime);
+    } else {
+        assert!(driver.handler().input_errors().is_empty());
+    }
+    assert!(driver.handler().admin_in().is_empty());
+    assert_eq!(driver.next_target(), 2);
+    driver.assert_closing(SessionEndReason::InvalidLogonState);
+    assert_eq!(out.len(), 2);
+    let expected_text = fix_str!("Required tag missing: OrigSendingTime(122)");
+    let reject = assert_reject(
+        &out[0],
         1,
-        fix_str!("TARGET"),
-        fix_str!("SENDER"),
-        30,
-        None,
-        Some(0),
+        Some(122),
+        SessionRejectReasonBase::RequiredTagMissing,
     );
-    assert_matches!(
-        engine.process_input_without_callback(msg, &mut storage),
-        Ok(InputResult::Handled)
-    );
-    assert_eq!(
-        engine.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
-    );
-    assert!(engine.should_disconnect());
-
-    let logout = take_admin(&mut engine);
-    assert_msg_type(&logout, MsgTypeBase::Logout);
-    // No SessionStatus fits a zero 789 - the too-high code would lie.
-    let AdminBase::Logout(lo) = as_admin(&logout) else {
-        panic!("expected Logout");
-    };
-    assert_eq!(lo.session_status, None);
-
-    // Nothing may reach the resend queue.
-    assert!(!engine.has_pending_resends());
+    assert_eq!(reject.text.as_deref(), Some(expected_text));
+    assert_logout_text(&out[1], expected_text);
 }
 
-/// The logon deadline is armed exactly while the handshake is incomplete, so
-/// the IO loop arms and disarms its timer off the state transition alone. It
-/// covers `Idle` as well as `LogonSent`: an acceptor whose application answers
-/// the first Logon with `InputAction::Reject` stays in `Idle` and enters the
-/// session loop with no other deadline available to it.
+/// Tag `789=1` triggers implicit replay of 1..=4 plus a GapFill over the
+/// opening Logon at seq 5 (`NewSeqNo=6`) without overshooting, for both roles.
+#[rstest]
+fn on_logon_with_tag_789_replays_history_and_gap_fills_opening_logon(
+    #[values(false, true)] initiator: bool,
+) {
+    let storage = seed_sent_orders(4);
+    assert_eq!(storage.next_sender_msg_seq_num().get(), 5);
+
+    let mut driver = EngineDriver::with_storage(
+        SessionSettings {
+            enable_next_expected_msg_seq_num: true,
+            ..Default::default()
+        },
+        storage,
+    );
+
+    if initiator {
+        let opening = driver.open_initiator(SessionStart::Resume);
+        assert_eq!(opening.len(), 1);
+        assert_msg_type(&opening[0], MsgTypeBase::Logon);
+        assert_eq!(opening[0].msg_seq_num(), 5);
+        assert_eq!(driver.next_sender(), 6);
+    }
+
+    let out = driver.step_input(inbound_logon_with(1, 30, None, Some(1)));
+    assert!(driver.session_end().is_none());
+
+    let replay_slice = if initiator {
+        assert_eq!(out.len(), 5);
+        &out[..]
+    } else {
+        assert_eq!(out.len(), 6);
+        assert_msg_type(&out[0], MsgTypeBase::Logon);
+        assert_eq!(out[0].msg_seq_num(), 5);
+        &out[1..]
+    };
+    for (idx, seq) in (1..=4).enumerate() {
+        assert_eq!(replay_slice[idx].msg_seq_num(), seq);
+        assert_eq!(replay_slice[idx].poss_dup_flag(), Some(true));
+    }
+    assert_gap_fill(&replay_slice[4], 5, 6);
+}
+
+/// EP124 / Scenario 1S(d): `NextExpectedMsgSeqNum(789)` above `NextNumOut`
+/// carries `SessionStatus=ReceivedNextExpectedMsgSeqNumTooHigh`, while `789=0`
+/// carries no status; both refuse with Logout + disconnect and no implicit
+/// resend.
+#[rstest]
+#[case::too_high(3, 5, Some(SessionStatusBase::ReceivedNextExpectedMsgSeqNumTooHigh))]
+#[case::zero(1, 0, None)]
+fn on_logon_invalid_tag_789_logs_out_and_disconnects(
+    #[case] next_sender: SeqNum,
+    #[case] offered_789: SeqNum,
+    #[case] expected_status: Option<SessionStatusBase>,
+) {
+    let mut driver = EngineDriver::new(SessionSettings {
+        enable_next_expected_msg_seq_num: true,
+        ..Default::default()
+    });
+    driver.set_next_sender(next_sender);
+
+    let out = driver.step_input(inbound_logon_with(1, 30, None, Some(offered_789)));
+    driver.assert_validation_error(
+        1,
+        ValidationError::InvalidNextExpectedMsgSeqNum { next_sender },
+    );
+    assert!(driver.handler().admin_in().is_empty());
+    driver.assert_closing(SessionEndReason::InvalidLogonState);
+
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        expect_logout(&out[0]).session_status,
+        expected_status.map(Into::into)
+    );
+}
+
+/// The logon deadline is armed while the handshake is incomplete and disarmed
+/// once establishment completes, anchored on session start.
 #[test]
 fn logon_deadline_covers_every_incomplete_handshake() {
-    let (mut engine, mut store) = EngineBuilder::new().build();
-    let idle_deadline = engine.logon_deadline().expect("armed while Idle");
+    let mut driver = EngineDriver::new(SessionSettings {
+        heartbeat_interval: None,
+        ..Default::default()
+    });
+    let idle_deadline = driver.next_deadline().expect("armed while Idle");
 
-    engine
-        .send_logon_request(&mut store, SessionStart::Resume)
-        .unwrap();
-    assert_eq!(
-        engine.logon_deadline(),
-        Some(idle_deadline),
-        "the budget is anchored on the session start, so sending the Logon does not extend it"
-    );
+    let _ = driver.open_initiator(SessionStart::Resume);
+    assert_eq!(driver.next_deadline(), Some(idle_deadline));
 
-    engine.set_logged_on();
-    assert!(engine.logon_deadline().is_none());
-}
-
-/// A budget the clock cannot add to its anchor means "no limit", so the
-/// deadline is simply not armed. Falling back to the anchor instead would
-/// leave a deadline in the past and end the session on the first poll.
-#[test]
-fn logon_deadline_is_unarmed_when_the_budget_overflows_the_clock() {
-    let (engine, _store) = EngineBuilder::new()
-        .auto_disconnect_after_no_logon_response(Duration::MAX)
-        .build();
-    assert!(engine.logon_deadline().is_none());
+    let out = driver.step_input(inbound_logon_with(1, 0, None, None));
+    assert!(out.is_empty());
+    assert!(driver.session_end().is_none());
+    assert!(driver.next_deadline().is_none());
 }
 
 #[test]
 fn on_logon_timeout_sets_disconnect_no_messages() {
-    let (mut engine, mut store) = EngineBuilder::new().build();
-    engine
-        .send_logon_request(&mut store, SessionStart::Resume)
-        .unwrap();
-    let _ = take_admin(&mut engine);
+    let mut driver = EngineDriver::new(SessionSettings::default());
+    let _ = driver.open_initiator(SessionStart::Resume);
 
-    engine.on_logon_timeout();
+    let out = driver.step_timeout(TimeoutEvent::Logon);
+    assert!(driver.session_end().is_some());
+    assert!(out.is_empty());
+}
 
-    assert!(engine.should_disconnect());
-    // No Logout<5>: the handshake never completed, so there is no session to
-    // end and no peer that agreed to read anything we number.
-    assert!(engine.take_admin_output().is_none());
+#[tokio::test(start_paused = true)]
+async fn acceptor_opening_logon_adopts_negotiated_heartbeat_deadlines() {
+    let mut driver = EngineDriver::new(SessionSettings {
+        heartbeat_interval: NonZeroU16::new(60),
+        auto_disconnect_after_no_logon_response: Duration::from_secs(120),
+        ..Default::default()
+    });
+    assert_eq!(
+        driver.next_deadline(),
+        Some(driver.now() + Duration::from_secs(120))
+    );
+
+    time::advance(Duration::from_secs(2)).await;
+
+    // Peer proposes HeartBtInt=5 -> adopts 5s and arms output=5s, input=6s.
+    let out = driver.step_input(inbound_logon_with(1, 5, None, None));
+    assert_eq!(out.len(), 1);
+    assert_eq!(expect_logon(&out[0]).heart_bt_int, 5);
+    assert_eq!(driver.heartbeat_interval(), Some(Duration::from_secs(5)));
+    assert_eq!(
+        driver.next_deadline(),
+        Some(driver.now() + Duration::from_secs(5))
+    );
+
+    time::advance(Duration::from_secs(5)).await;
+    let out = driver.poll_timeouts();
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Heartbeat);
+    assert!(driver.next_deadline().unwrap() > driver.now());
+
+    time::advance(Duration::from_secs(1)).await;
+    let out = driver.poll_timeouts();
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::TestRequest);
+    assert!(driver.next_deadline().unwrap() > driver.now());
+}
+
+#[test]
+fn acceptor_logon_accepted_gates_app_sends_reset_and_end_context_until_opening_completes() {
+    // Write failure while flushing the opening Logon ACK ends in EndContext::Logon.
+    let mut pre_flush_fail = EngineDriver::new(SessionSettings::default());
+    pre_flush_fail.fail_next_write(io::Error::from(io::ErrorKind::BrokenPipe));
+    assert!(pre_flush_fail.step_input(inbound_logon(1)).is_empty());
+    let end = pre_flush_fail.assert_end_context(EndContext::Logon);
+    assert_matches!(
+        &end.termination,
+        Termination::IoError {
+            operation: IoOperation::Write,
+            error,
+        } if error.kind() == io::ErrorKind::BrokenPipe
+    );
+
+    // Before mark_opening_complete(), LogonAccepted holds app sends, ignores
+    // running-session resets, and reports EndContext::Logon on transport loss.
+    let mut pre_ready = EngineDriver::new(SessionSettings::default());
+    let out = pre_ready.open_acceptor_pending(inbound_logon(1));
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logon);
+    assert!(pre_ready.send_app_order().is_empty());
+    assert!(
+        pre_ready
+            .step_control(ControlMsg::ResetRunningSession)
+            .is_empty()
+    );
+    assert_eq!(pre_ready.handler().app_out_count(), 0);
+    assert_eq!(pre_ready.handler().admin_out_count(), 1);
+
+    let mut pre_ready_eof = EngineDriver::new(SessionSettings::default());
+    let _ = pre_ready_eof.open_acceptor_pending(inbound_logon(1));
+    pre_ready_eof.step_transport_error(Termination::PeerClose);
+    pre_ready_eof.assert_end_context(EndContext::Logon);
+
+    // After mark_opening_complete(), the session enters Established.
+    assert!(pre_ready.complete_opening().is_empty());
+    let out = pre_ready.send_app_order();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].msg_seq_num(), 2);
+
+    let out = pre_ready.step_control(ControlMsg::ResetRunningSession);
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::TestRequest);
+    assert_eq!(out[0].msg_seq_num(), 3);
+
+    pre_ready.step_transport_error(Termination::PeerClose);
+    pre_ready.assert_end_context(EndContext::Established);
+}
+
+#[test]
+fn reconnect_after_rejected_logon_sends_opening_ack_before_implicit_replay_and_completes_opening() {
+    let settings = SessionSettings {
+        enable_next_expected_msg_seq_num: true,
+        ..Default::default()
+    };
+    let mut first_conn = EngineDriver::new(settings.clone());
+    first_conn
+        .handler_mut()
+        .push_admin_action(InputAction::Reject {
+            reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
+            text: None,
+            tag: None,
+        });
+
+    let out = first_conn.step_input(inbound_logon(1));
+    assert_eq!(out.len(), 2);
+    assert_msg_type(&out[0], MsgTypeBase::Reject);
+    assert_eq!(out[0].msg_seq_num(), 1);
+    assert_msg_type(&out[1], MsgTypeBase::Logout);
+    assert_eq!(out[1].msg_seq_num(), 2);
+    first_conn.assert_closing(SessionEndReason::ApplicationForcedDisconnect);
+
+    // Reconnect requests implicit replay from 34=1 via 789=1: Logon ACK(3)
+    // precedes PossDup Reject(1) and GapFill(2..=3 -> 4), then enters Established.
+    let mut driver = EngineDriver::with_storage(settings, first_conn.into_storage());
+    let out = driver.step_input(inbound_logon_with(2, 30, None, Some(1)));
+    assert_eq!(out.len(), 3);
+    assert_msg_type(&out[0], MsgTypeBase::Logon);
+    assert_eq!(out[0].msg_seq_num(), 3);
+    assert_msg_type(&out[1], MsgTypeBase::Reject);
+    assert_eq!(out[1].msg_seq_num(), 1);
+    assert_eq!(out[1].poss_dup_flag(), Some(true));
+    assert_gap_fill(&out[2], 2, 4);
+
+    let out = driver.send_app_order();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].msg_seq_num(), 4);
+
+    let out = driver.step_control(ControlMsg::ResetRunningSession);
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::TestRequest);
+    assert_eq!(out[0].msg_seq_num(), 5);
+
+    driver.step_transport_error(Termination::PeerClose);
+    driver.assert_end_context(EndContext::Established);
+}
+
+/// An opening `Logon<A>` (without `141=Y`) below `NextNumIn` ends the
+/// connection with `Logout(ReceivedMsgSeqNumTooLow)` even when
+/// `PossDupFlag(43)=Y` carries a valid `OrigSendingTime(122) <= SendingTime(52)`
+/// (FIX Session Layer §4.3.11, §4.8.5).
+#[rstest]
+#[case::acceptor(false)]
+#[case::initiator(true)]
+fn opening_logon_poss_dup_too_low_logs_out_without_advancing(#[case] initiator: bool) {
+    let mut driver = EngineDriver::new(SessionSettings::default());
+    driver.set_next_target(5);
+    if initiator {
+        let _ = driver.open_initiator(SessionStart::Resume);
+    }
+
+    let mut logon = inbound_logon(2);
+    logon.set_poss_dup_flag(Some(true));
+    logon.set_orig_sending_time(Some(logon.sending_time()));
+
+    let out = driver.step_input(logon);
+    driver.assert_validation_error(2, ValidationError::MsgSeqNumTooLow { expected: 5 });
+    assert!(driver.handler().admin_in().is_empty());
+    driver.assert_closing(SessionEndReason::MsgSeqNumTooLow);
+    assert_eq!(driver.next_target(), 5);
+    assert_eq!(out.len(), 1);
+    let logout = expect_logout(&out[0]);
+    assert_eq!(
+        logout.session_status,
+        Some(SessionStatusBase::ReceivedMsgSeqNumTooLow.into())
+    );
+    assert_eq!(
+        logout.text.as_deref(),
+        Some(fix_str!("MsgSeqNum too low, expected 5, got 2"))
+    );
+}
+
+/// `PossDupFlag(43)=Y` indicates only a *possible* duplicate: an opening
+/// `Logon<A>` at or above `NextNumIn` with valid `OrigSendingTime(122)` is
+/// accepted normally for both roles (FIX Session Layer §4.3.11, §4.8.4).
+#[rstest]
+#[case::acceptor_in_seq(false, 5)]
+#[case::acceptor_too_high(false, 7)]
+#[case::initiator_in_seq(true, 5)]
+#[case::initiator_too_high(true, 7)]
+fn opening_logon_poss_dup_at_or_above_expected_establishes_session(
+    #[case] initiator: bool,
+    #[case] seq_num: SeqNum,
+) {
+    let mut driver = EngineDriver::new(SessionSettings::default());
+    driver.set_next_target(5);
+    if initiator {
+        let _ = driver.open_initiator(SessionStart::Resume);
+    }
+
+    let mut logon = inbound_logon(seq_num);
+    logon.set_poss_dup_flag(Some(true));
+    logon.set_orig_sending_time(Some(logon.sending_time()));
+
+    let out = driver.step_input(logon);
+    assert!(driver.session_end().is_none());
+    match (initiator, seq_num == 5) {
+        (false, true) => {
+            assert_eq!(out.len(), 1);
+            assert_msg_type(&out[0], MsgTypeBase::Logon);
+            assert_eq!(driver.next_target(), 6);
+        }
+        (false, false) => {
+            assert_eq!(out.len(), 2);
+            assert_msg_type(&out[0], MsgTypeBase::Logon);
+            assert_resend_request(&out[1], 5, 6);
+            assert_eq!(driver.next_target(), 5);
+        }
+        (true, true) => {
+            assert!(out.is_empty());
+            assert_eq!(driver.next_target(), 6);
+        }
+        (true, false) => {
+            assert_single_resend_request(&out, 5, 6);
+            assert_eq!(driver.next_target(), 5);
+        }
+    }
+    assert_eq!(driver.send_app_order().len(), 1);
 }

@@ -1,6 +1,7 @@
 use std::{
     io,
     marker::PhantomData,
+    mem::DropGuard,
     num::NonZeroUsize,
     pin::Pin,
     task::{Context, Poll, ready},
@@ -8,10 +9,12 @@ use std::{
 
 use bytes::{Buf, BytesMut};
 use easyfix_core::{
-    basic_types::{FixString, NonZeroLength, TagNum},
-    deserializer::{DeserializeErrorKind, Deserializer, RawMessageError, frame_len, raw_message},
+    base_messages::MsgTypeBase,
+    basic_types::NonZeroLength,
+    deserializer::{
+        DeserializeErrorKind, RawMessageError, frame_len, message_identity, raw_message,
+    },
     message::{DeserializeError, SessionMessage},
-    version::Version,
 };
 use futures_util::Stream;
 use memchr::memmem;
@@ -146,132 +149,21 @@ fn parse_message<M: SessionMessage>(
     }
 }
 
-/// Best-effort identity recovery from a framed Logon(35=A) that failed
+/// Best-effort identity recovery from a framed `Logon(35=A)` that failed
 /// decoding - Test Cases Scenario 1S(d) needs the peer identity of an
-/// invalid first Logon to answer it. Scans the standard-header region
-/// for SenderCompID(49) and TargetCompID(56) with the same
-/// [`Deserializer`] primitives the real decoder uses, and derives the
-/// `SessionId` like `SessionId::from_inbound` (CompIDs swapped).
-///
-/// The scan is deliberately conservative: any ambiguity yields `None`, and
-/// the caller then falls back to the silent drop (Scenarios 1S(b)/(c)).
-//
-// Answering on a misidentified connection is worse than that silent drop, so
-// every doubtful case bails out. What the scan does, and where it gives up:
-//
-// - BeginString(8) unknown - no `Version`, so no identity;
-// - MsgType(35) must be the third tag on the wire, as the TagValue encoding
-//   mandates, and must be a Logon: a first message of any other type is
-//   dropped without a response (Scenario 2S), so no identity is recovered
-//   for it;
-// - the walk is confined to the closed set of standard-header tags; the first
-//   tag outside it marks the message body and ends the scan, so Data-typed
-//   body fields under arbitrary (including custom) tags are never interpreted
-//   as tag soup. Known limitation: a dictionary may extend the header with
-//   custom tags, and those cannot be safely skipped either (a custom Data
-//   field's content would become tag soup) - a custom header tag placed
-//   before 49/56 therefore ends the scan with `None`, the safe direction.
-//   CompIDs conventionally follow 35 directly, so the window is narrow;
-// - header Data fields must honor the TagValue pairing rule (length field
-//   immediately before its data field: 90/91, 212/213) - their content is
-//   skipped by the declared length; a data field with broken pairing cannot
-//   be delimited and aborts the scan;
-// - a duplicated 35/49/56 aborts the scan;
-// - 49 or 56 missing from the walked region yields `None`.
+/// invalid first Logon to answer it. Derives `SessionId` like
+/// `SessionId::from_inbound` (CompIDs swapped); non-Logon first messages yield
+/// `None` so the acceptor drops them silently (Scenario 2S).
 fn invalid_logon_identity(bytes: &[u8]) -> Option<SessionId> {
-    let (_leftover, raw_msg) = raw_message(bytes).ok()?;
-    let version: Version = raw_msg.begin_string.as_utf8().parse().ok()?;
-    let mut de = Deserializer::from_raw_message(raw_msg);
-
-    if !matches!(de.deserialize_tag_num(), Ok(Some(35))) {
+    let id = message_identity(bytes)?;
+    if id.msg_type.as_bytes() != MsgTypeBase::Logon.raw_value().as_bytes() {
         return None;
     }
-    let msg_type_range = de.deserialize_msg_type().ok()?;
-    if de.range_to_fixstr(msg_type_range).as_bytes() != b"A" {
-        return None;
-    }
-
-    let mut sender_comp_id: Option<FixString> = None;
-    let mut target_comp_id: Option<FixString> = None;
-
-    loop {
-        let tag = match de.deserialize_tag_num() {
-            Ok(Some(tag)) => tag,
-            // End of body - the whole message was walked.
-            Ok(None) => break,
-            // A malformed tag cannot be a standard-header field - treat
-            // it like any out-of-domain tag: stop, keeping what was
-            // collected; nothing past it is interpreted.
-            Err(_) => break,
-        };
-        match tag {
-            tag @ (49 | 56) => {
-                let slot = if tag == 49 {
-                    &mut sender_comp_id
-                } else {
-                    &mut target_comp_id
-                };
-                // A duplicated identity tag marks the message as too
-                // damaged to trust.
-                if slot
-                    .replace(de.deserialize_str().ok()?.to_owned())
-                    .is_some()
-                {
-                    return None;
-                }
-            }
-            // A second MsgType(35) marks the message as too damaged to
-            // trust.
-            35 => return None,
-            // Length-prefixed pairs (TagValue encoding: the length field
-            // stands immediately before its data field). The data
-            // content is skipped by the declared length, never scanned
-            // for tags.
-            90 | 212 => {
-                let len = de.deserialize_length().ok()? as usize;
-                let data_tag = if tag == 90 { 91 } else { 213 };
-                if !matches!(de.deserialize_tag_num(), Ok(Some(t)) if t == data_tag) {
-                    return None;
-                }
-                if tag == 90 {
-                    de.deserialize_data(len).ok()?;
-                } else {
-                    de.deserialize_xml(len).ok()?;
-                }
-            }
-            // A data field without its length field directly before it -
-            // the content cannot be delimited, and scanning into it
-            // could fabricate tags. Give up.
-            91 | 213 => return None,
-            tag if is_standard_header_tag(tag) => {
-                // Any other header field - skip its value.
-                de.deserialize_str().ok()?;
-            }
-            // First tag outside the standard header - the body starts
-            // here, nothing past this point is walkable.
-            _ => break,
-        }
-    }
-
-    Some(SessionId::new(version, target_comp_id?, sender_comp_id?))
-}
-
-/// Tags of the FIXT 1.1 / FIX 4.x standard header. BeginString(8) and
-/// BodyLength(9) are absent - `raw_message` framing consumes them before
-/// the scan in [`invalid_logon_identity`] starts.
-fn is_standard_header_tag(tag: TagNum) -> bool {
-    matches!(
-        tag,
-        35 | 49 | 56 | 34 | 52          // MsgType, Sender/TargetCompID, MsgSeqNum, SendingTime
-            | 43 | 97 | 122             // PossDupFlag, PossResend, OrigSendingTime
-            | 50 | 142 | 57 | 143       // Sender/Target SubID + LocationID
-            | 115 | 116 | 144 | 370     // OnBehalfOf CompID/SubID/LocationID/SendingTime
-            | 128 | 129 | 145           // DeliverTo CompID/SubID/LocationID
-            | 90 | 91 | 212 | 213       // SecureDataLen/SecureData, XmlDataLen/XmlData
-            | 347 | 369                 // MessageEncoding, LastMsgSeqNumProcessed
-            | 627 | 628 | 629 | 630     // NoHops group
-            | 1128 | 1129 | 1156 // ApplVerID, CstmApplVerID, ApplExtID
-    )
+    Some(SessionId::new(
+        id.version,
+        id.target_comp_id.to_owned(),
+        id.sender_comp_id.to_owned(),
+    ))
 }
 
 /// Cancel-safe input stream over an `AsyncRead` source.
@@ -433,21 +325,29 @@ where
     /// Read until the peer closes the connection, discarding everything -
     /// bytes already buffered included. For the wait after a Logout exchange,
     /// where nothing the peer sends is owed a look and only the close matters.
-    /// Cancel-safe: a partial read is dropped like everything else.
+    ///
+    /// Cancel-safe: already-buffered bytes and every completed read are folded
+    /// into a `DropGuard` and cleared from the buffer before the next `.await`,
+    /// so cancellation neither loses nor double-counts discarded bytes in the
+    /// warning log.
     pub(crate) async fn discard_until_closed(&mut self) -> io::Result<()> {
-        let mut discarded = self.buffer.len();
+        let mut discarded = DropGuard::new(self.buffer.len(), |bytes| {
+            if bytes > 0 {
+                warn!(
+                    bytes,
+                    "peer kept sending after the Logout exchange, discarded"
+                );
+            }
+        });
+        self.buffer.clear();
         loop {
-            self.buffer.clear();
             match self.source.read_buf(&mut self.buffer).await? {
                 0 => break,
-                n => discarded += n,
+                n => {
+                    *discarded = discarded.saturating_add(n);
+                    self.buffer.clear();
+                }
             }
-        }
-        if discarded > 0 {
-            warn!(
-                bytes = discarded,
-                "peer kept sending after the Logout exchange, discarded"
-            );
         }
         Ok(())
     }

@@ -56,19 +56,31 @@ The session ignores a request if it is not established, is already resetting,
 or is ending. Application sending pauses when the session begins processing
 the request, rather than immediately when the method is called.
 
-Preparation finishes any message recovery and waits for answers to
-outstanding keep-alive probes. It then sends a TestRequest with its own
-`TestReqID(112)` and waits for the matching Heartbeat. If recovery interrupts
-this check, a fresh probe is required afterwards. This probe is sent even
-with `HeartBtInt=0` and always requires the matching ID, regardless of
-`verify_test_request_id` or the regular heartbeat probe limit.
+While established, the session sends a single `TestRequest` barrier with its own
+`TestReqID(112)` and waits for the matching `Heartbeat` before resetting local
+storage. This probe is sent even with `HeartBtInt=0` and always requires the
+matching ID, regardless of `verify_test_request_id` or the regular heartbeat
+probe limit.
 
-Once preparation succeeds, the session resets its counters, discards resend
-history and sends the reset Logon. Application sends and regular keep-alive
-output remain held until acknowledgement. The heartbeat interval already
-in force is retained, including zero; a peer's reset Logon proposing a
-different interval is refused before resetting storage (Session Layer
-Section 4.3.4).
+While awaiting that `Heartbeat`, the session stays established and handles
+ordinary traffic normally: in-flight sequence gaps, `ResendRequest` replays,
+`SequenceReset`, `Reject`, and decode errors heal against the intact pre-reset
+store. A peer's simultaneous reset `Logon(141=Y)` during the barrier is refused
+with Logout (`ValidationError::SeqNumResetNotAllowed`,
+`SessionEndReason::InvalidLogonState`, with `SessionEnd::reset_unconfirmed` set
+to `false`). A local `Logout` cancels the pending barrier and performs an
+ordinary logout in the previous numbering epoch.
+
+Once the matching `Heartbeat` arrives and any in-flight old-epoch replies,
+outbound resends, and inbound recovery have drained, the session resets its
+counters, discards resend history and sends the reset Logon. Application sends
+and regular keep-alive output remain held until acknowledgement. A local
+`Logout` issued while the reset remains unconfirmed sends the farewell Logout
+and closes the connection immediately with `SessionEnd::reset_unconfirmed` set
+to `true`. The heartbeat interval already in force is retained, including zero
+(Transport Section 5.1); a peer's reset Logon proposing a different interval is
+refused with Logout before resetting storage (Session Layer Sections 4.3.4 and
+4.3.5.1).
 
 The probe reduces collision risk but cannot guarantee that the peer stops
 sending. Traffic racing with the reset Logon can end the connection with
@@ -92,24 +104,24 @@ later recovery. Successful records remain available until reset. This can
 advance counters after a reset or a failed attempt; do not assume they still
 read 1 or 2 when the connection ends. With `persist_messages=false`, the
 remaining queue is discarded without numbering or output callbacks. After a
-fatal storage or replay error, finalization discards it without further
-storage access or sending.
+fatal storage or replay error, or a `Logon<A>` serialization error,
+finalization discards it without further storage access or sending.
 
 ## Time limits
 
 Preparation uses `running_session_reset_timeout` (30 seconds by default),
-starting when the session accepts the request. Recovery and repeated probes
-share that budget; repeated requests do not extend it. Expiry sends Logout
-and records `SessionEndReason::Timeout(TimeoutKind::ResetPreparation)`, before
-the local reset has occurred. Ordinary processing and finalization may still
-advance counters and store messages. Normal resumption from storage is
-available.
+starting when the reset probe is queued. Writing the probe spends that budget.
+Repeated requests do not extend it. Expiry sends Logout and records
+`SessionEndReason::Timeout(TimeoutKind::ResetPreparation)`, before the local
+reset has occurred. Ordinary processing and finalization may still advance
+counters and store messages. Normal resumption from storage is available.
 
 Acknowledgement uses `auto_disconnect_after_no_logon_response`, starting
 when the reset Logon is queued. Writing the Logon spends that budget. If
 the peer has not confirmed the reset when it expires, the connection ends
 for `SessionEndReason::Timeout(TimeoutKind::Logon)` with
-`reset_unconfirmed = true`. Preparation does not consume this separate budget.
+`SessionEnd::reset_unconfirmed` set to `true`. Preparation does not consume
+this separate budget.
 
 Both timeouts use `EndContext::Closing` with the timeout reason. The
 termination is normally the matching `Termination::Timeout`; a failure to
@@ -135,7 +147,7 @@ There are two different incoming Logons:
   apart from normal sequence consumption and outgoing replies.
 - **Acknowledgement of our reset:** validation confirms the peer's
   renumbering before the callback. `Accept` completes the exchange. `Reject`
-  sends Reject, then Logout unless already sent, and disconnects with
+  sends Reject, then Logout, and disconnects with
   `ApplicationForcedDisconnect`. `Logout` and `Disconnect` keep their normal
   termination behavior. None of these decisions undo the confirmation.
 
@@ -163,9 +175,9 @@ After the connection has fully ended, choose an agreed recovery method:
   session and register storage with agreed counters.
 
 Resetting only one side offline does not repair an unconfirmed exchange.
-Coordinate both sides before resuming (Session Layer Section 4.1; Session
-Test Cases Scenario 9). A `TimeoutKind::ResetPreparation` needs no such
-recovery: the local reset did not happen. An application refusing a valid reset
+Coordinate both sides before resuming (Session Layer Section 4.1; Session Test
+Cases Scenario 9). A `TimeoutKind::ResetPreparation` needs no such recovery: the
+local reset did not happen. An application refusing a valid reset
 acknowledgement also does not make the peer's numbering unconfirmed.
 
 ## Storage failures

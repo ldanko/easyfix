@@ -1,11 +1,15 @@
-use std::{assert_matches, num::NonZeroU8, time::Duration};
+use std::{
+    assert_matches,
+    num::{NonZeroU8, NonZeroU16},
+    time::Duration,
+};
 
 use easyfix_core::{
     base_messages::{AdminBase, MsgTypeBase},
-    basic_types::Int,
     fix_str,
     message::SessionMessage,
 };
+use rstest::rstest;
 use tokio::{io, io::AsyncWriteExt, sync::mpsc::error::TryRecvError, task, time};
 
 use super::{
@@ -15,6 +19,7 @@ use super::{
 use crate::{
     application::{EndContext, SessionEndReason},
     io::ControlMsg,
+    settings::SessionSettings,
     test_helpers,
     test_helpers::{SessionEndSnapshot, TerminationSnapshot, read_one_message},
 };
@@ -129,60 +134,6 @@ async fn garbled_input_does_not_reset_input_deadline() {
             reset_unconfirmed: false
         })
     );
-    session_task.await.unwrap();
-}
-
-/// `HeartBtInt(108)` is an `Int`, so a peer can propose `i64::MAX`
-/// seconds, and the acceptor adopts the offered value verbatim - whether
-/// it is acceptable is the application's call (Section 4.3.4). Every deadline
-/// reset in the IO loop then computes `now + interval`, which `Instant`
-/// panics on rather than saturating.
-///
-/// The first reset to run is the input deadline's, on the peer's next
-/// message: the Logon response is flushed before the loop, so nothing has
-/// set `any_bytes_written` yet, and the output deadline never fires.
-#[tokio::test(flavor = "local")]
-async fn absurd_heart_bt_int_does_not_panic_the_loop() {
-    let harness = build_harness();
-    let (server_io, mut client_io) = io::duplex(8192);
-    let (server_reader, server_writer) = io::split(server_io);
-    let first_msg = build_peer_logon(1, Int::MAX);
-    let (session_task, mut events_rx, _control_tx) =
-        harness.spawn_acceptor(server_reader, server_writer, first_msg);
-
-    logon_handshake(&mut client_io, &mut events_rx).await;
-
-    // Drives the input-deadline reset.
-    client_io
-        .write_all(&test_helpers::heartbeat_bytes(2))
-        .await
-        .unwrap();
-    assert_matches!(
-        events_rx.recv().await.unwrap(),
-        TestEvent::AdminMsgIn(MsgTypeBase::Heartbeat)
-    );
-
-    // The loop survived, so it still answers the Logout.
-    client_io
-        .write_all(&test_helpers::logout_bytes(3))
-        .await
-        .unwrap();
-    let response = read_lone_message(&mut client_io).await;
-    assert_eq!(SessionMessage::msg_type(&*response), MsgTypeBase::Logout);
-    assert_matches!(
-        events_rx.recv().await.unwrap(),
-        TestEvent::AdminMsgIn(MsgTypeBase::Logout)
-    );
-    client_io.shutdown().await.unwrap();
-    assert_matches!(
-        events_rx.recv().await.unwrap(),
-        TestEvent::SessionEnd(SessionEndSnapshot {
-            context: EndContext::RemoteLogout,
-            termination: TerminationSnapshot::PeerClose,
-            reset_unconfirmed: false
-        })
-    );
-
     session_task.await.unwrap();
 }
 
@@ -327,6 +278,69 @@ async fn heart_bt_int_zero_keeps_the_wire_silent_and_the_session_up() {
             context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
             termination: TerminationSnapshot::LocalClose,
             reset_unconfirmed: false
+        })
+    );
+    session_task.await.unwrap();
+}
+
+/// On the acceptor, keep-alive `Heartbeat<0>` and `TestRequest<1>` deadlines
+/// must follow the `HeartBtInt(108)` negotiated on the peer's opening
+/// `Logon<A>` rather than the pre-loop `SessionSettings::heartbeat_interval`
+/// (`None` or `Some(60)`).
+#[rstest]
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn acceptor_negotiated_heartbeat_governs_keep_alive_deadlines(
+    #[values(None, NonZeroU16::new(60))] configured_hb: Option<NonZeroU16>,
+) {
+    let harness = build_harness_with_settings(SessionSettings {
+        heartbeat_interval: configured_hb,
+        auto_disconnect_after_no_logon_response: Duration::from_secs(20),
+        ..Default::default()
+    });
+
+    let (server_io, mut client_io) = io::duplex(8192);
+    let (server_reader, server_writer) = io::split(server_io);
+    let (session_task, mut events_rx, control_tx) =
+        harness.spawn_acceptor(server_reader, server_writer, build_peer_logon(1, 5));
+
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::Logon)
+    );
+    let mut buf = Vec::new();
+    let ack = read_one_message(&mut client_io, &mut buf).await;
+    assert_matches!(
+        ack.try_as_admin(),
+        Some(AdminBase::Logon(lg)) if lg.heart_bt_int == 5
+    );
+    assert_matches!(events_rx.recv().await.unwrap(), TestEvent::SessionReady);
+    let established_at = time::Instant::now();
+
+    let hb = time::timeout(
+        Duration::from_secs(10),
+        read_one_message(&mut client_io, &mut buf),
+    )
+    .await
+    .expect("Heartbeat must fire at newly negotiated 5s interval");
+    assert_eq!(SessionMessage::msg_type(&*hb), MsgTypeBase::Heartbeat);
+    assert_eq!(established_at.elapsed(), Duration::from_secs(5));
+
+    let probe = time::timeout(
+        Duration::from_secs(10),
+        read_one_message(&mut client_io, &mut buf),
+    )
+    .await
+    .expect("TestRequest must fire at newly negotiated 6s (1.2x) input timeout");
+    assert_eq!(SessionMessage::msg_type(&*probe), MsgTypeBase::TestRequest);
+    assert_eq!(established_at.elapsed(), Duration::from_secs(6));
+
+    control_tx.send(ControlMsg::Disconnect).await.unwrap();
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::SessionEnd(SessionEndSnapshot {
+            context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
+            termination: TerminationSnapshot::LocalClose,
+            reset_unconfirmed: false,
         })
     );
     session_task.await.unwrap();

@@ -75,27 +75,16 @@ pub enum ValidationError {
     /// The message is not allowed in the current session state.
     #[error("message is not allowed in the current session state")]
     UnexpectedMessage,
-    /// The message is not an acknowledgement or refusal of a pending reset.
-    #[error("unexpected message while awaiting sequence number reset confirmation")]
-    UnexpectedMessageDuringReset,
-    /// A retransmitted Logon cannot confirm a locally initiated reset.
-    #[error("retransmitted Logon cannot acknowledge sequence number reset")]
-    ResetAcknowledgementRetransmitted,
-    /// A reset acknowledgement lacks ResetSeqNumFlag=Y or MsgSeqNum=1.
-    #[error("reset acknowledgement requires ResetSeqNumFlag=Y and MsgSeqNum=1")]
-    InvalidResetAcknowledgement,
-    /// A reset request has a MsgSeqNum other than 1.
-    #[error("ResetSeqNumFlag=Y requires MsgSeqNum=1")]
-    InvalidResetSequenceNumber,
-    /// A Logon response requests a reset that was not initiated locally.
-    #[error("unsolicited ResetSeqNumFlag=Y in Logon response")]
-    UnsolicitedReset,
-    /// The session does not permit a reset during connection establishment.
-    #[error("sequence number reset on connection establishment is not allowed")]
-    ResetNotAllowedOnConnect,
-    /// The session does not permit a reset while established.
-    #[error("sequence number reset in an established session is not allowed")]
-    ResetNotAllowedInSession,
+    /// A sequence-number reset is not permitted in the current state or
+    /// configuration (including simultaneous reset initiation and unsolicited
+    /// `ResetSeqNumFlag(141)=Y` in a Logon response).
+    #[error("sequence number reset is not allowed")]
+    SeqNumResetNotAllowed,
+    /// A sequence-number reset request or acknowledgement is malformed
+    /// (for example, `MsgSeqNum(34) != 1`, missing `ResetSeqNumFlag(141)=Y`,
+    /// or `PossDupFlag(43)=Y` on a reset acknowledgement).
+    #[error("invalid sequence number reset")]
+    InvalidSeqNumReset,
     /// EncryptMethod requests an unsupported encryption method.
     #[error("unsupported EncryptMethod(98)")]
     UnsupportedEncryptMethod,
@@ -134,19 +123,14 @@ impl ValidationError {
             Self::CompIdMismatch { tag, .. } => Some(*tag),
             Self::SendingTimeAccuracy { .. } => Some(52),
             Self::MissingOrigSendingTime | Self::OrigSendingTimeAfterSendingTime => Some(122),
-            Self::MsgSeqNumTooLow { .. } | Self::InvalidResetSequenceNumber => Some(34),
-            Self::ResetAcknowledgementRetransmitted => Some(43),
-            Self::UnsolicitedReset
-            | Self::ResetNotAllowedOnConnect
-            | Self::ResetNotAllowedInSession => Some(141),
+            Self::MsgSeqNumTooLow { .. } => Some(34),
+            Self::SeqNumResetNotAllowed => Some(141),
             Self::UnsupportedEncryptMethod => Some(98),
             Self::InvalidHeartBtInt | Self::HeartBtIntMismatch { .. } => Some(108),
             Self::InvalidNextExpectedMsgSeqNum { .. } => Some(789),
             Self::InvalidResendRange => Some(7),
             Self::InvalidNewSeqNo { .. } => Some(36),
-            Self::UnexpectedMessage
-            | Self::UnexpectedMessageDuringReset
-            | Self::InvalidResetAcknowledgement => None,
+            Self::UnexpectedMessage | Self::InvalidSeqNumReset => None,
         }
     }
 
@@ -174,22 +158,25 @@ pub enum InputAction {
     /// Accept the message.
     Accept,
     /// Reject with session-level `Reject<3>`.
-    /// On an acknowledgement of our reset, also send Logout (unless already
-    /// sent) and end the connection with [`SessionEndReason::ApplicationForcedDisconnect`].
+    /// On a `Logon<A>`, also send `Logout<5>` and close the connection with
+    /// [`SessionEndReason::ApplicationForcedDisconnect`].
     Reject {
         /// Sent as `SessionRejectReason(373)`.
         reason: SessionRejectReasonField,
-        /// Sent as `Text(58)`, which `Reject<3>` marks optional
-        /// (FIX Transport §5.5). A diagnostic is strongly recommended
-        /// (FIX Session Layer §4.5.4), so prefer one where the reason
-        /// alone does not identify the problem. An empty string is
-        /// treated as `None` - a FIX field cannot carry an empty value.
+        /// Sent as `Text(58)`, which `Reject<3>` marks optional while
+        /// strongly recommending a diagnostic (FIX Transport §5.5;
+        /// FIX Session Layer §4.5.4 says one "should be provided"), so
+        /// prefer one where the reason alone does not identify the
+        /// problem. An empty string is treated as `None` - a FIX field
+        /// cannot carry an empty value.
         text: Option<Cow<'static, FixStr>>,
         /// Tag that triggered the reject, sent as `RefTagID(371)`.
         tag: Option<TagNum>,
     },
     /// Send `Logout<5>` and optionally disconnect.
-    /// An immediate refusal of an acceptor's initial Logon follows
+    /// Refusing a session-initiating `Logon<A>` always disconnects after
+    /// sending `Logout<5>` (ignoring `disconnect: false`); on an acceptor,
+    /// that refusal follows
     /// [`SessionSettings::preserve_seq_num_on_logon_refusal`].
     ///
     /// [`SessionSettings::preserve_seq_num_on_logon_refusal`]: crate::SessionSettings::preserve_seq_num_on_logon_refusal
@@ -199,7 +186,10 @@ pub enum InputAction {
         /// Sent as `Text(58)`. An empty string is treated as `None` - a FIX
         /// field cannot carry an empty value.
         text: Option<Cow<'static, FixStr>>,
-        /// If `true`, disconnect after sending the Logout.
+        /// If `true`, disconnect after sending the Logout. Ignored (`true` is
+        /// used) when refusing a session-initiating `Logon<A>`, and while a
+        /// local sequence-number reset is unconfirmed (which also reports
+        /// [`SessionEnd::reset_unconfirmed`] as `true`).
         disconnect: bool,
     },
     /// Force immediate disconnect without sending a response.
@@ -214,7 +204,7 @@ pub enum InputAction {
 
 /// `Text(58)` for refusing a `Logon<A>` whose `HeartBtInt(108)` is not the
 /// single value this acceptor requires: `"Invalid HeartBtInt(108), expected
-/// value N seconds"`, the wording FIX Session Layer §4.3.5.1 prescribes.
+/// value N seconds"`, the wording FIX Session Layer §4.3.5.1 recommends.
 ///
 /// Wrap in `Some(Cow::Owned(...))` and pass as the `text` of an
 /// [`InputAction::Logout`] returned from [`SessionHandler::on_admin_msg_in`].
@@ -232,7 +222,7 @@ pub fn invalid_heart_bt_int_text(expected: impl Into<NonZeroU64>) -> FixString {
 /// `Text(58)` for refusing a `Logon<A>` whose `HeartBtInt(108)` falls outside
 /// the range this acceptor requires: `"Invalid HeartBtInt(108), expected value
 /// between N and M seconds"`, the wording FIX Session Layer §4.3.5.2
-/// prescribes.
+/// recommends.
 ///
 /// Wrap in `Some(Cow::Owned(...))` and pass as the `text` of an
 /// [`InputAction::Logout`] returned from [`SessionHandler::on_admin_msg_in`].
@@ -248,7 +238,7 @@ pub fn invalid_heart_bt_int_range_text(min: NonZeroU16, max: NonZeroU16) -> FixS
 /// `Text(58)` for terminating a session whose peer announced a
 /// `MaxMessageSize(383)` this side cannot honour: `"MaxMessageSize(383)=X
 /// exceeds maximum message size of Y"`, the wording FIX Session Layer §4.3.6
-/// prescribes.
+/// recommends.
 ///
 /// Wrap in `Some(Cow::Owned(...))` and pass as the `text` of an
 /// [`InputAction::Logout`] returned from [`SessionHandler::on_admin_msg_in`].
@@ -282,10 +272,9 @@ pub struct SessionEnd {
 pub enum EndContext {
     /// The initial Logon handshake was in progress.
     Logon,
-    /// The session was exchanging ordinary traffic.
+    /// The session was exchanging ordinary traffic (including while awaiting a
+    /// running-reset `TestRequest<1>` barrier before local numbering changes).
     Established,
-    /// A running reset was requested but local numbering had not been reset.
-    ResetPreparation,
     /// A running reset Logon was awaiting acknowledgement.
     Reset,
     /// A locally requested Logout was queued or awaiting acknowledgement.
@@ -317,7 +306,9 @@ pub enum Termination {
     },
     /// A protocol wait exceeded its configured time budget.
     Timeout(TimeoutKind),
-    /// The Logout could not be serialized, so its exchange could not finish.
+    /// A critical session message (`Logon<A>`, `Logout<5>`, or running-reset
+    /// probe `TestRequest<1>`) could not be serialized, so its exchange could
+    /// not finish.
     SerializeError(SerializeError),
 }
 
@@ -339,7 +330,7 @@ pub enum TimeoutKind {
     LogoutResponse,
     /// Waiting for the peer to close after we acknowledged its Logout.
     PeerClose,
-    /// Waiting for recovery and probes before a running reset.
+    /// Waiting for the reset probe Heartbeat before a running reset.
     ResetPreparation,
 }
 
@@ -376,12 +367,14 @@ pub enum SessionEndReason {
     /// `SenderCompID(49)` or `TargetCompID(56)` does not match the session
     /// configuration (checked when `check_comp_id` is enabled). The session
     /// sends `Reject<3>` (`SessionRejectReason(373)=9`) followed by
-    /// `Logout<5>` and disconnects (FIX Session Layer §4.2.2).
+    /// `Logout<5>` and disconnects (FIX Session Layer Test Cases §4.5.1
+    /// Scenario 2(k)).
     InvalidCompId,
     /// `OrigSendingTime(122)` later than `SendingTime(52)` on a
-    /// `PossDupFlag(43)=Y` message with a too-low `MsgSeqNum(34)`. The
-    /// session sends `Reject<3>` (`SessionRejectReason(373)=10`) followed by
-    /// `Logout<5>` and disconnects (FIX Session Layer §4.8.4).
+    /// `PossDupFlag(43)=Y` message. The session sends `Reject<3>`
+    /// (`SessionRejectReason(373)=10`) followed by `Logout<5>` and disconnects
+    /// (FIX Session Layer Test Cases §4.5.1 Scenario 2(f), where `Logout<5>`
+    /// and disconnect are optional).
     InvalidOrigSendingTime,
     /// `SendingTime(52)` outside the synchronized-clock tolerance
     /// (`max_latency`). The session sends `Reject<3>`
@@ -403,11 +396,10 @@ pub enum SessionEndReason {
     /// `max_outbound_lag`. With history enabled and healthy storage, the
     /// still-queued messages are stored for resend on reconnect.
     SlowConsumer,
-    /// An inbound message declared a length above `max_message_size`. The
-    /// session sends `Logout<5>` naming the limit in `Text(58)` and
-    /// disconnects, the answer FIX Session Layer §4.3.6 gives for a size a
-    /// peer cannot process. The message is never read, so `NextNumIn` does
-    /// not advance and the peer offers it again on reconnect.
+    /// An inbound message declared a `BodyLength(9)` above `max_message_size`.
+    /// The session sends `Logout<5>` naming the limit in `Text(58)` and
+    /// disconnects. The message is never read, so `NextNumIn` does not
+    /// advance and the peer offers it again on reconnect.
     ///
     /// The limit holds whether or not the peer was told about it: the
     /// session announces it in `MaxMessageSize(383)` only where the
@@ -432,49 +424,44 @@ pub enum SessionEndReason {
 /// so they should complete promptly.
 #[expect(async_fn_in_trait, reason = "single-threaded runtime, Send not needed")]
 pub trait SessionHandler<M: SessionMessage> {
-    /// This side's part of the Logon handshake is on the wire. Provides the
-    /// [`Sender`] for staging outgoing messages.
+    /// The opening `Logon<A>` exchange has completed and the session is
+    /// established. Provides the [`Sender`] for staging outgoing messages.
     ///
-    /// What has happened by this point depends on the role:
+    /// Called at most once per connection for both roles:
     ///
-    /// - **Initiator**: our `Logon<A>` request has been written; the peer's
-    ///   response has not arrived yet. The handshake completes when that
-    ///   response reaches [`on_admin_msg_in`](Self::on_admin_msg_in) as a
-    ///   `Logon<A>` - that callback is where an initiator observes the
-    ///   session becoming established, and where it may still refuse it.
-    /// - **Acceptor**: the answer to the peer's first `Logon<A>` has been
-    ///   written. Normally that is the Logon acknowledgement, which
-    ///   establishes the session. If `on_admin_msg_in` answered the Logon
-    ///   with [`InputAction::Reject`], the answer was that `Reject<3>` and
-    ///   the handshake is still open, as on the initiator side.
+    /// - **Initiator**: after the peer's opening `Logon<A>` acknowledgement
+    ///   passes validation and is accepted by
+    ///   [`on_admin_msg_in`](Self::on_admin_msg_in).
+    /// - **Acceptor**: after the peer's opening `Logon<A>` is accepted and our
+    ///   `Logon<A>` acknowledgement has been written to the transport.
     ///
-    /// The `Sender` may be used right away. Application messages staged
-    /// before the session is established are held back until it is, then
-    /// transmitted in staging order (FIX Session Layer §4.3.10: no
-    /// application message before the Logon acknowledgement). If the
-    /// handshake fails instead, the held messages are stored for replay when
-    /// history is enabled and storage is healthy, otherwise discarded, and
-    /// [`on_session_end`](Self::on_session_end) follows.
+    /// Always runs before the first [`on_app_msg_in`](Self::on_app_msg_in) on
+    /// the connection (including when the peer sends application messages in
+    /// the same burst as `Logon<A>`). Mid-session sequence resets (`141=Y`) do
+    /// not repeat this callback.
+    ///
+    /// Messages staged via `sender` share FIFO order with subsequent session
+    /// replies up to any outgoing `Logout<5>`; application messages staged
+    /// while sends are held (active replay, running reset, or after `Logout<5>`)
+    /// wait in staging and, if still unsent when the connection ends, are
+    /// archived to storage when history is enabled and archiving is permitted.
     async fn on_session_ready(&mut self, session_id: &SessionId, sender: Sender<M>);
 
     /// The connection is over: disconnected, or the Logout exchange complete.
     /// The transport has been released and the sender is closed. Unsent
-    /// messages have been offered to storage when history is enabled and
-    /// storage is healthy; any remaining messages have been discarded.
+    /// messages have been offered to storage when history is enabled, storage
+    /// is healthy, and no opening or reset `Logon<A>` failed or remained
+    /// unsent; any remaining messages have been discarded.
     /// See [`SessionEnd`] for the context, transport outcome, and reset status.
     ///
     /// This can be the first and only callback a connection's `SessionHandler`
-    /// receives. [`on_session_ready`](Self::on_session_ready) is skipped when
-    /// the connection ends before there is a session to announce:
-    ///
-    /// - the acceptor refuses the peer's first `Logon<A>` - by its own
-    ///   verdict (CompID, `SendingTime`, `HeartBtInt`, sequence number, an
-    ///   undecodable message), or because
-    ///   [`on_admin_msg_in`](Self::on_admin_msg_in) returned
-    ///   [`InputAction::Logout`] or [`InputAction::Disconnect`];
-    /// - writing the opening `Logon<A>` request or response failed;
-    /// - the outgoing sequence numbers were already exhausted when the
-    ///   connection started ([`SessionEndReason::SeqNumExhausted`]).
+    /// receives. [`on_session_ready`](Self::on_session_ready) is skipped, for
+    /// either role, whenever the connection ends or enters closing before that
+    /// callback could run: every failed opening (validation or application
+    /// refusal, logon timeout, write/storage failure, exhausted outgoing
+    /// numbering, or a disconnect requested before establishment), and also a
+    /// closing decision that lands just as the opening `Logon<A>` exchange
+    /// completes (for example a disconnect requested at that moment).
     ///
     /// No [`Sender`] was handed over in those cases. An implementation that
     /// pairs the two callbacks must tolerate the missing first half.
@@ -586,8 +573,11 @@ pub trait SessionHandler<M: SessionMessage> {
     /// set itself stays. What to do is the application's call - e.g. panic,
     /// escalate, or drop with a log.
     ///
-    /// If an engine-generated Logout fails to serialize, the connection
-    /// closes after this callback instead of waiting for a reply.
+    /// If an engine-generated `Logon<A>`, `Logout<5>`, or running-reset probe
+    /// `TestRequest<1>` fails to serialize, the connection closes after this
+    /// callback instead of waiting for a reply. A failed `Logon<A>` also skips
+    /// archiving unsent application messages at session end so they cannot be
+    /// stored under the aborted sequence number.
     ///
     /// Transport and storage failures are reported through
     /// [`Self::on_session_end`], not this callback.
@@ -679,10 +669,10 @@ mod tests {
     }
 
     /// The point of these helpers is that the wording matches FIX Session
-    /// Layer §4.3.5.1 and §4.3.5.2 to the character - a peer may be matching
-    /// on it, and a typo here is one nobody would notice on the wire.
+    /// Layer §4.3.5.1, §4.3.5.2, and §4.3.6 to the character - a peer may be
+    /// matching on it, and a typo here is one nobody would notice on the wire.
     #[test]
-    fn refusal_texts_match_the_prescribed_wording() {
+    fn refusal_texts_match_the_recommended_wording() {
         assert_eq!(
             invalid_heart_bt_int_text(nz(30)),
             "Invalid HeartBtInt(108), expected value 30 seconds"

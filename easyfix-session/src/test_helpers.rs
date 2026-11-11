@@ -4,7 +4,6 @@ use std::{
     collections::BTreeMap,
     error::Error as StdError,
     future, io,
-    num::{NonZeroU8, NonZeroU16, NonZeroU64},
     pin::Pin,
     rc::Rc,
     task::{Context, Poll},
@@ -29,12 +28,11 @@ use easyfix_test_messages::{Body, Header, Message, NewOrderSingle, Trailer};
 use tokio::{
     io::{AsyncRead, ReadBuf},
     sync::Notify,
-    time::Duration,
 };
 
 use crate::{
     application::{InputAction, SessionContext, SessionEnd, SessionHandler},
-    engine::{InputResult, SessionEngine},
+    engine::{OutboundStep, SessionEngine},
     io::{sender::Sender, time::TimerBackend},
     messages_storage::{InMemoryStorage, MessagesStorage, StoreError},
     session_id::SessionId,
@@ -47,8 +45,9 @@ use crate::{
 mod fixtures;
 pub(crate) use fixtures::{
     DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_MESSAGE_SIZE_BYTES, ObservedStorage, RecordingObserver,
-    SessionEndSnapshot, TEST_PEER_ADDR, TerminationSnapshot, build_session_settings,
-    new_order_single_with_empty_header, read_one_message, serialize_message,
+    SerializeErrorSnapshot, SessionEndSnapshot, TEST_PEER_ADDR, TerminationSnapshot,
+    build_session_settings, new_order_single_with_empty_header, read_one_message,
+    serialize_message,
 };
 
 // ---------------------------------------------------------------------------
@@ -111,6 +110,7 @@ impl FailingStorage {
     }
 
     /// Fail on the nth subsequent occurrence of an operation.
+    #[track_caller]
     pub fn fail_on(&mut self, op: StorageOp, nth: usize, timing: FailureTiming) {
         let mut trace = self.trace.borrow_mut();
         assert!(!trace.failed);
@@ -237,8 +237,21 @@ impl MessagesStorage for FailingStorage {
 /// # Panics
 ///
 /// On `0` - not a sequence number (FIX Session Layer §4.1).
-pub(crate) fn nz_seq(seq_num: SeqNum) -> NonZeroSeqNum {
+#[track_caller]
+pub(crate) const fn nz_seq(seq_num: SeqNum) -> NonZeroSeqNum {
     NonZeroSeqNum::new(seq_num).expect("sequence numbers start at 1")
+}
+
+/// A non-zero length for tests, avoiding `NonZeroLength::new(n).unwrap()` at
+/// every call site. Usable in `const { nz_len(...) }` for compile-time
+/// validation.
+///
+/// # Panics
+///
+/// On `0`.
+#[track_caller]
+pub(crate) const fn nz_len(len: Length) -> NonZeroLength {
+    NonZeroLength::new(len).expect("length must be non-zero")
 }
 
 pub(crate) fn default_session_id() -> SessionId {
@@ -261,7 +274,6 @@ pub(crate) struct EngineBuilder {
     session_settings: SessionSettings,
     timer_backend: TimerBackend,
     logged_on: bool,
-    heartbeat_interval_in_force: Option<Option<NonZeroU64>>,
 }
 
 impl EngineBuilder {
@@ -271,84 +283,11 @@ impl EngineBuilder {
             session_settings: default_session_settings(),
             timer_backend: TimerBackend::Tokio,
             logged_on: false,
-            heartbeat_interval_in_force: None,
         }
     }
 
     pub fn max_message_size(mut self, size: NonZeroLength) -> Self {
         self.session_settings.max_message_size = size;
-        self
-    }
-
-    pub fn timer_backend(mut self, timer_backend: TimerBackend) -> Self {
-        self.timer_backend = timer_backend;
-        self
-    }
-
-    pub fn sender_default_appl_ver_id(mut self, appl_ver_id: ApplVerId) -> Self {
-        self.session_settings.sender_default_appl_ver_id = appl_ver_id;
-        self
-    }
-
-    pub fn heartbeat_interval(mut self, interval: Option<NonZeroU16>) -> Self {
-        self.session_settings.heartbeat_interval = interval;
-        self
-    }
-
-    pub fn heartbeat_interval_in_force(mut self, interval: Option<NonZeroU64>) -> Self {
-        self.heartbeat_interval_in_force = Some(interval);
-        self
-    }
-
-    pub fn max_latency(mut self, max_latency: Duration) -> Self {
-        self.session_settings.max_latency = Some(max_latency);
-        self
-    }
-
-    pub fn accept_reset_on_connect(mut self, accept: bool) -> Self {
-        self.session_settings.accept_reset_on_connect = accept;
-        self
-    }
-
-    pub fn accept_reset_in_session(mut self, accept: bool) -> Self {
-        self.session_settings.accept_reset_in_session = accept;
-        self
-    }
-
-    pub fn auto_disconnect_after_no_heartbeat(mut self, probes: u8) -> Self {
-        self.session_settings.auto_disconnect_after_no_heartbeat =
-            NonZeroU8::new(probes).expect("probes must be non-zero");
-        self
-    }
-
-    pub fn auto_disconnect_after_no_logon_response(mut self, budget: Duration) -> Self {
-        self.session_settings
-            .auto_disconnect_after_no_logon_response = budget;
-        self
-    }
-
-    pub fn auto_disconnect_after_no_logout(mut self, budget: Duration) -> Self {
-        self.session_settings.auto_disconnect_after_no_logout = budget;
-        self
-    }
-
-    pub fn verify_test_request_id(mut self, verify: bool) -> Self {
-        self.session_settings.verify_test_request_id = verify;
-        self
-    }
-
-    pub fn verify_logout(mut self, verify: bool) -> Self {
-        self.session_settings.verify_logout = verify;
-        self
-    }
-
-    pub fn send_redundant_resend_requests(mut self, send: bool) -> Self {
-        self.session_settings.send_redundant_resend_requests = send;
-        self
-    }
-
-    pub fn enable_next_expected_msg_seq_num(mut self) -> Self {
-        self.session_settings.enable_next_expected_msg_seq_num = true;
         self
     }
 
@@ -373,9 +312,6 @@ impl EngineBuilder {
             SessionEngine::new(self.session_id, self.session_settings, self.timer_backend);
         if self.logged_on {
             engine.set_logged_on();
-        }
-        if let Some(interval) = self.heartbeat_interval_in_force {
-            engine.set_heartbeat_interval_in_force(interval);
         }
         engine
     }
@@ -683,89 +619,58 @@ pub(crate) fn timestamp_offset_secs(secs: i64) -> UtcTimestamp {
 // the call site.
 // ---------------------------------------------------------------------------
 
-/// Drain exactly one admin message from the engine's admin output queue.
-pub(crate) fn take_admin(engine: &mut SessionEngine<Message>) -> Box<Message> {
-    engine
-        .take_admin_output()
-        .expect("expected admin message in output")
-}
-
-/// Drain and discard the engine's entire admin output queue.
-pub(crate) fn drain_all_admin(engine: &mut SessionEngine<Message>) {
-    while engine.take_admin_output().is_some() {}
-}
-
 /// Unwrap the `AdminBase` view of a message. The `expect` is a structural
 /// guard (the message under test is known-admin); the *which-admin* verdict
 /// stays at the call site.
+#[track_caller]
 pub(crate) fn as_admin(msg: &Message) -> AdminBase<'_> {
     msg.try_as_admin().expect("expected admin message")
 }
 
-/// Drive an inbound message through the standard "validate -> callback ->
-/// accept" flow used by the IO loop, including validation refusal reactions.
-/// The caller inspects the returned `InputResult` and a session-ending
-/// verdict through `engine.session_end()`.
-pub(crate) fn accept_input(
-    engine: &mut SessionEngine<Message>,
-    msg: Box<Message>,
-    storage: &mut impl MessagesStorage,
-) -> InputResult<Message> {
-    match engine.on_input(msg, storage).expect("input succeeds") {
-        InputResult::ValidationError { msg, failure } => {
-            engine
-                .process_validation_failure(msg, failure, storage)
-                .expect("validation refusal succeeds");
-            InputResult::Handled
-        }
-        InputResult::AdminMsg(m) => engine
-            .process_admin_input(m, InputAction::Accept, storage)
-            .expect("admin input succeeds"),
-        InputResult::AppMsg(m) => {
-            let ref_seq_num = m.msg_seq_num();
-            let ref_msg_type = SessionMessage::msg_type(&*m);
-            engine
-                .process_app_input(ref_seq_num, ref_msg_type, InputAction::Accept, storage)
-                .expect("app input succeeds")
-        }
-        other => other,
-    }
-}
-
-/// Run `on_input` expecting an `AppMsg` and extract the
-/// `(ref_seq_num, ref_msg_type)` pair a later `process_app_input` needs. The
-/// `InputAction` under test stays at the call site.
-pub(crate) fn dispatch_app_for_action(
-    engine: &mut SessionEngine<Message>,
-    msg: Box<Message>,
-    storage: &mut impl MessagesStorage,
-) -> (SeqNum, MsgTypeField) {
-    let InputResult::AppMsg(m) = engine.on_input(msg, storage).expect("input succeeds") else {
-        panic!("expected AppMsg from on_input");
-    };
-    (m.msg_seq_num(), SessionMessage::msg_type(&*m))
-}
-
-/// Send a heartbeat, fill its header, commit it to `storage` at the current
+/// Send a heartbeat, prepare and commit it to `storage` at the current
 /// sender seq num, and return the serialized bytes so the test can compare
-/// them against what later appears on the wire. Generic over storage. Side effect:
-/// advances the sender seq num and writes to `storage`.
+/// them against what later appears on the wire. Generic over storage. Side
+/// effect: advances the sender seq num and writes to `storage`.
+#[track_caller]
 pub(crate) fn commit_heartbeat<S: MessagesStorage>(
     engine: &mut SessionEngine<Message>,
     storage: &mut S,
 ) -> Vec<u8> {
-    engine.send_heartbeat(None);
-    let mut msg = engine.take_admin_output().unwrap();
-    assert!(
-        engine
-            .fill_header(&mut msg, storage)
-            .expect("header succeeds")
-    );
-    let expected_bytes = serialize_message(&msg);
-    engine
-        .commit_send(msg, storage)
-        .expect("commit should succeed");
-    expected_bytes
+    struct CaptureBytes {
+        bytes: Vec<u8>,
+        failed: bool,
+    }
+
+    impl SessionHandler<Message> for CaptureBytes {
+        fn on_output_error(&mut self, _: Box<Message>, _: &SerializeError) {
+            self.failed = true;
+        }
+
+        async fn on_session_ready(&mut self, _: &SessionId, _: Sender<Message>) {}
+
+        async fn on_session_end(&mut self, _: &SessionId, _: SessionEnd) {}
+
+        async fn on_app_msg_in(&mut self, _: Box<Message>) -> InputAction {
+            InputAction::Accept
+        }
+
+        fn on_admin_msg_out(&mut self, msg: &mut Message) {
+            self.bytes = serialize_message(msg);
+        }
+    }
+
+    engine.stage_heartbeat();
+    let mut capture = CaptureBytes {
+        bytes: Vec::new(),
+        failed: false,
+    };
+    let mut app_budget = 0;
+    let step = engine
+        .prepare_next_outbound(storage, &mut capture, &mut app_budget)
+        .expect("prepare_next_outbound should succeed");
+    assert_eq!(step, OutboundStep::Prepared);
+    assert!(!capture.failed, "commit_heartbeat serialization failed");
+    capture.bytes
 }
 
 /// Minimal no-op [`SessionHandler`] for tests that only need to satisfy the trait

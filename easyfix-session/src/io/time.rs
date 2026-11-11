@@ -118,12 +118,11 @@ impl StdError for TimeElapsed {}
 
 /// Reset-capable timer. Constructed via [`TimerBackend::sleep`] (relative) or
 /// [`TimerBackend::sleep_until`] (absolute); awaiting it completes when the
-/// configured deadline elapses. Use [`Sleep::reset_after`] to reschedule
-/// without rebuilding the underlying timer registration - cheaper than
-/// constructing a fresh `Sleep` on every loop iteration.
+/// configured deadline elapses. Use [`Sleep::reset`] to reschedule without
+/// rebuilding the underlying timer registration - cheaper than constructing a
+/// fresh `Sleep` on every loop iteration.
 ///
-/// The backend is fixed at construction and also determines the clock used
-/// when resetting the timer.
+/// The backend is fixed at construction.
 ///
 /// `Sleep` is `Unpin`, so a caller can hold and await it directly, with no
 /// `Pin<Box<...>>` wrapper of its own.
@@ -137,28 +136,13 @@ pub(crate) enum Sleep {
 }
 
 impl Sleep {
-    /// Reschedule to wake `duration` from now, saturating at a far-future
-    /// deadline when the sum is not representable.
+    /// Reschedule to wake at `deadline`, which must derive from the same
+    /// backend's [`TimerBackend::now`].
     ///
     /// In the tokio variant this moves the entry within the timer wheel
-    /// without re-allocating; in the busywait variant it just updates the
-    /// deadline field.
-    //
-    // The saturation is what makes this the only reset the IO loop uses.
-    // `Instant`'s own `Add` panics on overflow, and these durations come off
-    // the wire: HeartBtInt(108) is an `Int`, so a peer can propose `i64::MAX`
-    // seconds and every subsequent reset would kill the session task. Matches
-    // what `tokio_time::sleep` and `BusywaitSleep::new` already do on the
-    // construction path.
-    pub(crate) fn reset_after(&mut self, duration: Duration) {
-        let now = match self {
-            Self::Busywait(_) => TimerBackend::Busywait.now(),
-            Self::Tokio(_) => TimerBackend::Tokio.now(),
-        };
-        self.reset(now.checked_add(duration).unwrap_or_else(|| far_future(now)));
-    }
-
-    fn reset(&mut self, deadline: Instant) {
+    /// without re-allocating; in the busywait variant it updates the wake
+    /// timestamp in place.
+    pub(crate) fn reset(&mut self, deadline: Instant) {
         match self {
             Sleep::Busywait(b) => b.reset(deadline),
             Sleep::Tokio(t) => t.as_mut().reset(deadline.into()),

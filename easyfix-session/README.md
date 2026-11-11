@@ -149,8 +149,7 @@ let initiator = Initiator::new(
 )?;
 
 let handle = initiator.connect("exchange.example.com:9876");
-// `on_session_ready` provides a Sender before the Logon response arrives.
-// Staged application messages wait until the session is established.
+// `on_session_ready` provides a Sender once the Logon exchange completes.
 
 // When ready to stop, request logout and wait for the session task to finish.
 initiator.logout(None, None, false).await?;

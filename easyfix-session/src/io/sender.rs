@@ -12,19 +12,42 @@ use tokio::sync::Notify;
 use crate::io::time::TimerBackend;
 
 // ---------------------------------------------------------------------------
-// Shared staging state
+// Unified outbound queue types
 // ---------------------------------------------------------------------------
 
-/// State shared between a [`Sender`] and its [`Receiver`].
+/// Entry in the unified outbound FIFO queue.
+pub(crate) enum OutboundEntry<M> {
+    /// Engine-generated administrative message.
+    Admin(Box<M>),
+    /// Application-staged message (including user-sent administrative messages).
+    App { enqueued_at: Instant, msg: Box<M> },
+}
+
+/// Dequeue policy governing [`OutboundQueue::pop_next`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutboundPolicy {
+    /// Do not dequeue any entries (active/pending resend, or aborting session).
+    Hold,
+    /// Dequeue only engine-generated administrative entries while preserving
+    /// staged application entries in FIFO order.
+    AdminOnly,
+    /// Dequeue strictly from the front in FIFO order.
+    All,
+}
+
+/// Shared FIFO queue between [`Sender`] handles and [`OutboundQueue`].
 ///
-/// The staging queue holds **un-serialized, un-sequenced** `Box<M>` paired
-/// with the `Instant` they were accepted. Sequencing, `SendingTime`
-/// stamping, serialization and persistence all happen later, in the session
-/// task, at transmit time - never here. This is what keeps `SendingTime`
-/// honest under a slow consumer.
+/// Both engine-generated administrative messages and user-staged messages
+/// share one `VecDeque` so causal FIFO order is preserved without sequence
+/// tickets. Sequencing, `SendingTime` stamping, serialization, and persistence
+/// happen later, in the session task, at transmit time.
 struct Shared<M> {
     timer_backend: TimerBackend,
-    queue: RefCell<VecDeque<(Instant, Box<M>)>>,
+    queue: RefCell<VecDeque<OutboundEntry<M>>>,
+    app_len: Cell<usize>,
+    admin_len: Cell<usize>,
+    app_pushes: Cell<u64>,
+    seen_app_pushes: Cell<u64>,
     closed: Cell<bool>,
     notify: Notify,
 }
@@ -69,10 +92,10 @@ impl<M> StdError for SendError<M> {}
 /// Outbound message sender for a FIX session.
 ///
 /// [`send`](Sender::send) is **synchronous and never blocks or awaits**: it
-/// pushes the message into a per-session staging queue and wakes the session
+/// pushes the message into the session's outbound queue and wakes the session
 /// task. The message is sequenced, stamped with `SendingTime`, serialized,
 /// and sent later, in the session task, at transmit time. History is stored
-/// when enabled by the session settings. Cloning shares the same staging queue.
+/// when enabled by the session settings. Cloning shares the same queue.
 ///
 /// `Sender<M>` is `Rc`-backed and therefore `!Send`: the producer that calls
 /// `send` must live on the **same** single-threaded `LocalSet` as the
@@ -116,132 +139,284 @@ impl<M> Sender<M> {
         self.shared
             .queue
             .borrow_mut()
-            .push_back((self.shared.timer_backend.now(), msg));
+            .push_back(OutboundEntry::App {
+                enqueued_at: self.shared.timer_backend.now(),
+                msg,
+            });
+        self.shared.app_len.set(self.shared.app_len.get() + 1);
+        self.shared
+            .app_pushes
+            .set(self.shared.app_pushes.get().wrapping_add(1));
         self.shared.notify.notify_one();
         Ok(())
     }
 
-    /// Number of messages accepted but not yet transmitted.
+    /// Number of application-staged messages accepted but not yet transmitted.
     ///
     /// The application sums this across its sessions to drive source-side
     /// load shedding under global overload (the per-session caps cannot do
     /// that).
     pub fn backlog_len(&self) -> usize {
-        self.shared.queue.borrow().len()
+        self.shared.app_len.get()
     }
 }
 
 // ---------------------------------------------------------------------------
-// Receiver
+// OutboundQueue
 // ---------------------------------------------------------------------------
 
-/// Consumer half of the staging queue. Lives inside the session task and is
-/// never exposed to the application.
-pub(crate) struct Receiver<M> {
+/// Consumer half of the unified outbound queue, owned by `SessionEngine`.
+///
+/// Every method drops its `RefCell` borrow before returning so callbacks
+/// (`on_input_error`, `on_app_msg_out`, `on_admin_msg_out`, `on_output_error`)
+/// may call [`Sender::send`] re-entrantly without panicking.
+pub(crate) struct OutboundQueue<M> {
     shared: Rc<Shared<M>>,
 }
 
-impl<M> Receiver<M> {
-    /// Await the next staged message. Mirrors
-    /// [`mpsc::UnboundedReceiver::recv`](tokio::sync::mpsc::UnboundedReceiver::recv):
-    /// returns `Some` as soon as the queue is non-empty, and `None` once the
-    /// session task has [`close`](Receiver::close)d the channel and the queue
-    /// is drained.
+impl<M> OutboundQueue<M> {
+    pub(crate) fn new(timer_backend: TimerBackend) -> Self {
+        let shared = Rc::new(Shared {
+            timer_backend,
+            queue: RefCell::new(VecDeque::new()),
+            app_len: Cell::new(0),
+            admin_len: Cell::new(0),
+            app_pushes: Cell::new(0),
+            seen_app_pushes: Cell::new(0),
+            closed: Cell::new(false),
+            notify: Notify::new(),
+        });
+        Self { shared }
+    }
+
+    /// Create a [`Sender`] handle sharing this queue.
+    pub(crate) fn sender(&self) -> Sender<M> {
+        Sender {
+            shared: Rc::clone(&self.shared),
+        }
+    }
+
+    /// Push an engine-generated administrative message to the back of the queue.
+    pub(crate) fn push_admin(&mut self, msg: Box<M>) {
+        self.shared
+            .queue
+            .borrow_mut()
+            .push_back(OutboundEntry::Admin(msg));
+        self.shared.admin_len.set(self.shared.admin_len.get() + 1);
+    }
+
+    /// Push an engine-generated administrative message to the front of the queue
+    /// (used for `Logon(141=Y)` acknowledgement after a mid-session peer reset).
+    pub(crate) fn push_admin_front(&mut self, msg: Box<M>) {
+        self.shared
+            .queue
+            .borrow_mut()
+            .push_front(OutboundEntry::Admin(msg));
+        self.shared.admin_len.set(self.shared.admin_len.get() + 1);
+    }
+
+    /// Pop the next entry permitted by `policy` and `app_budget`.
+    pub(crate) fn pop_next(
+        &mut self,
+        policy: OutboundPolicy,
+        app_budget: usize,
+    ) -> Option<OutboundEntry<M>> {
+        match policy {
+            OutboundPolicy::Hold => None,
+            OutboundPolicy::All => {
+                let mut queue = self.shared.queue.borrow_mut();
+                match queue.front()? {
+                    OutboundEntry::Admin(_) => {
+                        self.shared.admin_len.set(self.shared.admin_len.get() - 1);
+                        queue.pop_front()
+                    }
+                    OutboundEntry::App { .. } if app_budget > 0 => {
+                        self.shared.app_len.set(self.shared.app_len.get() - 1);
+                        queue.pop_front()
+                    }
+                    OutboundEntry::App { .. } => None,
+                }
+            }
+            OutboundPolicy::AdminOnly => {
+                if self.shared.admin_len.get() == 0 {
+                    return None;
+                }
+                let mut queue = self.shared.queue.borrow_mut();
+                let idx = queue
+                    .iter()
+                    .position(|entry| matches!(entry, OutboundEntry::Admin(_)))?;
+                self.shared.admin_len.set(self.shared.admin_len.get() - 1);
+                // `remove` (never `swap_remove`) preserves FIFO order of `App` entries.
+                queue.remove(idx)
+            }
+        }
+    }
+
+    /// Pop the next application-staged message during post-loop archiving,
+    /// discarding any engine administrative entries encountered before it.
+    pub(crate) fn pop_next_app(&mut self) -> Option<Box<M>> {
+        if self.shared.app_len.get() == 0 {
+            return None;
+        }
+        let mut queue = self.shared.queue.borrow_mut();
+        while let Some(entry) = queue.pop_front() {
+            match entry {
+                OutboundEntry::Admin(_) => {
+                    self.shared.admin_len.set(self.shared.admin_len.get() - 1);
+                }
+                OutboundEntry::App { msg, .. } => {
+                    self.shared.app_len.set(self.shared.app_len.get() - 1);
+                    return Some(msg);
+                }
+            }
+        }
+        None
+    }
+
+    /// Keep only engine administrative entries satisfying `keep`, leaving all
+    /// application entries untouched and preserving relative FIFO order.
+    pub(crate) fn retain_admin(&mut self, mut keep: impl FnMut(&M) -> bool) {
+        if self.shared.admin_len.get() == 0 {
+            return;
+        }
+        let mut removed = 0usize;
+        self.shared.queue.borrow_mut().retain(|entry| match entry {
+            OutboundEntry::Admin(msg) => {
+                let retain = keep(msg);
+                if !retain {
+                    removed += 1;
+                }
+                retain
+            }
+            OutboundEntry::App { .. } => true,
+        });
+        self.shared
+            .admin_len
+            .set(self.shared.admin_len.get() - removed);
+    }
+
+    /// Drop all queued engine administrative entries, leaving staged
+    /// application entries intact.
+    pub(crate) fn clear_admin(&mut self) {
+        self.retain_admin(|_| false);
+    }
+
+    /// Whether any queued engine administrative entry satisfies `pred`.
+    pub(crate) fn any_admin(&self, mut pred: impl FnMut(&M) -> bool) -> bool {
+        if self.shared.admin_len.get() == 0 {
+            return false;
+        }
+        self.shared.queue.borrow().iter().any(|entry| match entry {
+            OutboundEntry::Admin(msg) => pred(msg),
+            OutboundEntry::App { .. } => false,
+        })
+    }
+
+    /// Whether any engine administrative entry is queued.
+    pub(crate) fn has_admin(&self) -> bool {
+        self.shared.admin_len.get() > 0
+    }
+
+    /// Number of staged application entries currently queued.
+    pub(crate) fn app_len(&self) -> usize {
+        self.shared.app_len.get()
+    }
+
+    /// Whether both administrative and application portions of the queue are empty.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.shared.app_len.get() == 0 && self.shared.admin_len.get() == 0
+    }
+
+    /// Whether the front entry is an engine administrative message.
+    pub(crate) fn front_is_admin(&self) -> bool {
+        matches!(
+            self.shared.queue.borrow().front(),
+            Some(OutboundEntry::Admin(_))
+        )
+    }
+
+    /// Age of the oldest staged application message - the lag cap's metric.
+    pub(crate) fn head_app_age(&self) -> Option<Duration> {
+        if self.shared.app_len.get() == 0 {
+            return None;
+        }
+        self.shared
+            .queue
+            .borrow()
+            .iter()
+            .find_map(|entry| match entry {
+                OutboundEntry::App { enqueued_at, .. } => Some(
+                    self.shared
+                        .timer_backend
+                        .now()
+                        .saturating_duration_since(*enqueued_at),
+                ),
+                OutboundEntry::Admin(_) => None,
+            })
+    }
+
+    /// Record that the slow-consumer check observed all application pushes up
+    /// to now.
+    pub(crate) fn mark_app_pushes_seen(&self) {
+        self.shared
+            .seen_app_pushes
+            .set(self.shared.app_pushes.get());
+    }
+
+    /// Whether at least one application push arrived since the last
+    /// [`mark_app_pushes_seen`](Self::mark_app_pushes_seen).
+    pub(crate) fn has_unseen_app_pushes(&self) -> bool {
+        self.shared.app_pushes.get() != self.shared.seen_app_pushes.get()
+    }
+
+    /// Wait until at least one entry is present in the queue without popping it.
     //
-    // Written as the canonical tokio `Notify` idiom - register the `Notified`
-    // future *before* re-checking the queue. The `RefCell` borrow is a
-    // statement-scoped temporary - only the popped value is moved into a local
-    // - so no borrow is ever held across the suspension point. On the
-    // single-threaded runtime the guarantee is even simpler: `notify_one` is
-    // only called from `send`, which runs on the same thread, so no
-    // notification can arrive during this synchronous section.
-    pub(crate) async fn recv(&mut self) -> Option<Box<M>> {
+    // Registers `notified()` before checking the condition so a producer push
+    // cannot slip between the check and parking.
+    pub(crate) async fn wait_until_non_empty(&self) {
         loop {
             let notified = self.shared.notify.notified();
-            let popped = self.shared.queue.borrow_mut().pop_front();
-            if let Some((_, msg)) = popped {
-                return Some(msg);
-            }
-            if self.shared.closed.get() {
-                return None;
+            if !self.is_empty() {
+                return;
             }
             notified.await;
         }
     }
 
-    /// Wait for a producer notification without removing a staged message.
-    pub(crate) async fn wait_for_send(&mut self) {
-        self.shared.notify.notified().await;
+    /// Wait until a new application push occurs after the last cap check,
+    /// without removing any entries.
+    pub(crate) async fn wait_for_new_app(&self) {
+        loop {
+            let notified = self.shared.notify.notified();
+            if self.has_unseen_app_pushes() {
+                return;
+            }
+            notified.await;
+        }
     }
 
-    /// Non-blocking pop for the synchronous teardown drain. Mirrors
-    /// [`mpsc::UnboundedReceiver::try_recv`](tokio::sync::mpsc::UnboundedReceiver::try_recv),
-    /// simplified to an `Option`.
-    pub(crate) fn try_recv(&mut self) -> Option<Box<M>> {
-        self.shared
-            .queue
-            .borrow_mut()
-            .pop_front()
-            .map(|(_, msg)| msg)
-    }
-
-    /// Age of the oldest un-transmitted message - the lag cap's metric.
-    //
-    // The one method no `mpsc` can offer, and the reason the staging tier is a
-    // custom `VecDeque<(Instant, Box<M>)>` rather than an unbounded channel.
-    pub(crate) fn head_age(&self) -> Option<Duration> {
-        self.shared.queue.borrow().front().map(|(t, _)| {
-            self.shared
-                .timer_backend
-                .now()
-                .saturating_duration_since(*t)
-        })
-    }
-
-    /// Number of messages currently staged.
-    pub(crate) fn len(&self) -> usize {
-        self.shared.queue.borrow().len()
-    }
-
-    /// Seal the channel: subsequent `send`s return [`SendError::Closed`], and
-    /// `recv` returns `None` once the queue is drained.
-    //
-    // No `notify_one` here, and none is needed: a parked `recv` holds the
-    // `&mut self` this method also takes, so the two cannot overlap - the
-    // borrow checker, not the call order in `finish_staged_sends`, is what rules
-    // out a `recv` left waiting on a closed channel.
+    /// Seal the queue: subsequent [`Sender::send`] calls return
+    /// [`SendError::Closed`].
     pub(crate) fn close(&mut self) {
         self.shared.closed.set(true);
+    }
+
+    /// Discard all remaining entries from the queue.
+    pub(crate) fn clear(&mut self) {
+        self.shared.queue.borrow_mut().clear();
+        self.shared.app_len.set(0);
+        self.shared.admin_len.set(0);
     }
 }
 
 // Backstop: if the session task is torn down without an explicit `close()`
-// (a panic inside the loop, or any early-return path before normal teardown),
-// dropping the `Receiver` still flips the `closed` flag so a producer holding
-// a `Sender` clone observes `SendError::Closed` rather than enqueuing into a
-// queue nobody will drain. The explicit `close()` in `finish_staged_sends` is
-// still required for its *ordering* (it must precede `on_session_end`, which
-// `Drop` cannot guarantee).
-impl<M> Drop for Receiver<M> {
+// (a panic inside the loop, or an early return before normal teardown),
+// dropping `OutboundQueue` seals the channel and frees queued messages.
+impl<M> Drop for OutboundQueue<M> {
     fn drop(&mut self) {
         self.shared.closed.set(true);
+        self.clear();
     }
-}
-
-/// Create a sender/receiver pair sharing one staging queue.
-pub(crate) fn channel<M>(timer_backend: TimerBackend) -> (Sender<M>, Receiver<M>) {
-    let shared = Rc::new(Shared {
-        timer_backend,
-        queue: RefCell::new(VecDeque::new()),
-        closed: Cell::new(false),
-        notify: Notify::new(),
-    });
-    (
-        Sender {
-            shared: Rc::clone(&shared),
-        },
-        Receiver { shared },
-    )
 }
 
 #[cfg(test)]

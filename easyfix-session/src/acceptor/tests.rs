@@ -32,6 +32,7 @@ use super::{
 use crate::{
     Sender, SerializeError,
     application::{InputAction, SessionContext, SessionEnd, SessionHandler, Termination},
+    engine::preflight_session,
     io::time::TimerBackend,
     messages_storage::{InMemoryStorage, MessagesStorage},
     session_id::SessionId,
@@ -807,13 +808,15 @@ fn register_default_session<A>(
     storage: Option<InMemoryStorage>,
 ) -> SessionId {
     let session_id = test_helpers::default_session_id();
+    let session_settings = test_helpers::default_session_settings();
+    let supports_seq_num_reset = preflight_session::<Message>(&session_id, &session_settings, true)
+        .unwrap()
+        .supports_seq_num_reset;
     inner.sessions.borrow_mut().insert(
         session_id.clone(),
         RegisteredSession {
-            session_settings: test_helpers::default_session_settings(),
-            supports_seq_num_reset: super::supports_seq_num_reset::<Message>(
-                &test_helpers::default_session_settings(),
-            ),
+            session_settings,
+            supports_seq_num_reset,
             storage,
             closed: Rc::new(Notify::new()),
             suspended: false,

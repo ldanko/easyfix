@@ -1,12 +1,19 @@
 use std::{
-    assert_matches, io::ErrorKind, iter, num::NonZeroUsize, pin::pin, task::Poll, time::Duration,
+    assert_matches,
+    fmt::Debug,
+    io::ErrorKind,
+    iter,
+    num::NonZeroUsize,
+    pin::pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll, Waker},
+    time::Duration,
 };
 
 use bytes::BytesMut;
 use easyfix_core::{
     basic_types::NonZeroLength,
     deserializer::{DeserializeErrorKind, GarbledReason},
-    fix_str,
     message::{DeserializeError, HeaderAccess},
     version::Version,
 };
@@ -17,11 +24,15 @@ use tokio::{
     io::{AsyncWriteExt, DuplexStream, duplex},
     time::timeout,
 };
-
-use super::{
-    FirstMessageEvent, InputEvent, InputStream, invalid_logon_identity, process_garbled_data,
+use tracing::{
+    Event, Level, Metadata, Subscriber,
+    field::{Field, Visit},
+    span::{Attributes, Id, Record},
+    subscriber,
 };
-use crate::{session_id::SessionId, test_helpers};
+
+use super::{FirstMessageEvent, InputEvent, InputStream, process_garbled_data};
+use crate::test_helpers;
 
 /// Write `bytes`, close the writer, and return an `InputStream` over the read
 /// side. Tests that need the writer open mid-test set up the duplex manually.
@@ -376,127 +387,6 @@ async fn oversized_frame_is_reported_before_its_body_arrives() {
     assert_matches!(event, InputEvent::TooLarge { frame_len } if frame_len == 11 + 7 + 5000 + 7);
 }
 
-// --- invalid_logon_identity: the Scenario 1S(d) identity scan ---
-//
-// All inputs are well-framed (BodyLength and CheckSum are valid) - the
-// scan only ever runs on messages that passed framing but failed
-// decoding.
-
-/// Expected identity for bodies carrying 49=PEER / 56=OWN: the CompIDs
-/// are swapped like `SessionId::from_inbound`.
-fn expected_id() -> SessionId {
-    SessionId::new(
-        Version::FIXT11,
-        fix_str!("OWN").to_owned(),
-        fix_str!("PEER").to_owned(),
-    )
-}
-
-#[test]
-fn scan_recovers_identity_from_invalid_logon() {
-    let bytes = test_helpers::frame_message(
-        "FIXT.1.1",
-        "35=A|49=PEER|56=OWN|34=1|52=20260721-08:00:00.000|98=0|108=XX|",
-    );
-    assert_eq!(invalid_logon_identity(&bytes), Some(expected_id()));
-}
-
-/// A first message of any other type is dropped without a response
-/// (Scenario 2S) - no identity is recovered for it.
-#[test]
-fn scan_yields_no_identity_for_non_logon() {
-    let bytes = test_helpers::frame_message("FIXT.1.1", "35=5|49=PEER|56=OWN|34=1|");
-    assert!(invalid_logon_identity(&bytes).is_none());
-}
-
-/// A header XmlData(213) field may contain arbitrary bytes, including a
-/// fake `<SOH>49=` sequence. The declared XmlDataLen(212) skips the
-/// content wholesale - the fake CompID must never win over the real one.
-#[test]
-fn scan_skips_header_xml_data_content_by_declared_length() {
-    // XmlData content is "ab|49=EV" (8 bytes after SOH replacement).
-    let bytes =
-        test_helpers::frame_message("FIXT.1.1", "35=A|212=8|213=ab|49=EV|49=PEER|56=OWN|34=1|");
-    assert_eq!(invalid_logon_identity(&bytes), Some(expected_id()));
-}
-
-/// A data field without its length field directly before it cannot be
-/// delimited - scanning into its content could fabricate tags, so the
-/// scan gives up.
-#[test]
-fn scan_aborts_on_data_field_without_length_pairing() {
-    let bytes = test_helpers::frame_message("FIXT.1.1", "35=A|213=abc|49=PEER|56=OWN|34=1|");
-    assert!(invalid_logon_identity(&bytes).is_none());
-}
-
-/// A length field not followed by its data field breaks the TagValue
-/// pairing rule - the later data content could not be skipped safely.
-#[test]
-fn scan_aborts_on_length_field_with_broken_pairing() {
-    let bytes = test_helpers::frame_message("FIXT.1.1", "35=A|212=3|49=PEER|56=OWN|34=1|");
-    assert!(invalid_logon_identity(&bytes).is_none());
-}
-
-/// The scan is confined to the standard-header tag set: the first tag
-/// outside it (98 = EncryptMethod, a Logon body field) ends the walk, so
-/// CompIDs placed after it are never collected.
-#[test]
-fn scan_ignores_comp_ids_after_body_start() {
-    let bytes = test_helpers::frame_message("FIXT.1.1", "35=A|34=1|98=0|49=PEER|56=OWN|");
-    assert!(invalid_logon_identity(&bytes).is_none());
-}
-
-/// Body Data fields under tags the session layer does not know (95/96
-/// here) are unreachable - the walk stops at the first body tag, so
-/// their content cannot poison the identity.
-#[test]
-fn scan_never_enters_body_data_fields() {
-    let bytes = test_helpers::frame_message(
-        "FIXT.1.1",
-        "35=A|49=PEER|56=OWN|34=1|98=0|95=8|96=ab|49=EV|108=30|",
-    );
-    assert_eq!(invalid_logon_identity(&bytes), Some(expected_id()));
-}
-
-/// A duplicated identity-relevant tag marks the message as too damaged
-/// to trust.
-#[test]
-fn scan_aborts_on_duplicate_comp_id() {
-    let bytes = test_helpers::frame_message("FIXT.1.1", "35=A|49=PEER|49=PEER|56=OWN|34=1|");
-    assert!(invalid_logon_identity(&bytes).is_none());
-}
-
-/// An unrecognized BeginString yields no `Version`, hence no identity
-/// (the caller's silent drop then matches FIX Session Layer §4.6.4).
-#[test]
-fn scan_aborts_on_unknown_begin_string() {
-    let bytes = test_helpers::frame_message("FOO.1.1", "35=A|49=PEER|56=OWN|34=1|");
-    assert!(invalid_logon_identity(&bytes).is_none());
-}
-
-#[test]
-fn scan_aborts_on_missing_comp_id() {
-    let bytes = test_helpers::frame_message("FIXT.1.1", "35=A|49=PEER|34=1|");
-    assert!(invalid_logon_identity(&bytes).is_none());
-}
-
-/// MsgType(35) must be the third tag on the wire (TagValue encoding) -
-/// a message that opens its body with any other tag yields no identity.
-#[test]
-fn scan_aborts_when_msg_type_is_not_third_tag() {
-    let bytes = test_helpers::frame_message("FIXT.1.1", "49=PEER|35=A|56=OWN|34=1|");
-    assert!(invalid_logon_identity(&bytes).is_none());
-}
-
-/// A malformed tag ends the walkable region like any out-of-domain tag -
-/// identity collected before it stands, bytes after it are never
-/// interpreted.
-#[test]
-fn scan_stops_at_malformed_tag() {
-    let bytes = test_helpers::frame_message("FIXT.1.1", "35=A|49=PEER|56=OWN|garbage-no-equals");
-    assert_eq!(invalid_logon_identity(&bytes), Some(expected_id()));
-}
-
 // --- EOF handling ---
 
 #[tokio::test]
@@ -510,6 +400,90 @@ async fn eof_with_partial_data_returns_none() {
     let bytes = test_helpers::heartbeat_bytes(1);
     let mut stream = stream_over(&bytes[..bytes.len() / 2]).await;
     assert!(stream.next().await.is_none());
+}
+
+// --- discard_until_closed ---
+
+#[derive(Clone)]
+struct WarnBytesSubscriber(Arc<Mutex<Vec<u64>>>);
+
+struct BytesVisitor(Option<u64>);
+
+impl Visit for BytesVisitor {
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        if field.name() == "bytes" {
+            self.0 = Some(value);
+        }
+    }
+
+    fn record_debug(&mut self, _field: &Field, _value: &dyn Debug) {}
+}
+
+impl Subscriber for WarnBytesSubscriber {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        *metadata.level() <= Level::WARN
+    }
+
+    fn new_span(&self, _span: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        if *event.metadata().level() != Level::WARN {
+            return;
+        }
+        let mut visitor = BytesVisitor(None);
+        event.record(&mut visitor);
+        if let Some(bytes) = visitor.0 {
+            self.0.lock().unwrap().push(bytes);
+        }
+    }
+
+    fn enter(&self, _span: &Id) {}
+
+    fn exit(&self, _span: &Id) {}
+}
+
+/// Dropping a pending `discard_until_closed` future logs the buffered plus read
+/// bytes via its `DropGuard` and leaves the stream buffer empty, so a fresh
+/// `discard_until_closed` call logs only subsequent bytes without
+/// double-counting.
+#[tokio::test]
+async fn discard_until_closed_logs_discarded_bytes_on_cancel_without_double_counting() {
+    let logged = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = WarnBytesSubscriber(Arc::clone(&logged));
+
+    let (mut writer, reader) = duplex(8192);
+    let mut stream = InputStream::<_, Message>::from_parts(
+        reader,
+        BytesMut::from(&b"1234"[..]),
+        test_helpers::DEFAULT_MAX_MESSAGE_SIZE,
+    );
+
+    writer.write_all(b"56789").await.unwrap();
+    subscriber::with_default(subscriber.clone(), || {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fut = pin!(stream.discard_until_closed());
+        assert_matches!(fut.as_mut().poll(&mut cx), Poll::Pending);
+    });
+    assert!(
+        stream.buffer.is_empty(),
+        "buffer must be cleared before yielding"
+    );
+    assert_eq!(*logged.lock().unwrap(), vec![9]);
+
+    writer.write_all(b"abc").await.unwrap();
+    drop(writer);
+    subscriber::with_default(subscriber, || {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fut = pin!(stream.discard_until_closed());
+        assert_matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+    });
+    assert_eq!(*logged.lock().unwrap(), vec![9, 3]);
 }
 
 // --- IO error ---

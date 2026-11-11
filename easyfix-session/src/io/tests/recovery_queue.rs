@@ -1,7 +1,14 @@
-use std::{assert_matches, num::NonZeroUsize, time::Duration};
+use std::{
+    assert_matches,
+    cell::{Cell, RefCell},
+    num::NonZeroUsize,
+    rc::Rc,
+    time::Duration,
+};
 
 use easyfix_core::{
     base_messages::{AdminBase, MsgTypeBase},
+    basic_types::{SeqNum, UtcTimestamp},
     fix_str,
     message::{HeaderAccess, SessionMessage},
 };
@@ -16,14 +23,15 @@ use tokio::{
 
 use super::{
     harness::{TestEvent, build_harness, build_harness_with_settings},
-    reset_transport::gated_reset_peer,
+    reset_peer::gated_reset_peer,
     wire::{build_peer_logon, logon_handshake},
 };
 use crate::{
-    application::{EndContext, SessionEndReason, TimeoutKind},
+    application::{EndContext, InputAction, SessionEndReason, TimeoutKind},
     io::ControlMsg,
-    test_helpers,
-    test_helpers::{SessionEndSnapshot, TerminationSnapshot, read_one_message},
+    messages_storage::MessagesStorage,
+    settings::SessionSettings,
+    test_helpers::{self, SessionEndSnapshot, TerminationSnapshot, nz_seq, read_one_message},
 };
 
 /// A Logout that arrives with a too-high `MsgSeqNum(34)` is parked in the
@@ -307,21 +315,20 @@ async fn reconnect_logon_ack_precedes_implicit_replay() {
     settings.enable_next_expected_msg_seq_num = true;
     let mut harness = build_harness_with_settings(settings);
     let mut order = test_helpers::new_order_single_with_empty_header();
-    assert!(
-        harness
-            .engine
-            .fill_header(&mut order, &mut harness.storage)
-            .unwrap()
-    );
+    order.set_sender_comp_id(fix_str!("SENDER").to_owned());
+    order.set_target_comp_id(fix_str!("TARGET").to_owned());
+    order.set_msg_seq_num(1);
+    order.set_sending_time(UtcTimestamp::now(
+        harness.engine.session_settings().time_precision,
+    ));
     harness
-        .engine
-        .commit_send(order, &mut harness.storage)
+        .storage
+        .store(nz_seq(1), |buf| order.serialize(buf))
         .expect("store prior order");
-    // Its live send belonged to the previous connection.
     harness
-        .engine
-        .take_pending()
-        .expect("discard prior connection output");
+        .storage
+        .set_next_sender_msg_seq_num(nz_seq(2))
+        .expect("advance sender seq");
     let logon = test_helpers::logon_with_options(
         1,
         fix_str!("TARGET"),
@@ -344,6 +351,15 @@ async fn reconnect_logon_ack_precedes_implicit_replay() {
     assert_eq!(replay.header.msg_seq_num, 1);
     assert_eq!(replay.header.poss_dup_flag, Some(true));
     assert_eq!(SessionMessage::msg_type(&*replay).as_bytes(), b"D");
+    // Session Layer Section 4.4.1 Figure 6 / Transport Section 4.6:
+    // close the implicit replay by GapFilling over the acceptor's own Logon ACK.
+    let gap_fill = read_one_message(&mut client_io, &mut wire).await;
+    assert_eq!(gap_fill.header.msg_seq_num, 2);
+    assert_eq!(gap_fill.header.poss_dup_flag, Some(true));
+    assert_matches!(
+        test_helpers::as_admin(&gap_fill),
+        AdminBase::SequenceReset(sr) if sr.gap_fill_flag == Some(true) && sr.new_seq_no == 3
+    );
     control_tx
         .send(ControlMsg::Disconnect)
         .await
@@ -610,13 +626,13 @@ async fn queue_drains_past_batch_size_before_blocking() {
 /// The queued-message drain is the one place that decides to disconnect
 /// mid-iteration, after the terminating block at the top of the loop has
 /// already passed. Unless it hands over to that block, the staged message
-/// is routed to `store_for_resend`, consuming a sequence number for a
+/// is routed to `finish_outbound`, consuming a sequence number for a
 /// message only a `ResendRequest` from the peer we just disconnected
 /// could ever deliver.
 #[tokio::test(flavor = "local")]
 async fn app_message_staged_from_queued_drain_reaches_peer_first() {
     let mut harness = build_harness();
-    harness.handler.send_then_logout = true;
+    harness.handler.stage_then_logout();
     let (server_io, mut client_io) = io::duplex(8192);
     let (server_reader, server_writer) = io::split(server_io);
     let first_msg = build_peer_logon(1, 30);
@@ -861,5 +877,168 @@ async fn resend_request_during_a_replay_is_served_after_it() {
             reset_unconfirmed: false
         })
     );
+    session_task.await.unwrap();
+}
+
+/// Multi-batch draining of queued out-of-order messages yields once per batch
+/// to sibling tasks on the single-threaded `LocalSet` (`EFX-15`).
+#[tokio::test(flavor = "local")]
+async fn queued_message_drain_yields_to_other_local_tasks_between_batches() {
+    let settings = SessionSettings {
+        queued_batch_size: const { NonZeroUsize::new(1).unwrap() },
+        ..Default::default()
+    };
+    let mut harness = build_harness_with_settings(settings);
+    let sibling_ticks = Rc::new(Cell::new(0usize));
+    let observed = Rc::new(RefCell::new(Vec::<(SeqNum, usize)>::new()));
+    let ticks_for_handler = Rc::clone(&sibling_ticks);
+    let observed_for_handler = Rc::clone(&observed);
+    harness.handler.on_app_msg_in(move |msg, _| {
+        observed_for_handler
+            .borrow_mut()
+            .push((msg.msg_seq_num(), ticks_for_handler.get()));
+        InputAction::Accept
+    });
+
+    let (server_io, mut client_io) = io::duplex(8192);
+    let (server_reader, server_writer) = io::split(server_io);
+    let (session_task, mut events_rx, control_tx) =
+        harness.spawn_acceptor(server_reader, server_writer, build_peer_logon(1, 30));
+
+    logon_handshake(&mut client_io, &mut events_rx).await;
+
+    // Park 4 out-of-order application messages (seqs 3..=6) behind missing seq 2.
+    for seq in 3..=6 {
+        client_io
+            .write_all(&test_helpers::serialize_message(
+                &test_helpers::new_order_single(seq),
+            ))
+            .await
+            .unwrap();
+    }
+    let mut buf = Vec::new();
+    let rr = read_one_message(&mut client_io, &mut buf).await;
+    assert_eq!(SessionMessage::msg_type(&*rr), MsgTypeBase::ResendRequest);
+    // Let the session task read and park all four out-of-order messages.
+    for _ in 0..8 {
+        task::yield_now().await;
+    }
+
+    let stop_sibling = Rc::new(Cell::new(false));
+    let ticks_for_sibling = Rc::clone(&sibling_ticks);
+    let stop_for_sibling = Rc::clone(&stop_sibling);
+    let sibling = task::spawn_local(async move {
+        while !stop_for_sibling.get() {
+            ticks_for_sibling.set(ticks_for_sibling.get() + 1);
+            task::yield_now().await;
+        }
+    });
+
+    // Close the gap so the 4 parked messages drain across 4 single-message batches.
+    client_io
+        .write_all(&test_helpers::heartbeat_bytes(2))
+        .await
+        .unwrap();
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::Heartbeat)
+    );
+    for _ in 0..4 {
+        assert_matches!(events_rx.recv().await.unwrap(), TestEvent::AppMsgIn);
+    }
+
+    stop_sibling.set(true);
+    sibling.await.unwrap();
+
+    {
+        let samples = observed.borrow();
+        assert_eq!(
+            samples.iter().map(|&(seq, _)| seq).collect::<Vec<_>>(),
+            vec![3, 4, 5, 6]
+        );
+        let first_ticks = samples.first().unwrap().1;
+        let last_ticks = samples.last().unwrap().1;
+        assert!(
+            last_ticks > first_ticks,
+            "sibling local task must make progress between queued-drain batches: {samples:?}"
+        );
+    }
+
+    control_tx.send(ControlMsg::Disconnect).await.unwrap();
+    session_task.await.unwrap();
+}
+
+/// Draining `QueuedEntry::Deferred` messages after a gap closes must not call
+/// `timers.on_input_received()` - inbound keep-alive tracks wire arrivals, not
+/// delayed local queue drains.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn draining_deferred_queued_messages_does_not_reset_inbound_keep_alive() {
+    let mut harness = build_harness();
+    // Gate the second Heartbeat callback (`seq = 3`, drained from `Deferred`)
+    // so time can advance before the remaining queued message (`seq = 4`) drains.
+    let (mut entered_rx, release) = harness.handler.gate_admin_in(MsgTypeBase::Heartbeat, 1);
+
+    let (server_io, mut client_io) = io::duplex(8192);
+    let (server_reader, server_writer) = io::split(server_io);
+    let (session_task, mut events_rx, control_tx) =
+        harness.spawn_acceptor(server_reader, server_writer, build_peer_logon(1, 10));
+
+    logon_handshake(&mut client_io, &mut events_rx).await;
+
+    // Park seq 3 (Heartbeat) and seq 4 (NewOrderSingle) behind missing seq 2.
+    client_io
+        .write_all(&test_helpers::heartbeat_bytes(3))
+        .await
+        .unwrap();
+    client_io
+        .write_all(&test_helpers::serialize_message(
+            &test_helpers::new_order_single(4),
+        ))
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    let rr = read_one_message(&mut client_io, &mut buf).await;
+    assert_eq!(SessionMessage::msg_type(&*rr), MsgTypeBase::ResendRequest);
+    for _ in 0..4 {
+        task::yield_now().await;
+    }
+
+    // At t = 1s, wire arrival of seq 2 sets the 1.2x (12s) input deadline to t = 13s,
+    // then begins draining `Deferred(3)`, pausing inside `on_admin_msg_in`.
+    time::advance(Duration::from_secs(1)).await;
+    client_io
+        .write_all(&test_helpers::heartbeat_bytes(2))
+        .await
+        .unwrap();
+    entered_rx.recv().await.unwrap();
+
+    // Advance to t = 6s before releasing `Deferred(3)` so `Deferred(4)` is popped
+    // from the queue at t = 6s without any new wire input.
+    time::advance(Duration::from_secs(5)).await;
+    release.send(InputAction::Accept).unwrap();
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::Heartbeat)
+    );
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::Heartbeat)
+    );
+    assert_matches!(events_rx.recv().await.unwrap(), TestEvent::AppMsgIn);
+
+    // At t = 10s, the outbound keep-alive Heartbeat goes out; no TestRequest yet at t = 12s.
+    time::advance(Duration::from_secs(6)).await;
+    let out_hb = read_one_message(&mut client_io, &mut buf).await;
+    assert_eq!(SessionMessage::msg_type(&*out_hb), MsgTypeBase::Heartbeat);
+    task::yield_now().await;
+    assert!(buf.is_empty());
+
+    // At t = 13s (12s after the last wire input at t = 1s, NOT 12s after draining at t = 6s),
+    // the input-timeout TestRequest fires.
+    time::advance(Duration::from_secs(1)).await;
+    let probe = read_one_message(&mut client_io, &mut buf).await;
+    assert_eq!(SessionMessage::msg_type(&*probe), MsgTypeBase::TestRequest);
+
+    control_tx.send(ControlMsg::Disconnect).await.unwrap();
     session_task.await.unwrap();
 }

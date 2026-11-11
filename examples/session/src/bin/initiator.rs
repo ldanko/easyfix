@@ -8,11 +8,9 @@
 //! RUST_LOG=info cargo run -p session-example --bin initiator
 //! ```
 //!
-//! The order is staged from `on_session_ready` - the first moment the
-//! `Sender` exists. An initiator is still waiting for the Logon response
-//! there, so the order leaves the staging queue only once the session is
-//! established. The reply is handled in `on_app_msg_in`. Only ctrl-c is left
-//! outside the session.
+//! The order is staged from `on_session_ready` - invoked once the opening
+//! `Logon<A>` exchange completes and the session is established. The reply is
+//! handled in `on_app_msg_in`. Only ctrl-c is left outside the session.
 
 use easyfix_session::{
     InMemoryStorage, Initiator, InputAction, Sender, SerializeError, SessionContext, SessionEnd,

@@ -56,7 +56,7 @@ impl Default for AcceptorSettings {
 /// use easyfix_session::SessionSettings;
 ///
 /// let settings = SessionSettings {
-///     manages_admin_output: true,
+///     persist_messages: false,
 ///     ..SessionSettings::default()
 /// };
 /// ```
@@ -120,10 +120,10 @@ pub struct SessionSettings {
     /// matching [`Termination::Timeout`]. The peer-close timeout retains
     /// [`EndContext::RemoteLogout`].
     /// Test Cases Scenario 13(b) allows 10 seconds for the latter.
-    /// The local Logout reply budget starts after the complete message is
-    /// written, excluding queueing and replay time (Test Cases Scenario 12).
-    /// With [`manages_admin_output`](Self::manages_admin_output), it starts
-    /// when `on_admin_msg_out` returns and delivery belongs to the application.
+    /// The local Logout reply budget starts only after the complete
+    /// `Logout<5>` message is written (following the send-then-wait order of
+    /// Test Cases Scenario 12), so queueing and replay time do not count
+    /// against it.
     ///
     /// A value too large for the clock to represent (such as
     /// [`Duration::MAX`]) means no limit.
@@ -139,12 +139,10 @@ pub struct SessionSettings {
     /// with [`Termination::Timeout`] carrying [`TimeoutKind::Logon`], without
     /// a `Logout<5>` exchange because the handshake never completed.
     ///
-    /// Covers an initiator awaiting the peer's `Logon<A>` acknowledgement and
-    /// an acceptor whose handshake stalled - notably when the application
-    /// answered the peer's `Logon<A>` with `InputAction::Reject` and the peer
-    /// never followed up. The acceptor's
-    /// [`auto_disconnect_after_no_logon_received`] is a different, earlier
-    /// budget: it applies before the connection is matched to a session at all.
+    /// Covers an initiator awaiting the peer's `Logon<A>` acknowledgement.
+    /// The acceptor's [`auto_disconnect_after_no_logon_received`] is a
+    /// different, earlier budget: it applies before the connection is matched
+    /// to a session at all.
     ///
     /// The budget includes writing our own `Logon<A>`, so it must exceed the
     /// round trip a healthy peer needs, not just its think-time. A value too
@@ -181,13 +179,13 @@ pub struct SessionSettings {
     /// the storage's slots match it without manual wiring.
     ///
     /// Announced to the counterparty as `MaxMessageSize<383>` whenever the
-    /// dictionary's `Logon<A>` carries that field, and enforced on inbound
-    /// messages either way: one declaring more in `BodyLength(9)` is refused
-    /// before its body is read, with a `Logout<5>` naming the sizes in
-    /// `Text(58)` and [`SessionEndReason::MessageTooLarge`] (FIX Session
-    /// Layer §4.3.6). Before a connection is matched to a session,
-    /// [`AcceptorSettings::max_first_message_size`] bounds the first message
-    /// instead.
+    /// dictionary's `Logon<A>` carries that field (FIX Session Layer §4.3.6),
+    /// and enforced as a local inbound frame cap either way: a message
+    /// declaring more in `BodyLength(9)` is refused before its body is read,
+    /// with a `Logout<5>` naming the sizes in `Text(58)` and
+    /// [`SessionEndReason::MessageTooLarge`]. Before a connection is matched
+    /// to a session, [`AcceptorSettings::max_first_message_size`] bounds the
+    /// first message instead.
     ///
     /// The peer's own `MaxMessageSize<383>` is not judged by the session: it
     /// reaches the application in the `Logon<A>` passed to
@@ -286,13 +284,14 @@ pub struct SessionSettings {
 
     /// Preserve the incoming sequence number when the application refuses an
     /// acceptor's initial Logon with [`InputAction::Disconnect`] or
-    /// [`InputAction::Logout`] with `disconnect: true`. Defaults to `false`.
-    /// Outgoing Logout messages still consume their own sequence numbers.
-    /// Does not affect protocol validation failures, Reject responses,
-    /// Logout responses that wait for acknowledgement, or established sessions.
+    /// [`InputAction::Logout`]. Defaults to `false`. Outgoing Logout messages
+    /// still consume their own sequence numbers. Does not affect protocol
+    /// validation failures, [`InputAction::Reject`] responses, or established
+    /// sessions.
     ///
     /// [`InputAction::Disconnect`]: crate::InputAction::Disconnect
     /// [`InputAction::Logout`]: crate::InputAction::Logout
+    /// [`InputAction::Reject`]: crate::InputAction::Reject
     pub preserve_seq_num_on_logon_refusal: bool,
 
     /// If `true`, run full header verification on incoming `Logout<5>`
@@ -316,13 +315,6 @@ pub struct SessionSettings {
     /// The probe preceding an in-session reset always requires a matching
     /// `TestReqID(112)`, regardless of this setting.
     pub verify_test_request_id: bool,
-
-    /// If true, engine-produced admin messages are NOT sent to TCP.
-    /// The application takes ownership of their delivery and, with history
-    /// enabled, must supply their records for recovery. Alternatively, disable
-    /// `persist_messages` to gap-fill recovery ranges without an archive.
-    /// Admin messages submitted through `Sender` still use the normal send path.
-    pub manages_admin_output: bool,
 
     /// Retain outgoing message history for replay. Defaults to `true`.
     /// When disabled, recovery ranges are gap-filled without reading history
@@ -390,9 +382,11 @@ pub struct SessionSettings {
     /// [session resets](crate::session_reset#reset-over-an-active-connection).
     pub accept_reset_in_session: bool,
 
-    /// Maximum preparation time for a requested in-session reset, counted
-    /// from acceptance of the request. Defaults to 30 seconds. Expiry ends
-    /// the connection for [`SessionEndReason::Timeout`](crate::SessionEndReason::Timeout)
+    /// Maximum time to wait for the reset probe `Heartbeat` before a running
+    /// reset, counted from queueing the probe (writing the probe spends that
+    /// budget). Defaults to 30 seconds. Expiry
+    /// ends the connection for
+    /// [`SessionEndReason::Timeout`](crate::SessionEndReason::Timeout)
     /// carrying [`TimeoutKind::ResetPreparation`](crate::TimeoutKind::ResetPreparation),
     /// before resetting the local counters or history. A failure sending the
     /// farewell Logout is reported separately in `SessionEnd::termination`.
@@ -433,7 +427,6 @@ impl Default for SessionSettings {
             preserve_seq_num_on_logon_refusal: false,
             verify_logout: true,
             verify_test_request_id: true,
-            manages_admin_output: false,
             persist_messages: true,
             max_outbound_queued_messages: None,
             max_outbound_lag: None,

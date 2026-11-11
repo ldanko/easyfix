@@ -1,12 +1,11 @@
 use std::{
-    assert_matches, borrow::Cow, cell::Cell, error::Error as StdError, fmt, future, io::ErrorKind,
+    assert_matches, borrow::Cow, cell::Cell, error::Error as StdError, fmt, future,
     net::SocketAddr, rc::Rc,
 };
 
 use easyfix_core::{
-    base_messages::{AdminBase, MsgTypeBase, SessionRejectReasonBase},
-    basic_types::{NonZeroLength, SeqNum, Utc},
-    deserializer::raw_message,
+    base_messages::AdminBase,
+    basic_types::{NonZeroLength, SeqNum},
     fix_str,
     message::{HeaderAccess, SessionMessage},
     serializer::SerializeError,
@@ -18,7 +17,7 @@ use tokio::{
     io::{self, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{Notify, mpsc},
-    task::{self, JoinHandle, yield_now},
+    task::{self, yield_now},
     time::{self, Duration, timeout},
 };
 
@@ -26,8 +25,7 @@ use super::{Initiator, InitiatorError, SessionStart};
 use crate::{
     Acceptor, AcceptorError, SendError, Sender, SessionId,
     application::{
-        EndContext, InputAction, IoOperation, SessionContext, SessionEnd, SessionEndReason,
-        SessionHandler,
+        EndContext, InputAction, SessionContext, SessionEnd, SessionEndReason, SessionHandler,
     },
     messages_storage::{InMemoryStorage, MessagesStorage},
     settings::SessionSettings,
@@ -472,7 +470,7 @@ fn offline_reset_failure_returns_source_without_locking_either_endpoint(
     assert_eq!(storage.trace.borrow().calls, [StorageOp::Reset]);
 }
 
-enum StartEvent {
+enum SessionEvent {
     Ready(Sender<Message>),
     Admin(Box<Message>),
     App(Box<Message>),
@@ -589,14 +587,14 @@ async fn unsupported_running_reset_preserves_both_sessions_and_reuses_registrati
         let (sr, sw) = io::split(server);
         let acc_task = acceptor.run_session(sr, sw, test_helpers::TEST_PEER_ADDR);
         let ini_task = initiator.run_session(cr, cw, None);
-        let CapabilityEvent::Ready(ini_sender) = ini_events.recv().await.unwrap() else {
-            panic!("expected initiator ready");
-        };
         assert_matches!(acc_events.recv().await.unwrap(), CapabilityEvent::Logon(seq, None) if seq == opening_seq);
         let CapabilityEvent::Ready(acc_sender) = acc_events.recv().await.unwrap() else {
             panic!("expected acceptor ready");
         };
         assert_matches!(ini_events.recv().await.unwrap(), CapabilityEvent::Logon(seq, None) if seq == opening_seq);
+        let CapabilityEvent::Ready(ini_sender) = ini_events.recv().await.unwrap() else {
+            panic!("expected initiator ready");
+        };
         let before_ini = ini_snapshot.borrow().clone();
         let before_acc = acc_snapshot.borrow().clone();
         for _ in 0..3 {
@@ -685,77 +683,43 @@ async fn running_reset_requires_an_active_session_before_message_support() {
     assert!(initiator.inner.storage.borrow().is_some());
 }
 
-struct StartHandler {
-    events: mpsc::UnboundedSender<StartEvent>,
-    decision: usize,
-    skip_admin: usize,
-}
+struct EventHandler(mpsc::UnboundedSender<SessionEvent>);
 
-fn start_input_action(decision: usize) -> InputAction {
-    match decision {
-        1 => InputAction::Reject {
-            reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
-            text: None,
-            tag: None,
-        },
-        2 | 4 => InputAction::Logout {
-            session_status: None,
-            text: None,
-            disconnect: decision == 4,
-        },
-        3 => InputAction::Disconnect,
-        _ => InputAction::Accept,
-    }
-}
-
-impl SessionHandler<Message> for StartHandler {
+impl SessionHandler<Message> for EventHandler {
     fn on_output_error(&mut self, _msg: Box<Message>, _error: &SerializeError) {
         panic!("unexpected serialization error");
     }
 
     async fn on_session_ready(&mut self, _id: &SessionId, sender: Sender<Message>) {
-        self.events.send(StartEvent::Ready(sender)).unwrap();
+        self.0.send(SessionEvent::Ready(sender)).unwrap();
     }
 
     async fn on_session_end(&mut self, _id: &SessionId, reason: SessionEnd) {
-        let reason = SessionEndSnapshot::from(&reason);
-        self.events.send(StartEvent::End(reason)).unwrap();
+        self.0
+            .send(SessionEvent::End(SessionEndSnapshot::from(&reason)))
+            .unwrap();
     }
 
     async fn on_app_msg_in(&mut self, msg: Box<Message>) -> InputAction {
-        self.events.send(StartEvent::App(msg)).unwrap();
+        self.0.send(SessionEvent::App(msg)).unwrap();
         InputAction::Accept
     }
 
     async fn on_admin_msg_in(&mut self, msg: &Message) -> InputAction {
-        self.events
-            .send(StartEvent::Admin(Box::new(msg.clone())))
+        self.0
+            .send(SessionEvent::Admin(Box::new(msg.clone())))
             .unwrap();
-        if self.skip_admin > 0 {
-            self.skip_admin -= 1;
-            return InputAction::Accept;
-        }
-        let decision = self.decision;
-        self.decision = 0;
-        start_input_action(decision)
+        InputAction::Accept
     }
 }
 
-fn start_handler(
-    events: mpsc::UnboundedSender<StartEvent>,
-    decision: usize,
-    skip_admin: usize,
-) -> impl AsyncFn(&SessionContext<'_>) -> Result<StartHandler, Box<dyn StdError>> {
-    async move |_: &SessionContext<'_>| {
-        Ok(StartHandler {
-            events: events.clone(),
-            decision,
-            skip_admin,
-        })
-    }
+fn event_handler(
+    events: mpsc::UnboundedSender<SessionEvent>,
+) -> impl AsyncFn(&SessionContext<'_>) -> Result<EventHandler, Box<dyn StdError>> {
+    async move |_: &SessionContext<'_>| Ok(EventHandler(events.clone()))
 }
 
-async fn start_event(events: &mut mpsc::UnboundedReceiver<StartEvent>) -> StartEvent {
+async fn next_event(events: &mut mpsc::UnboundedReceiver<SessionEvent>) -> SessionEvent {
     timeout(Duration::from_secs(5), events.recv())
         .await
         .unwrap()
@@ -776,7 +740,7 @@ async fn initiator_storage_failure_returns_backend_and_clears_active_handle(
     let initiator = Initiator::<Message, _, _>::new(
         test_helpers::default_session_id(),
         SessionSettings::default(),
-        start_handler(events, 0, 0),
+        event_handler(events),
         |_, _| Ok(storage),
     )
     .unwrap();
@@ -790,16 +754,16 @@ async fn initiator_storage_failure_returns_backend_and_clears_active_handle(
         )
         .await
         .unwrap();
-        let StartEvent::Ready(sender) = start_event(&mut received).await else {
-            panic!("expected ready callback");
-        };
         peer.write_all(&test_helpers::logon_bytes(1, 30))
             .await
             .unwrap();
         assert!(matches!(
-            start_event(&mut received).await,
-            StartEvent::Admin(_)
+            next_event(&mut received).await,
+            SessionEvent::Admin(_)
         ));
+        let SessionEvent::Ready(sender) = next_event(&mut received).await else {
+            panic!("expected ready callback");
+        };
         sender
             .send(test_helpers::new_order_single_with_empty_header())
             .unwrap();
@@ -808,8 +772,8 @@ async fn initiator_storage_failure_returns_backend_and_clears_active_handle(
         None
     };
     assert!(matches!(
-        start_event(&mut received).await,
-        StartEvent::End(SessionEndSnapshot {
+        next_event(&mut received).await,
+        SessionEvent::End(SessionEndSnapshot {
             context: EndContext::Closing(SessionEndReason::StorageError),
             termination: TerminationSnapshot::LocalClose,
             reset_unconfirmed: false
@@ -863,7 +827,7 @@ async fn acceptor_storage_failure_returns_backend_and_releases_registration(
     storage.fail_on(StorageOp::Fetch, fetch_number, FailureTiming::Before);
     let trace = storage.trace.clone();
     let (events, mut received) = mpsc::unbounded_channel();
-    let acceptor = Acceptor::<Message, _, _>::new(start_handler(events, 0, 0));
+    let acceptor = Acceptor::<Message, _, _>::new(event_handler(events));
     let id = test_helpers::default_session_id();
     acceptor
         .register_session(id.clone(), SessionSettings::default(), |_, _| Ok(storage))
@@ -875,8 +839,8 @@ async fn acceptor_storage_failure_returns_backend_and_releases_registration(
         .await
         .unwrap();
     assert!(matches!(
-        start_event(&mut received).await,
-        StartEvent::Admin(_)
+        next_event(&mut received).await,
+        SessionEvent::Admin(_)
     ));
     let sender = if fetch_number == 2 {
         timeout(
@@ -885,7 +849,7 @@ async fn acceptor_storage_failure_returns_backend_and_releases_registration(
         )
         .await
         .unwrap();
-        let StartEvent::Ready(sender) = start_event(&mut received).await else {
+        let SessionEvent::Ready(sender) = next_event(&mut received).await else {
             panic!("expected ready callback");
         };
         assert!(acceptor.is_session_active(&id).unwrap());
@@ -897,8 +861,8 @@ async fn acceptor_storage_failure_returns_backend_and_releases_registration(
         None
     };
     assert!(matches!(
-        start_event(&mut received).await,
-        StartEvent::End(SessionEndSnapshot {
+        next_event(&mut received).await,
+        SessionEvent::End(SessionEndSnapshot {
             context: EndContext::Closing(SessionEndReason::StorageError),
             termination: TerminationSnapshot::LocalClose,
             reset_unconfirmed: false
@@ -943,373 +907,10 @@ async fn acceptor_storage_failure_returns_backend_and_releases_registration(
     acceptor.remove_session(&id).unwrap();
 }
 
-type StartTestInitiator<F> = (
-    Initiator<Message, InMemoryStorage, F>,
-    mpsc::UnboundedReceiver<StartEvent>,
-);
-
-fn start_test_initiator(
-    decision: usize,
-) -> StartTestInitiator<impl AsyncFn(&SessionContext<'_>) -> Result<StartHandler, Box<dyn StdError>>>
-{
-    start_test_initiator_for_reset(decision, false)
-}
-
-fn start_test_initiator_for_reset(
-    decision: usize,
-    in_session: bool,
-) -> StartTestInitiator<impl AsyncFn(&SessionContext<'_>) -> Result<StartHandler, Box<dyn StdError>>>
-{
-    let (events, rx) = mpsc::unbounded_channel();
-    let mut settings = test_helpers::default_session_settings();
-    settings.auto_disconnect_after_no_logon_response = Duration::MAX;
-    let initiator = Initiator::new(
-        test_helpers::default_session_id(),
-        settings,
-        start_handler(events, decision, if in_session { 2 } else { 0 }),
-        |_, max| Ok(InMemoryStorage::new(max)),
-    )
-    .unwrap();
-    (initiator, rx)
-}
-
-fn start_ack(flag: bool) -> Vec<u8> {
-    test_helpers::serialize_message(&test_helpers::logon_with_options(
-        1,
-        fix_str!("TARGET"),
-        fix_str!("SENDER"),
-        30,
-        flag.then_some(true),
-        None,
-    ))
-}
-
-async fn start_reset_origin(
-    initiator: &Initiator<
-        Message,
-        InMemoryStorage,
-        impl AsyncFn(&SessionContext<'_>) -> Result<StartHandler, Box<dyn StdError>> + 'static,
-    >,
-    events: &mut mpsc::UnboundedReceiver<StartEvent>,
-    in_session: bool,
-) -> (
-    JoinHandle<Result<(), InitiatorError>>,
-    io::DuplexStream,
-    Vec<u8>,
-) {
-    let (local, mut peer) = io::duplex(8192);
-    let (reader, writer) = io::split(local);
-    let task = if in_session {
-        initiator.run_session(reader, writer, None)
-    } else {
-        initiator.run_session_with_reset(reader, writer, None)
-    };
-    let mut buf = Vec::new();
-    let first = test_helpers::read_one_message(&mut peer, &mut buf).await;
-    assert_eq!(first.msg_seq_num(), 1);
-    assert_matches!(first.try_as_admin(), Some(AdminBase::Logon(l)) if l.reset_seq_num_flag == if in_session { None } else { Some(true) });
-    assert!(matches!(start_event(events).await, StartEvent::Ready(_)));
-    if in_session {
-        peer.write_all(&start_ack(false)).await.unwrap();
-        assert!(
-            matches!(start_event(events).await, StartEvent::Admin(m) if matches!(m.try_as_admin(), Some(AdminBase::Logon(l)) if l.reset_seq_num_flag.is_none()))
-        );
-        initiator.request_running_session_reset().await.unwrap();
-        let probe = test_helpers::read_one_message(&mut peer, &mut buf).await;
-        assert_eq!(probe.msg_seq_num(), 2);
-        let Some(AdminBase::TestRequest(request)) = probe.try_as_admin() else {
-            panic!("expected reset probe");
-        };
-        peer.write_all(&test_helpers::serialize_message(&test_helpers::heartbeat(
-            2,
-            Some(request.test_req_id.into_owned()),
-        )))
-        .await
-        .unwrap();
-        assert!(
-            matches!(start_event(events).await, StartEvent::Admin(m) if matches!(m.try_as_admin(), Some(AdminBase::Heartbeat(_))))
-        );
-        let logon = test_helpers::read_one_message(&mut peer, &mut buf).await;
-        assert_eq!(logon.msg_seq_num(), 1);
-        assert_matches!(logon.try_as_admin(), Some(AdminBase::Logon(l)) if l.reset_seq_num_flag == Some(true));
-    }
-    (task, peer, buf)
-}
-
-#[rstest]
-#[case::invalid_msg_type(0)]
-#[case::invalid_logon(1)]
-#[case::rejected_logout(2)]
-#[case::logout_response(3)]
-#[tokio::test(flavor = "local")]
-async fn consumed_reset_ack_number_stops_the_next_input(
-    #[values(false, true)] in_session: bool,
-    #[values(false, true)] local_logout: bool,
-    #[case] first: usize,
-) {
-    let decision = match first {
-        2 => 1,
-        3 => 2,
-        _ => 0,
-    };
-    let (initiator, mut events) = start_test_initiator_for_reset(decision, in_session);
-    let (task, mut peer, mut buf) = start_reset_origin(&initiator, &mut events, in_session).await;
-    if local_logout {
-        initiator.logout(None, None, false).await.unwrap();
-        let logout = test_helpers::read_one_message(&mut peer, &mut buf).await;
-        assert_eq!(logout.header.msg_seq_num, 2);
-        assert_eq!(SessionMessage::msg_type(&*logout), MsgTypeBase::Logout);
-    }
-    let now = Utc::now().format("%Y%m%d-%H:%M:%S%.3f");
-    let mut input = match first {
-        0 => test_helpers::frame_message(
-            "FIXT.1.1",
-            &format!("35=ZZ|49=TARGET|56=SENDER|34=1|52={now}|"),
-        ),
-        1 => test_helpers::frame_message(
-            "FIXT.1.1",
-            &format!("35=A|49=TARGET|56=SENDER|34=1|43=Y|52={now}|98=0|108=abc|141=Y|1137=9|"),
-        ),
-        _ => test_helpers::serialize_message(&test_helpers::logout(1)),
-    };
-    input.extend_from_slice(&start_ack(true));
-    peer.write_all(&input).await.unwrap();
-    let expected: &[MsgTypeBase] = match (local_logout, first) {
-        (false, 0..=2) => &[MsgTypeBase::Reject, MsgTypeBase::Logout],
-        (true, 0..=2) => &[MsgTypeBase::Reject],
-        (false, 3) => &[MsgTypeBase::Logout],
-        _ => &[],
-    };
-    let mut next_out = if local_logout { 3 } else { 2 };
-    for msg_type in expected {
-        let reply = timeout(
-            Duration::from_secs(5),
-            test_helpers::read_one_message(&mut peer, &mut buf),
-        )
-        .await
-        .unwrap();
-        assert_eq!(SessionMessage::msg_type(&*reply), *msg_type);
-        assert_eq!(reply.header.msg_seq_num, next_out);
-        next_out += 1;
-        if *msg_type == MsgTypeBase::Reject {
-            assert_matches!(reply.try_as_admin(), Some(AdminBase::Reject(reject))
-            if reject.session_reject_reason == Some(match first {
-                0 => SessionRejectReasonBase::InvalidMsgType,
-                1 => SessionRejectReasonBase::RequiredTagMissing,
-                _ => SessionRejectReasonBase::ValueIsIncorrect,
-            }.into()));
-        }
-    }
-    assert!(buf.is_empty());
-    assert_eq!(
-        timeout(Duration::from_secs(5), peer.read(&mut [0u8; 1]))
-            .await
-            .unwrap()
-            .unwrap(),
-        0
-    );
-    timeout(Duration::from_secs(5), task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    if first >= 2 {
-        let StartEvent::Admin(logout) = start_event(&mut events).await else {
-            panic!("expected refusal callback")
-        };
-        assert_eq!(SessionMessage::msg_type(&*logout), MsgTypeBase::Logout);
-    }
-    let StartEvent::End(end) = start_event(&mut events).await else {
-        panic!("expected session end")
-    };
-    assert_eq!(
-        end,
-        SessionEndSnapshot {
-            context: EndContext::Closing(SessionEndReason::InvalidLogonState),
-            termination: TerminationSnapshot::LocalClose,
-            reset_unconfirmed: true,
-        }
-    );
-    assert!(events.try_recv().is_err());
-    let saved = initiator.inner.storage.borrow();
-    let storage = saved.as_ref().unwrap();
-    assert_eq!(storage.next_sender_msg_seq_num().get(), next_out);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
-}
-
-#[tokio::test(flavor = "local")]
-async fn unsolicited_reset_flag_in_ack_is_refused() {
-    let (initiator, mut events) = start_test_initiator(0);
-    let (local, mut peer) = io::duplex(8192);
-    let (reader, writer) = io::split(local);
-    let task = initiator.run_session(reader, writer, None);
-    let mut buf = Vec::new();
-    let request = test_helpers::read_one_message(&mut peer, &mut buf).await;
-    assert_matches!(request.try_as_admin(), Some(AdminBase::Logon(logon)) if logon.reset_seq_num_flag.is_none());
-    let StartEvent::Ready(_sender) = start_event(&mut events).await else {
-        panic!("expected ready")
-    };
-    peer.write_all(&start_ack(true)).await.unwrap();
-    let logout = test_helpers::read_one_message(&mut peer, &mut buf).await;
-    assert_matches!(logout.try_as_admin(), Some(AdminBase::Logout(logout))
-        if logout.text.as_deref() == Some(fix_str!("Unsolicited ResetSeqNumFlag=Y in Logon response")));
-    assert!(matches!(
-        start_event(&mut events).await,
-        StartEvent::End(SessionEndSnapshot {
-            context: EndContext::Closing(SessionEndReason::InvalidLogonState),
-            termination: TerminationSnapshot::LocalClose,
-            reset_unconfirmed: false
-        })
-    ));
-    task.await.unwrap().unwrap();
-    assert_eq!(
-        initiator
-            .inner
-            .storage
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .next_target_msg_seq_num()
-            .get(),
-        1
-    );
-    assert!(events.try_recv().is_err());
-}
-
-#[rstest]
-#[case::at_connect(false)]
-#[case::in_session(true)]
-#[tokio::test(flavor = "local")]
-async fn accepted_reset_refusal_waits_for_eof_and_ignores_a_buffered_ack(#[case] in_session: bool) {
-    let (initiator, mut events) = start_test_initiator_for_reset(0, in_session);
-    let (task, mut peer, mut buf) = start_reset_origin(&initiator, &mut events, in_session).await;
-    let mut input = test_helpers::serialize_message(&test_helpers::logout(1));
-    input.extend_from_slice(&start_ack(true));
-    peer.write_all(&input).await.unwrap();
-    let reply = test_helpers::read_one_message(&mut peer, &mut buf).await;
-    assert_eq!(reply.header.msg_seq_num, 2);
-    assert_eq!(SessionMessage::msg_type(&*reply), MsgTypeBase::Logout);
-    let StartEvent::Admin(logout) = start_event(&mut events).await else {
-        panic!("expected refusal callback")
-    };
-    assert_eq!(SessionMessage::msg_type(&*logout), MsgTypeBase::Logout);
-    assert!(!task.is_finished());
-    assert!(events.try_recv().is_err());
-    peer.shutdown().await.unwrap();
-    assert!(matches!(
-        start_event(&mut events).await,
-        StartEvent::End(SessionEndSnapshot {
-            context: EndContext::RemoteLogout,
-            termination: TerminationSnapshot::PeerClose,
-            reset_unconfirmed: true
-        })
-    ));
-    task.await.unwrap().unwrap();
-    assert!(events.try_recv().is_err());
-    let saved = initiator.inner.storage.borrow();
-    let storage = saved.as_ref().unwrap();
-    assert_eq!(storage.next_sender_msg_seq_num().get(), 3);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
-}
-
-#[rstest]
-#[case::accept(0)]
-#[case::reject(1)]
-#[case::logout(2)]
-#[case::disconnect(3)]
-#[case::logout_and_disconnect(4)]
-#[tokio::test(flavor = "local")]
-async fn confirmed_reset_ack_preserves_application_decisions_in_the_io_loop(
-    #[values(false, true)] in_session: bool,
-    #[values(false, true)] local_logout: bool,
-    #[case] decision: usize,
-) {
-    let (initiator, mut events) = start_test_initiator_for_reset(decision, in_session);
-    let (task, mut peer, mut buf) = start_reset_origin(&initiator, &mut events, in_session).await;
-    if local_logout {
-        initiator.logout(None, None, false).await.unwrap();
-        let logout = test_helpers::read_one_message(&mut peer, &mut buf).await;
-        assert_eq!(SessionMessage::msg_type(&*logout), MsgTypeBase::Logout);
-        assert_eq!(logout.header.msg_seq_num, 2);
-    }
-    peer.write_all(&start_ack(true)).await.unwrap();
-    let StartEvent::Admin(ack) = start_event(&mut events).await else {
-        panic!("expected ACK callback")
-    };
-    assert_eq!(SessionMessage::msg_type(&*ack), MsgTypeBase::Logon);
-    let expected_replies: &[MsgTypeBase] = match (local_logout, decision) {
-        (false, 1) => &[MsgTypeBase::Reject, MsgTypeBase::Logout],
-        (true, 1) => &[MsgTypeBase::Reject],
-        (false, 2 | 4) => &[MsgTypeBase::Logout],
-        _ => &[],
-    };
-    let mut next_out = if local_logout { 3 } else { 2 };
-    for msg_type in expected_replies {
-        let reply = test_helpers::read_one_message(&mut peer, &mut buf).await;
-        assert_eq!(SessionMessage::msg_type(&*reply), *msg_type);
-        assert_eq!(reply.header.msg_seq_num, next_out);
-        next_out += 1;
-    }
-    let reason = match decision {
-        1 | 3 | 4 => SessionEndSnapshot {
-            context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
-            termination: TerminationSnapshot::LocalClose,
-            reset_unconfirmed: false,
-        },
-        2 => {
-            assert!(!task.is_finished());
-            assert!(events.try_recv().is_err());
-            peer.write_all(&test_helpers::serialize_message(&test_helpers::logout(2)))
-                .await
-                .unwrap();
-            let StartEvent::Admin(logout) = start_event(&mut events).await else {
-                panic!("expected Logout ACK callback")
-            };
-            assert_eq!(SessionMessage::msg_type(&*logout), MsgTypeBase::Logout);
-            SessionEndSnapshot {
-                context: EndContext::LocalLogout,
-                termination: TerminationSnapshot::LocalClose,
-                reset_unconfirmed: false,
-            }
-        }
-        _ => {
-            assert!(!task.is_finished());
-            assert!(events.try_recv().is_err());
-            initiator.disconnect().await.unwrap();
-            SessionEndSnapshot {
-                context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
-                termination: TerminationSnapshot::LocalClose,
-                reset_unconfirmed: false,
-            }
-        }
-    };
-    assert!(matches!(start_event(&mut events).await, StartEvent::End(actual) if actual == reason));
-    timeout(Duration::from_secs(5), task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(buf.is_empty());
-    assert_eq!(
-        timeout(Duration::from_secs(5), peer.read(&mut [0u8; 1]))
-            .await
-            .unwrap()
-            .unwrap(),
-        0
-    );
-    assert!(events.try_recv().is_err());
-    let saved = initiator.inner.storage.borrow();
-    let storage = saved.as_ref().unwrap();
-    assert_eq!(storage.next_sender_msg_seq_num().get(), next_out);
-    assert_eq!(
-        storage.next_target_msg_seq_num().get(),
-        if decision == 2 { 3 } else { 2 }
-    );
-}
-
 #[tokio::test(flavor = "local")]
 async fn manual_reset_session_then_reconnect() {
-    let (initiator, mut ini_events) = start_test_initiator(0);
+    let (ini_tx, mut ini_events) = mpsc::unbounded_channel();
+    let initiator = initiator(event_handler(ini_tx));
     {
         let mut saved = initiator.inner.storage.borrow_mut();
         let storage = saved.as_mut().unwrap();
@@ -1317,7 +918,7 @@ async fn manual_reset_session_then_reconnect() {
         storage.set_next_target_msg_seq_num(nz_seq(40)).unwrap();
     }
     let (events, mut acc_events) = mpsc::unbounded_channel();
-    let acceptor = Acceptor::<Message, InMemoryStorage, _>::new(start_handler(events, 0, 0));
+    let acceptor = Acceptor::<Message, InMemoryStorage, _>::new(event_handler(events));
     let sid = test_helpers::default_session_id().reverse_route();
     acceptor
         .register_session(
@@ -1338,26 +939,26 @@ async fn manual_reset_session_then_reconnect() {
         let (server_r, server_w) = io::split(server);
         let acc_task = acceptor.run_session(server_r, server_w, "127.0.0.1:9876".parse().unwrap());
         let ini_task = initiator.run_session(client_r, client_w, None);
-        assert!(matches!(
-            start_event(&mut ini_events).await,
-            StartEvent::Ready(_)
-        ));
-        let StartEvent::Admin(request) = start_event(&mut acc_events).await else {
+        let SessionEvent::Admin(request) = next_event(&mut acc_events).await else {
             panic!("expected Logon request")
         };
         assert_eq!(request.header.msg_seq_num, expected);
         assert_matches!(request.try_as_admin(), Some(AdminBase::Logon(logon))
         if logon.reset_seq_num_flag.is_none());
         assert!(matches!(
-            start_event(&mut acc_events).await,
-            StartEvent::Ready(_)
+            next_event(&mut acc_events).await,
+            SessionEvent::Ready(_)
         ));
-        let StartEvent::Admin(ack) = start_event(&mut ini_events).await else {
+        let SessionEvent::Admin(ack) = next_event(&mut ini_events).await else {
             panic!("expected Logon ACK")
         };
         assert_eq!(ack.header.msg_seq_num, expected);
         assert_matches!(ack.try_as_admin(), Some(AdminBase::Logon(logon))
         if logon.reset_seq_num_flag.is_none());
+        assert!(matches!(
+            next_event(&mut ini_events).await,
+            SessionEvent::Ready(_)
+        ));
         assert_matches!(
             initiator.reset_session(),
             Err(InitiatorError::SessionActive)
@@ -1371,16 +972,16 @@ async fn manual_reset_session_then_reconnect() {
         ini_task.await.unwrap().unwrap();
         acc_task.await.unwrap();
         assert!(matches!(
-            start_event(&mut ini_events).await,
-            StartEvent::End(SessionEndSnapshot {
+            next_event(&mut ini_events).await,
+            SessionEvent::End(SessionEndSnapshot {
                 context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
                 termination: TerminationSnapshot::LocalClose,
                 reset_unconfirmed: false
             })
         ));
         assert!(matches!(
-            start_event(&mut acc_events).await,
-            StartEvent::End(SessionEndSnapshot {
+            next_event(&mut acc_events).await,
+            SessionEvent::End(SessionEndSnapshot {
                 context: EndContext::Established,
                 termination: TerminationSnapshot::PeerClose,
                 reset_unconfirmed: false
@@ -1467,7 +1068,8 @@ enum Opening {
 #[case::session_task(Opening::SessionTask)]
 #[tokio::test(flavor = "local")]
 async fn reset_then_resume_against_accepting_acceptor(#[case] opening: Opening) {
-    let (initiator, mut ini_events) = start_test_initiator(0);
+    let (ini_tx, mut ini_events) = mpsc::unbounded_channel();
+    let initiator = initiator(event_handler(ini_tx));
     {
         let mut saved = initiator.inner.storage.borrow_mut();
         let storage = saved.as_mut().unwrap();
@@ -1475,7 +1077,7 @@ async fn reset_then_resume_against_accepting_acceptor(#[case] opening: Opening) 
         storage.set_next_target_msg_seq_num(nz_seq(40)).unwrap();
     }
     let (events, mut acc_events) = mpsc::unbounded_channel();
-    let acceptor = Acceptor::<Message, InMemoryStorage, _>::new(start_handler(events, 0, 0));
+    let acceptor = Acceptor::<Message, InMemoryStorage, _>::new(event_handler(events));
     acceptor
         .register_session(
             test_helpers::default_session_id().reverse_route(),
@@ -1520,10 +1122,7 @@ async fn reset_then_resume_against_accepting_acceptor(#[case] opening: Opening) 
         let (tcp, peer_addr) = listener.accept().await.unwrap();
         let (reader, writer) = tcp.into_split();
         let acc_task = acceptor.run_session(reader, writer, peer_addr);
-        let StartEvent::Ready(sender) = start_event(&mut ini_events).await else {
-            panic!("expected initiator ready")
-        };
-        let StartEvent::Admin(request) = start_event(&mut acc_events).await else {
+        let SessionEvent::Admin(request) = next_event(&mut acc_events).await else {
             panic!("expected Logon request")
         };
         assert_matches!(request.try_as_admin(), Some(AdminBase::Logon(logon))
@@ -1532,10 +1131,10 @@ async fn reset_then_resume_against_accepting_acceptor(#[case] opening: Opening) 
             request.header.msg_seq_num,
             if start == SessionStart::Reset { 1 } else { 3 }
         );
-        let StartEvent::Ready(_acc_sender) = start_event(&mut acc_events).await else {
+        let SessionEvent::Ready(_acc_sender) = next_event(&mut acc_events).await else {
             panic!("expected acceptor ready")
         };
-        let StartEvent::Admin(ack) = start_event(&mut ini_events).await else {
+        let SessionEvent::Admin(ack) = next_event(&mut ini_events).await else {
             panic!("expected Logon ACK")
         };
         assert_matches!(ack.try_as_admin(), Some(AdminBase::Logon(logon))
@@ -1544,13 +1143,16 @@ async fn reset_then_resume_against_accepting_acceptor(#[case] opening: Opening) 
             ack.header.msg_seq_num,
             if start == SessionStart::Reset { 1 } else { 2 }
         );
+        let SessionEvent::Ready(sender) = next_event(&mut ini_events).await else {
+            panic!("expected initiator ready")
+        };
         if start == SessionStart::Reset {
             assert!(
                 sender
                     .send(test_helpers::new_order_single_with_empty_header())
                     .is_ok()
             );
-            let StartEvent::App(order) = start_event(&mut acc_events).await else {
+            let SessionEvent::App(order) = next_event(&mut acc_events).await else {
                 panic!("expected order")
             };
             assert_eq!(order.header.msg_seq_num, 2);
@@ -1559,16 +1161,16 @@ async fn reset_then_resume_against_accepting_acceptor(#[case] opening: Opening) 
         ini_task.await.unwrap().unwrap();
         acc_task.await.unwrap();
         assert!(matches!(
-            start_event(&mut ini_events).await,
-            StartEvent::End(SessionEndSnapshot {
+            next_event(&mut ini_events).await,
+            SessionEvent::End(SessionEndSnapshot {
                 context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
                 termination: TerminationSnapshot::LocalClose,
                 reset_unconfirmed: false
             })
         ));
         assert!(matches!(
-            start_event(&mut acc_events).await,
-            StartEvent::End(SessionEndSnapshot {
+            next_event(&mut acc_events).await,
+            SessionEvent::End(SessionEndSnapshot {
                 context: EndContext::Established,
                 termination: TerminationSnapshot::PeerClose,
                 reset_unconfirmed: false
@@ -1591,113 +1193,6 @@ async fn reset_then_resume_against_accepting_acceptor(#[case] opening: Opening) 
         }
         *initiator.inner.storage.borrow_mut() = Some(storage);
     }
-}
-
-#[rstest]
-#[case::after_local_logout(true)]
-#[case::without_local_logout(false)]
-#[tokio::test(flavor = "local")]
-async fn reset_at_connect_refusal(#[case] local_logout: bool) {
-    let (initiator, mut ini_events) = start_test_initiator(0);
-    let (events, mut acc_events) = mpsc::unbounded_channel();
-    let acceptor = Acceptor::<Message, InMemoryStorage, _>::new(start_handler(events, 0, 0));
-    let mut settings = test_helpers::default_session_settings();
-    settings.accept_reset_on_connect = false;
-    acceptor
-        .register_session(
-            test_helpers::default_session_id().reverse_route(),
-            settings,
-            |_, max| {
-                let mut storage = InMemoryStorage::new(max);
-                storage.set_next_sender_msg_seq_num(nz_seq(40)).unwrap();
-                storage.set_next_target_msg_seq_num(nz_seq(40)).unwrap();
-                Ok(storage)
-            },
-        )
-        .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let ini_task = initiator.connect_with_reset(listener.local_addr().unwrap());
-    let (tcp, peer_addr) = listener.accept().await.unwrap();
-    let StartEvent::Ready(_sender) = start_event(&mut ini_events).await else {
-        panic!("expected ready")
-    };
-    if local_logout {
-        initiator.logout(None, None, false).await.unwrap();
-        // Keep the acceptor from responding until both opening messages
-        // are on the wire; peeking preserves them for its normal input path.
-        timeout(Duration::from_secs(5), async {
-            loop {
-                let mut bytes = vec![0u8; 8192];
-                let len = tcp.peek(&mut bytes).await.unwrap();
-                assert_ne!(len, 0);
-                if let Ok((rest, raw)) = raw_message(&bytes[..len])
-                    && let Ok((_, raw_logout)) = raw_message(rest)
-                {
-                    let request = Message::from_raw_message(raw).unwrap();
-                    let logout = Message::from_raw_message(raw_logout).unwrap();
-                    assert_eq!(request.header.msg_seq_num, 1);
-                    assert_eq!(logout.header.msg_seq_num, 2);
-                    assert_eq!(SessionMessage::msg_type(&*logout), MsgTypeBase::Logout);
-                    break;
-                }
-                yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-    }
-    let (reader, writer) = tcp.into_split();
-    let acc_task = acceptor.run_session(reader, writer, peer_addr);
-    let StartEvent::Admin(refusal) = start_event(&mut ini_events).await else {
-        panic!("expected refusal callback")
-    };
-    assert_eq!(refusal.header.msg_seq_num, 40);
-    assert_matches!(refusal.try_as_admin(), Some(AdminBase::Logout(logout))
-        if logout.text.as_deref() == Some(fix_str!("Resetting the sequence number upon FIX connection establishment is not supported")));
-    let StartEvent::End(end) = start_event(&mut ini_events).await else {
-        panic!("expected session end")
-    };
-    assert!(end.reset_unconfirmed);
-    assert_eq!(
-        end.context,
-        if local_logout {
-            EndContext::LocalLogout
-        } else {
-            EndContext::RemoteLogout
-        }
-    );
-    if local_logout {
-        assert_eq!(end.termination, TerminationSnapshot::LocalClose);
-    } else {
-        // TCP can report a reset when the refusing peer closes with our
-        // acknowledgement unread; both retain the remote Logout context.
-        assert_matches!(
-            end.termination,
-            TerminationSnapshot::PeerClose
-                | TerminationSnapshot::IoError {
-                    operation: IoOperation::Read,
-                    kind: ErrorKind::ConnectionReset,
-                }
-        );
-    }
-    assert!(matches!(
-        start_event(&mut acc_events).await,
-        StartEvent::End(SessionEndSnapshot {
-            context: EndContext::Closing(SessionEndReason::InvalidLogonState),
-            termination: TerminationSnapshot::LocalClose,
-            reset_unconfirmed: false
-        })
-    ));
-    ini_task.await.unwrap().unwrap();
-    acc_task.await.unwrap();
-    let mut storage = initiator.inner.storage.borrow_mut().take().unwrap();
-    assert_eq!(storage.next_sender_msg_seq_num().get(), 3);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
-    let bytes = storage.fetch(nz_seq(2), nz_seq(2)).await.unwrap();
-    let (_, raw) = raw_message(bytes).unwrap();
-    let logout = Message::from_raw_message(raw).unwrap();
-    assert_eq!(SessionMessage::msg_type(&*logout), MsgTypeBase::Logout);
-    assert_eq!(logout.header.msg_seq_num, 2);
 }
 
 fn counting_start_handler(
