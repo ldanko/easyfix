@@ -3,7 +3,10 @@ use std::{assert_matches, iter, str::FromStr};
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, TimeZone, Utc};
 use rstest::rstest;
 
-use super::{Deserializer, RawMessage, deserialize_tag, frame_len, raw_message};
+use super::{
+    Deserializer, MessageIdentity, RawMessage, deserialize_tag, frame_len, message_identity,
+    raw_message,
+};
 use crate::{
     base_messages::SessionRejectReasonBase,
     basic_types::{
@@ -437,6 +440,16 @@ fn deserialize_str_ok() {
         .expect("failed to deserialize utc timestamp");
     assert_eq!(buf, "lorem ipsum");
     assert_eq!(deserializer.buf, b"\x00");
+}
+
+#[test]
+fn deserialize_str_borrows_from_input_across_calls() {
+    let input = b"first\x01second\x01";
+    let mut deserializer = deserializer(input);
+    let first = deserializer.deserialize_str().unwrap();
+    let second = deserializer.deserialize_str().unwrap();
+    assert_eq!(first, "first");
+    assert_eq!(second, "second");
 }
 
 #[test]
@@ -1875,4 +1888,192 @@ fn deserialize_language_high_byte() {
         Err(DeserializeErrorKind::Reject { reason, .. })
             if reason == SessionRejectReasonField::from(SessionRejectReasonBase::ValueIsIncorrect)
     );
+}
+
+// --- message_identity ---
+
+/// Frame `body` into a complete FIX message with computed BodyLength(9) and
+/// CheckSum(10). `|` in `body` is replaced with SOH first.
+fn frame_message(begin_string: &str, body: &[u8]) -> Vec<u8> {
+    let body: Vec<u8> = body
+        .iter()
+        .map(|&b| if b == b'|' { b'\x01' } else { b })
+        .collect();
+    let body_len = body.len();
+    let mut out = Vec::new();
+    out.extend_from_slice(b"8=");
+    out.extend_from_slice(begin_string.as_bytes());
+    out.push(b'\x01');
+    out.extend_from_slice(format!("9={body_len}\x01").as_bytes());
+    out.extend_from_slice(&body);
+    let sum = out.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+    out.extend_from_slice(format!("10={sum:03}\x01").as_bytes());
+    out
+}
+
+#[rstest]
+#[case::invalid_logon_body(
+    "FIXT.1.1",
+    b"35=A|49=PEER|56=OWN|34=1|52=20260721-08:00:00.000|98=0|108=XX|",
+    Version::FIXT11,
+    fix_str!("A")
+)]
+#[case::logout_message(
+    "FIXT.1.1",
+    b"35=5|49=PEER|56=OWN|34=1|",
+    Version::FIXT11,
+    fix_str!("5")
+)]
+#[case::new_order_single_app_message(
+    "FIX.4.4",
+    b"35=D|49=PEER|56=OWN|34=1|11=ORD1|",
+    Version::FIX44,
+    fix_str!("D")
+)]
+#[case::two_char_msg_type(
+    "FIXT.1.1",
+    b"35=AE|49=PEER|56=OWN|34=1|",
+    Version::FIXT11,
+    fix_str!("AE")
+)]
+#[case::fix44_version(
+    "FIX.4.4",
+    b"35=A|49=PEER|56=OWN|34=1|52=20260721-08:00:00.000|98=0|108=XX|",
+    Version::FIX44,
+    fix_str!("A")
+)]
+#[case::custom_extension_tag_before_comp_ids(
+    "FIXT.1.1",
+    b"35=A|5001=ext|49=PEER|56=OWN|34=1|",
+    Version::FIXT11,
+    fix_str!("A")
+)]
+#[case::skips_header_xml_data(
+    "FIXT.1.1",
+    // XmlData content is "ab|49=EV" (8 bytes after SOH replacement).
+    b"35=A|212=8|213=ab|49=EV|49=PEER|56=OWN|34=1|",
+    Version::FIXT11,
+    fix_str!("A")
+)]
+#[case::skips_header_xml_data_with_leading_soh_and_high_byte(
+    "FIXT.1.1",
+    // XmlData content is "\x01\x80|49=EV" (8 bytes after SOH replacement).
+    b"35=A|212=8|213=\x01\x80|49=EV|49=PEER|56=OWN|34=1|",
+    Version::FIXT11,
+    fix_str!("A")
+)]
+#[case::skips_header_secure_data(
+    "FIXT.1.1",
+    // SecureData content is "ab|49=EV" (8 bytes after SOH replacement).
+    b"35=A|90=8|91=ab|49=EV|49=PEER|56=OWN|34=1|",
+    Version::FIXT11,
+    fix_str!("A")
+)]
+#[case::skips_body_raw_data_pair(
+    "FIXT.1.1",
+    b"35=A|49=PEER|56=OWN|34=1|98=0|95=8|96=ab|49=EV|108=30|",
+    Version::FIXT11,
+    fix_str!("A")
+)]
+#[case::broken_raw_data_pairing_after_comp_ids(
+    "FIXT.1.1",
+    b"35=A|49=PEER|56=OWN|34=1|95=8|49=EV|",
+    Version::FIXT11,
+    fix_str!("A")
+)]
+#[case::standalone_raw_data_after_comp_ids(
+    "FIXT.1.1",
+    b"35=A|49=PEER|56=OWN|34=1|96=ab|49=EV|",
+    Version::FIXT11,
+    fix_str!("A")
+)]
+#[case::stops_at_malformed_tag(
+    "FIXT.1.1",
+    b"35=A|49=PEER|56=OWN|garbage-no-equals",
+    Version::FIXT11,
+    fix_str!("A")
+)]
+#[case::unterminated_non_identity_tag_after_comp_ids(
+    "FIXT.1.1",
+    b"35=A|49=PEER|56=OWN|50=no-soh",
+    Version::FIXT11,
+    fix_str!("A")
+)]
+#[case::empty_msg_seq_num_after_comp_ids(
+    "FIXT.1.1",
+    b"35=A|49=PEER|56=OWN|34=|",
+    Version::FIXT11,
+    fix_str!("A")
+)]
+#[case::empty_sending_time_before_comp_ids(
+    "FIXT.1.1",
+    b"35=A|52=|49=PEER|56=OWN|34=1|",
+    Version::FIXT11,
+    fix_str!("A")
+)]
+#[case::del_byte_in_non_identity_header(
+    "FIXT.1.1",
+    b"35=A|50=A\x7fB|49=PEER|56=OWN|34=1|",
+    Version::FIXT11,
+    fix_str!("A")
+)]
+#[case::high_byte_in_non_identity_header(
+    "FIXT.1.1",
+    b"35=A|50=A\x80B|49=PEER|56=OWN|34=1|",
+    Version::FIXT11,
+    fix_str!("A")
+)]
+fn message_identity_recovers_wire_identity(
+    #[case] begin_string: &str,
+    #[case] body: &[u8],
+    #[case] version: Version,
+    #[case] msg_type: &FixStr,
+) {
+    let bytes = frame_message(begin_string, body);
+    assert_eq!(
+        message_identity(&bytes),
+        Some(MessageIdentity {
+            version,
+            msg_type,
+            sender_comp_id: fix_str!("PEER"),
+            target_comp_id: fix_str!("OWN"),
+        })
+    );
+}
+
+#[rstest]
+#[case::empty_msg_type("FIXT.1.1", b"35=|49=PEER|56=OWN|34=1|")]
+#[case::non_ascii_msg_type("FIXT.1.1", b"35=\x7f|49=PEER|56=OWN|34=1|")]
+#[case::xml_data_without_length_before_comp_ids("FIXT.1.1", b"35=A|213=abc|49=PEER|56=OWN|34=1|")]
+#[case::secure_data_without_length_before_comp_ids("FIXT.1.1", b"35=A|91=abc|49=PEER|56=OWN|34=1|")]
+#[case::raw_data_without_length_before_comp_ids("FIXT.1.1", b"35=A|96=abc|49=PEER|56=OWN|34=1|")]
+#[case::xml_length_broken_pairing_before_comp_ids("FIXT.1.1", b"35=A|212=3|49=PEER|56=OWN|34=1|")]
+#[case::secure_length_broken_pairing_before_comp_ids("FIXT.1.1", b"35=A|90=3|49=PEER|56=OWN|34=1|")]
+#[case::raw_length_broken_pairing_before_comp_ids("FIXT.1.1", b"35=A|95=3|49=PEER|56=OWN|34=1|")]
+#[case::invalid_data_length_before_comp_ids("FIXT.1.1", b"35=A|212=bad|213=abc|49=PEER|56=OWN|")]
+#[case::unterminated_tag_before_comp_ids("FIXT.1.1", b"35=A|50=no-soh")]
+#[case::duplicate_sender_comp_id("FIXT.1.1", b"35=A|49=PEER|49=PEER|56=OWN|34=1|")]
+#[case::duplicate_target_comp_id("FIXT.1.1", b"35=A|49=PEER|56=OWN|56=OWN|34=1|")]
+#[case::duplicate_msg_type("FIXT.1.1", b"35=A|49=PEER|35=A|56=OWN|34=1|")]
+#[case::unknown_begin_string("FOO.1.1", b"35=A|49=PEER|56=OWN|34=1|")]
+#[case::missing_target_comp_id("FIXT.1.1", b"35=A|49=PEER|34=1|")]
+#[case::missing_sender_comp_id("FIXT.1.1", b"35=A|56=OWN|34=1|")]
+#[case::empty_sender_comp_id("FIXT.1.1", b"35=A|49=|56=OWN|34=1|")]
+#[case::empty_target_comp_id("FIXT.1.1", b"35=A|49=PEER|56=|34=1|")]
+#[case::non_ascii_sender_comp_id("FIXT.1.1", b"35=A|49=PE\x7fER|56=OWN|34=1|")]
+#[case::msg_type_not_third_tag("FIXT.1.1", b"49=PEER|35=A|56=OWN|34=1|")]
+fn message_identity_returns_none_for_untrustworthy_header(
+    #[case] begin_string: &str,
+    #[case] body: &[u8],
+) {
+    let bytes = frame_message(begin_string, body);
+    assert!(message_identity(&bytes).is_none());
+}
+
+#[rstest]
+#[case::empty(b"")]
+#[case::garbled(b"not-a-fix-message")]
+#[case::invalid_checksum(b"8=FIXT.1.1\x019=24\x0135=A\x0149=PEER\x0156=OWN\x0134=1\x0110=000\x01")]
+fn message_identity_returns_none_for_invalid_frame(#[case] bytes: &[u8]) {
+    assert!(message_identity(bytes).is_none());
 }

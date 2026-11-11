@@ -948,7 +948,7 @@ pub struct Deserializer<'de> {
 
 impl<'de> Deserializer<'de> {
     /// Start reading `raw_message`'s body from its first tag.
-    pub fn from_raw_message(raw_message: RawMessage) -> Deserializer {
+    pub fn from_raw_message(raw_message: RawMessage<'de>) -> Deserializer<'de> {
         let buf = raw_message.body;
         Deserializer {
             raw_message,
@@ -1679,7 +1679,7 @@ impl<'de> Deserializer<'de> {
 
     /// Deserialize alphanumeric free-format strings can include any character
     /// except control characters.
-    pub fn deserialize_str(&mut self) -> Result<&FixStr, DeserializeErrorKind> {
+    pub fn deserialize_str(&mut self) -> Result<&'de FixStr, DeserializeErrorKind> {
         match deserialize_str(self.buf) {
             Ok((leftover, fix_str)) => {
                 self.buf = leftover;
@@ -2229,12 +2229,15 @@ impl<'de> Deserializer<'de> {
         }
     }
 
-    /// Deserialize raw data with no format or content restrictions,
-    /// or a character string encoded as specified by MessageEncoding(347).
-    /// Fields of datatype data must have an associated field of type Length.
-    /// Fields of datatype data must be immediately preceded by their
-    /// associated Length field.
-    pub fn deserialize_data(&mut self, len: usize) -> Result<Data, DeserializeErrorKind> {
+    // Advance past an SOH-delimited value without validating its bytes,
+    // returning `None` if no terminating SOH is present.
+    fn skip_delimited_value(&mut self) -> Option<()> {
+        let end = memchr(b'\x01', self.buf)?;
+        self.buf = &self.buf[end + 1..];
+        Some(())
+    }
+
+    fn deserialize_data_bytes(&mut self, len: usize) -> Result<&'de [u8], DeserializeErrorKind> {
         // Data length + separator (SOH). Phrased as `len >= self.buf.len()`
         // and not as `self.buf.len() < len + 1`: the latter wraps for
         // `len == usize::MAX` and waves the unchecked accesses below through.
@@ -2259,7 +2262,16 @@ impl<'de> Deserializer<'de> {
         // still holds the separator checked above - rest.len() >= 1
         let (_, rest) = unsafe { rest.split_at_unchecked(1) };
         self.buf = rest;
-        Ok(data.into())
+        Ok(data)
+    }
+
+    /// Deserialize raw data with no format or content restrictions,
+    /// or a character string encoded as specified by MessageEncoding(347).
+    /// Fields of datatype data must have an associated field of type Length.
+    /// Fields of datatype data must be immediately preceded by their
+    /// associated Length field.
+    pub fn deserialize_data(&mut self, len: usize) -> Result<Data, DeserializeErrorKind> {
+        self.deserialize_data_bytes(len).map(Into::into)
     }
 
     /// Deserialize XML document with characterstring repertoire specified
@@ -2273,45 +2285,15 @@ impl<'de> Deserializer<'de> {
     /// - Fields of datatype XMLData must be immediately preceded by their
     ///   associated Length field.
     pub fn deserialize_xml(&mut self, len: usize) -> Result<XmlData, DeserializeErrorKind> {
-        match self.buf {
-            [] => {
-                return Err(DeserializeErrorKind::Garbled(
-                    GarbledReason::IncompleteMessageData,
-                ));
-            }
-            [b'\x01', ..] => {
-                return Err(self.reject(
-                    self.current_tag,
-                    SessionRejectReasonBase::TagSpecifiedWithoutAValue,
-                ));
-            }
-            _ => {}
-        }
-
-        // XML length + separator (SOH). Phrased as `len >= self.buf.len()` and
-        // not as `self.buf.len() < len + 1`: the latter wraps for
-        // `len == usize::MAX` and waves the unchecked accesses below through.
-        if len >= self.buf.len() {
-            return Err(DeserializeErrorKind::Garbled(
-                GarbledReason::IncompleteMessageData,
-            ));
-        }
-
-        // SAFETY: guard above ensures len < self.buf.len(), so index len is valid
-        if unsafe { *self.buf.get_unchecked(len) } != b'\x01' {
-            return Err(DeserializeErrorKind::Garbled(
-                GarbledReason::MessageNotWellFormed,
+        if matches!(self.buf, [b'\x01', ..]) {
+            return Err(self.reject(
+                self.current_tag,
+                SessionRejectReasonBase::TagSpecifiedWithoutAValue,
             ));
         }
 
         // TODO: XML validation, SessionRejectReasonBase::XmlValidationError when invalid
-        // SAFETY: guard ensures len < self.buf.len()
-        let (xml, rest) = unsafe { self.buf.split_at_unchecked(len) };
-        // SAFETY: rest is self.buf[len..] and len < self.buf.len(), so rest
-        // still holds the separator checked above - rest.len() >= 1
-        let (_, rest) = unsafe { rest.split_at_unchecked(1) };
-        self.buf = rest;
-        Ok(xml.into())
+        self.deserialize_data_bytes(len).map(Into::into)
     }
 
     /// Deserialize a tenor: a unit code (`D`, `M`, `W` or `Y`) followed by
@@ -2417,4 +2399,173 @@ impl<'de> Deserializer<'de> {
         }
         Ok(result)
     }
+}
+
+// Identity and standard Length/Data tags walked by `message_identity`.
+const TAG_MSG_TYPE: TagNum = 35;
+const TAG_SENDER_COMP_ID: TagNum = 49;
+const TAG_TARGET_COMP_ID: TagNum = 56;
+const TAG_SIGNATURE: TagNum = 89;
+const TAG_SECURE_DATA_LEN: TagNum = 90;
+const TAG_SECURE_DATA: TagNum = 91;
+const TAG_SIGNATURE_LENGTH: TagNum = 93;
+const TAG_RAW_DATA_LENGTH: TagNum = 95;
+const TAG_RAW_DATA: TagNum = 96;
+const TAG_XML_DATA_LEN: TagNum = 212;
+const TAG_XML_DATA: TagNum = 213;
+const TAG_ENCODED_TEXT_LEN: TagNum = 354;
+const TAG_ENCODED_TEXT: TagNum = 355;
+const TAG_ENCRYPTED_PASSWORD_LEN: TagNum = 1401;
+const TAG_ENCRYPTED_PASSWORD: TagNum = 1402;
+const TAG_ENCRYPTED_NEW_PASSWORD_LEN: TagNum = 1403;
+const TAG_ENCRYPTED_NEW_PASSWORD: TagNum = 1404;
+const TAG_ENCODED_ATTACHMENT_LEN: TagNum = 2111;
+const TAG_ENCODED_ATTACHMENT: TagNum = 2112;
+
+/// Routing identity extracted from a framed FIX message by
+/// [`message_identity`].
+///
+/// All string fields are borrowed zero-copy in wire order (as carried in the
+/// message, not swapped for inbound session direction).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MessageIdentity<'a> {
+    /// Parsed `BeginString(8)`.
+    pub version: Version,
+    /// `MsgType(35)` as carried in the message.
+    pub msg_type: &'a FixStr,
+    /// `SenderCompID(49)` as carried in the message.
+    pub sender_comp_id: &'a FixStr,
+    /// `TargetCompID(56)` as carried in the message.
+    pub target_comp_id: &'a FixStr,
+}
+
+/// Best-effort extraction of [`MessageIdentity`] from a framed FIX message
+/// without a dictionary or full body decoding.
+///
+/// Useful for routing or diagnosing a framed message when full deserialization
+/// fails.
+///
+/// Skips standard session-layer, header, and trailer `Length`/`Data` pairs
+/// (`90`/`91`, `93`/`89`, `95`/`96`, `212`/`213`, `354`/`355`, `1401`/`1402`,
+/// `1403`/`1404`, `2111`/`2112`) by declared length and treats all other
+/// non-identity tags (including user-defined extensions) as `<SOH>`-delimited
+/// fields. Because this scan runs without a dictionary, an application-body or
+/// custom `Data`-typed field whose payload contains `<SOH>` is not
+/// length-delimited and may confuse the scan.
+///
+/// Returns `None` if `bytes` does not start with a valid frame,
+/// `BeginString(8)` is unrecognized, `MsgType(35)` is not the third tag or is
+/// malformed, any of `35`/`49`/`56` is duplicated, or `SenderCompID(49)` or
+/// `TargetCompID(56)` is malformed or missing before the scan stops.
+///
+/// All string fields borrow directly from `bytes` in wire order with no heap
+/// allocation.
+//
+// Answering on a misidentified connection is worse than dropping silently, so
+// structural hazards stop the scan:
+// - Standard `Length`/`Data` pairs must honor the TagValue pairing rule
+//   (length tag immediately before its data tag); a broken pair, standalone
+//   data tag, malformed tag, or missing SOH breaks out of the loop so
+//   undelimited bytes are never scanned for tags, while preserving CompIDs
+//   already collected earlier in the header.
+// - Duplicated `35`/`49`/`56` or an invalid `35`/`49`/`56` value aborts
+//   outright.
+pub fn message_identity(bytes: &[u8]) -> Option<MessageIdentity<'_>> {
+    let (_leftover, raw_msg) = raw_message(bytes).ok()?;
+    let version: Version = raw_msg.begin_string.as_utf8().parse().ok()?;
+    let mut de = Deserializer::from_raw_message(raw_msg);
+
+    if !matches!(de.deserialize_tag_num(), Ok(Some(TAG_MSG_TYPE))) {
+        return None;
+    }
+    let msg_type = de.deserialize_str().ok()?;
+
+    let mut sender_comp_id: Option<&FixStr> = None;
+    let mut target_comp_id: Option<&FixStr> = None;
+
+    loop {
+        let tag = match de.deserialize_tag_num() {
+            Ok(Some(tag)) => tag,
+            // End of body or malformed tag - stop scanning without
+            // interpreting anything further, keeping any identity already
+            // collected.
+            Ok(None) | Err(_) => break,
+        };
+        match tag {
+            tag @ (TAG_SENDER_COMP_ID | TAG_TARGET_COMP_ID) => {
+                let slot = if tag == TAG_SENDER_COMP_ID {
+                    &mut sender_comp_id
+                } else {
+                    &mut target_comp_id
+                };
+                // A malformed or duplicated identity tag marks the message as
+                // too damaged to trust.
+                if slot.replace(de.deserialize_str().ok()?).is_some() {
+                    return None;
+                }
+            }
+            // A second MsgType(35) marks the message as too damaged to trust.
+            TAG_MSG_TYPE => return None,
+            // Length-prefixed standard Data pairs (TagValue encoding: length
+            // stands immediately before its data field). Skip the declared
+            // octet count without scanning for tags; if pairing, length, or
+            // data framing is broken, stop scanning immediately.
+            tag if let Some(data_tag) = standard_data_pair(tag) => {
+                let Ok(len) = de.deserialize_length() else {
+                    break;
+                };
+                if !matches!(de.deserialize_tag_num(), Ok(Some(t)) if t == data_tag) {
+                    break;
+                }
+                if de.deserialize_data_bytes(usize::from(len)).is_err() {
+                    break;
+                }
+            }
+            // A standalone Data field without its preceding Length field
+            // cannot be delimited - stop scanning immediately.
+            tag if is_standard_data_tag(tag) => break,
+            // Any other tag (standard scalar or user-defined extension) is
+            // skipped up to its terminating SOH without validating its bytes.
+            _ => {
+                let Some(()) = de.skip_delimited_value() else {
+                    break;
+                };
+            }
+        }
+    }
+
+    Some(MessageIdentity {
+        version,
+        msg_type,
+        sender_comp_id: sender_comp_id?,
+        target_comp_id: target_comp_id?,
+    })
+}
+
+fn standard_data_pair(len_tag: TagNum) -> Option<TagNum> {
+    match len_tag {
+        TAG_SECURE_DATA_LEN => Some(TAG_SECURE_DATA),
+        TAG_SIGNATURE_LENGTH => Some(TAG_SIGNATURE),
+        TAG_RAW_DATA_LENGTH => Some(TAG_RAW_DATA),
+        TAG_XML_DATA_LEN => Some(TAG_XML_DATA),
+        TAG_ENCODED_TEXT_LEN => Some(TAG_ENCODED_TEXT),
+        TAG_ENCRYPTED_PASSWORD_LEN => Some(TAG_ENCRYPTED_PASSWORD),
+        TAG_ENCRYPTED_NEW_PASSWORD_LEN => Some(TAG_ENCRYPTED_NEW_PASSWORD),
+        TAG_ENCODED_ATTACHMENT_LEN => Some(TAG_ENCODED_ATTACHMENT),
+        _ => None,
+    }
+}
+
+fn is_standard_data_tag(tag: TagNum) -> bool {
+    matches!(
+        tag,
+        TAG_SIGNATURE
+            | TAG_SECURE_DATA
+            | TAG_RAW_DATA
+            | TAG_XML_DATA
+            | TAG_ENCODED_TEXT
+            | TAG_ENCRYPTED_PASSWORD
+            | TAG_ENCRYPTED_NEW_PASSWORD
+            | TAG_ENCODED_ATTACHMENT
+    )
 }
