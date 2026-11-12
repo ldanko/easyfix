@@ -13,7 +13,7 @@ use easyfix_core::{
     base_messages::MsgTypeBase,
     basic_types::{MsgTypeField, NonZeroSeqNum, SeqNum},
     deserializer::raw_message,
-    message::{DeserializeError, HeaderAccess, MsgCat, SessionMessage},
+    message::{DeserializeError, HeaderAccess, SessionMessage},
     serializer::SerializeError,
 };
 use easyfix_test_messages::Message;
@@ -22,7 +22,7 @@ use crate::{
     application::{
         InputAction, InputError, SessionEnd, SessionHandler, Termination, ValidationError,
     },
-    engine::{FatalError, InputResult, PendingOutput, SendFailure, SessionEngine},
+    engine::{AdminStep, FatalError, InputResult, PendingOutput, SessionEngine},
     initiator::SessionStart,
     io::{ControlMsg, sender::Sender, time::TimerBackend},
     messages_storage::{InMemoryStorage, MessagesStorage},
@@ -272,9 +272,6 @@ impl EngineDriver<InMemoryStorage> {
     }
 }
 
-type CommitFn<S> =
-    fn(&mut SessionEngine<Message>, Box<Message>, &mut S) -> Result<(), SendFailure<Message>>;
-
 impl<S: MessagesStorage> EngineDriver<S> {
     /// Create an idle (pre-logon) driver backed by `storage`.
     pub(super) fn with_storage(settings: SessionSettings, storage: S) -> Self {
@@ -345,7 +342,7 @@ impl<S: MessagesStorage> EngineDriver<S> {
     }
 
     /// Send one application or user-supplied message through the full outbound
-    /// cycle (`fill_header -> on_*_msg_out -> commit_send -> wire flush`).
+    /// cycle (`prepare_user_send -> wire flush`).
     ///
     /// Does nothing if outbound application sends are currently disallowed.
     pub(super) fn step_send(&mut self, msg: Box<Message>) -> Vec<Message> {
@@ -375,7 +372,11 @@ impl<S: MessagesStorage> EngineDriver<S> {
         self.last_raw_wire.clear();
         if self.engine.session_settings().persist_messages && self.engine.allows_final_archive() {
             while let Some(msg) = self.staged_app.pop_front() {
-                if !self.prepare_user_send(msg, SessionEngine::store_for_resend) {
+                if !matches!(
+                    self.engine
+                        .archive_user_send(msg, &mut self.storage, &mut self.handler),
+                    Ok(true)
+                ) {
                     break;
                 }
             }
@@ -654,75 +655,55 @@ impl<S: MessagesStorage> EngineDriver<S> {
                         }
                     }
                 }
-                PendingOutput::Transient { len } => self.engine.scratch()[..len].to_vec(),
+                PendingOutput::Transient(range) => self.engine.transient_bytes(range).to_vec(),
             };
-            let (_, raw) = raw_message(&bytes).expect("engine emitted valid FIX frame");
-            let decoded =
-                Message::from_raw_message(raw).expect("engine emitted decodable FIX message");
-            self.last_raw_wire.push(bytes);
-            out.push(*decoded);
+            let mut rest = bytes.as_slice();
+            while !rest.is_empty() {
+                let (next, raw) = raw_message(rest).expect("engine emitted valid FIX frame");
+                let frame_len = rest.len() - next.len();
+                let decoded =
+                    Message::from_raw_message(raw).expect("engine emitted decodable FIX message");
+                self.last_raw_wire.push(rest[..frame_len].to_vec());
+                out.push(*decoded);
+                rest = next;
+            }
             wrote = true;
         }
+        self.engine.reset_transient_buffer();
         wrote
     }
 
     fn drain_and_flush_admin_output(&mut self, out: &mut Vec<Message>) -> bool {
         let mut wrote = self.flush_output(out);
-        while let Some(mut admin_msg) = self.engine.take_admin_output() {
-            match self.engine.fill_header(&mut admin_msg, &mut self.storage) {
-                Ok(true) => {}
-                Ok(false) | Err(_) => break,
-            }
-
-            self.handler.on_admin_msg_out(&mut admin_msg);
-            if !self.engine.session_settings().manages_admin_output
-                && let Err(failure) = self.engine.commit_send(admin_msg, &mut self.storage)
+        loop {
+            match self
+                .engine
+                .prepare_next_admin(&mut self.storage, &mut self.handler)
             {
-                match failure {
-                    SendFailure::Serialize(failure) => {
-                        self.handler.on_output_error(failure.msg, &failure.error);
-                        if self.engine.on_admin_serialize_error(failure.error) {
-                            return wrote;
-                        }
+                Ok(AdminStep::Empty | AdminStep::Stopped) | Err(_) => break,
+                Ok(AdminStep::SerializeFailed) => {}
+                Ok(AdminStep::Prepared) => {
+                    wrote |= self.flush_output(out);
+                    if self.engine.has_fatal_error() {
+                        return wrote;
                     }
-                    SendFailure::Fatal(_) => return wrote,
+                    self.engine.mark_admin_written();
                 }
             }
-            wrote |= self.flush_output(out);
-            if self.engine.has_fatal_error() {
-                return wrote;
-            }
-            self.engine.mark_admin_written();
         }
         wrote
     }
 
     fn prepare_and_flush_user_send(&mut self, msg: Box<Message>, out: &mut Vec<Message>) -> bool {
-        if !self.prepare_user_send(msg, SessionEngine::commit_send) {
+        if !matches!(
+            self.engine
+                .prepare_user_send(msg, &mut self.storage, &mut self.handler),
+            Ok(true)
+        ) {
             return false;
         }
         self.flush_output(out);
         !self.engine.has_fatal_error()
-    }
-
-    fn prepare_user_send(&mut self, mut msg: Box<Message>, commit_fn: CommitFn<S>) -> bool {
-        match self.engine.fill_header(&mut msg, &mut self.storage) {
-            Ok(true) => {}
-            Ok(false) | Err(_) => return false,
-        }
-        match msg.msg_cat() {
-            MsgCat::Admin => self.handler.on_admin_msg_out(&mut msg),
-            MsgCat::App => self.handler.on_app_msg_out(&mut msg),
-        }
-        if let Err(failure) = commit_fn(&mut self.engine, msg, &mut self.storage) {
-            match failure {
-                SendFailure::Serialize(failure) => {
-                    self.handler.on_output_error(failure.msg, &failure.error);
-                }
-                SendFailure::Fatal(_) => return false,
-            }
-        }
-        true
     }
 
     fn process_one_resend(&mut self) -> Result<bool, ()> {

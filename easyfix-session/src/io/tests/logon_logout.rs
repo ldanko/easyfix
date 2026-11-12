@@ -32,6 +32,7 @@ use crate::{
     application::{
         EndContext, InputAction, IoOperation, SessionEndReason, Termination, TimeoutKind,
     },
+    engine::AdminStep,
     initiator::SessionStart,
     io::{ControlMsg, InputStream, SessionOpening, run_session_loop},
     settings::SessionSettings,
@@ -563,7 +564,7 @@ async fn peer_logout_without_close_ends_with_the_remote_logout_timeout() {
 /// `admin_output`, flushed at the top of the loop - and the disconnect
 /// check sits between them. Without the terminating-iteration drain the
 /// Logout overtakes the staged message, which then goes to
-/// `store_for_resend` and waits for a `ResendRequest` that a disconnected
+/// `archive_user_send` and waits for a `ResendRequest` that a disconnected
 /// peer will never send.
 #[tokio::test(flavor = "local")]
 async fn app_message_staged_before_logout_reaches_peer_first() {
@@ -1015,9 +1016,14 @@ async fn immediate_disconnect_paths_do_not_drain_staged_app_sends(#[case] mode: 
             // The first timeout's TestRequest was already sent before the
             // grace deadline expired.
             assert_eq!(
-                SessionMessage::msg_type(&*harness.engine.take_admin_output().unwrap()),
-                MsgTypeBase::TestRequest
+                harness
+                    .engine
+                    .prepare_next_admin(&mut harness.storage, &mut harness.handler)
+                    .unwrap(),
+                AdminStep::Prepared
             );
+            assert!(harness.engine.take_pending().is_some());
+            harness.engine.mark_admin_written();
             harness.engine.on_input_timeout();
             assert_eq!(
                 harness.engine.session_end().map(|end| end.context),

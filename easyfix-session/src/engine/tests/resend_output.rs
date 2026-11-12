@@ -272,7 +272,7 @@ fn gap_fill_probe_rejects_too_small_max_message_size() {
 /// The probe's whole point is that it measures what the runtime path will
 /// emit, and `SendingTime` is the only part whose width the settings can
 /// move. A probe run at a narrower precision than the session would
-/// under-measure - which is exactly the case `write_gap_fill_to_scratch`
+/// under-measure - which is exactly the case `write_gap_fill_to_transient`
 /// treats as unreachable.
 #[test]
 fn gap_fill_probe_size_tracks_time_precision() {

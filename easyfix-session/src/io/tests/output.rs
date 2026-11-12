@@ -1,6 +1,12 @@
-use std::{assert_matches, io::ErrorKind, time::Duration};
+use std::{
+    assert_matches,
+    io::ErrorKind,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 
-use tokio::io;
+use tokio::io::{self, AsyncWrite};
 
 use super::wire::wire_bytes;
 use crate::{
@@ -46,10 +52,8 @@ async fn flush_stored_message() {
 async fn flush_transient_message() {
     let (mut engine, mut storage) = EngineBuilder::new().build();
 
-    // Write known bytes into scratch and push a Transient entry
     let data = b"8=FIXT.1.1\x019=5\x0135=0\x0110=000\x01";
-    engine.scratch_mut()[..data.len()].copy_from_slice(data);
-    engine.push_pending(PendingOutput::Transient { len: data.len() });
+    engine.push_transient_bytes(data);
 
     let (mut writer, reader) = io::duplex(8192);
 
@@ -61,6 +65,50 @@ async fn flush_transient_message() {
 
     let buf = wire_bytes(writer, reader).await;
     assert_eq!(buf, data);
+}
+
+#[tokio::test]
+async fn flush_coalesces_adjacent_transient_entries_and_preserves_interleaved_stored_order() {
+    struct RecordingWriter {
+        writes: Vec<Vec<u8>>,
+    }
+
+    impl AsyncWrite for RecordingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.writes.push(buf.to_vec());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let (mut engine, mut storage) = EngineBuilder::new().build();
+    let first = b"8=FIXT.1.1\x019=5\x0135=0\x0110=001\x01";
+    let second = b"8=FIXT.1.1\x019=5\x0135=0\x0110=002\x01";
+    let third = b"8=FIXT.1.1\x019=5\x0135=0\x0110=003\x01";
+
+    engine.push_transient_bytes(first);
+    engine.push_transient_bytes(second);
+    let stored = commit_heartbeat(&mut engine, &mut storage);
+    engine.push_transient_bytes(third);
+
+    let mut writer = RecordingWriter { writes: Vec::new() };
+    let result = flush_output(&mut writer, &mut storage, &mut engine).await;
+    assert!(result.expect("flush should succeed"));
+
+    let mut coalesced = first.to_vec();
+    coalesced.extend_from_slice(second);
+    assert_eq!(writer.writes, vec![coalesced, stored, third.to_vec()]);
 }
 
 #[tokio::test]

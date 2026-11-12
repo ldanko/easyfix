@@ -1,6 +1,11 @@
 //! Incoming gap recovery and outgoing retransmission.
 
-use std::{borrow::Cow, mem, ops::RangeInclusive, time::Instant};
+use std::{
+    borrow::Cow,
+    mem,
+    ops::{Range, RangeInclusive},
+    time::Instant,
+};
 
 use easyfix_core::{
     base_messages::{AdminBase, HeaderBase, MsgTypeBase, ResendRequestBase, SequenceResetBase},
@@ -16,7 +21,7 @@ use super::{
 use crate::{application::TimeoutKind, messages_storage::MessagesStorage, session_id::SessionId};
 
 /// Build the `SequenceReset`-GapFill message serialized by both the
-/// runtime scratch path and the registration-time size probe
+/// runtime transient path and the registration-time size probe
 /// ([`validate_gap_fill_fits`]).
 fn build_gap_fill<M: SessionMessage>(
     session_id: &SessionId,
@@ -58,11 +63,11 @@ fn build_gap_fill<M: SessionMessage>(
 /// (maximal at `SeqNum::MAX - 1` and `SeqNum::MAX`), the optional
 /// `PossDupFlag` (included), and
 /// `SendingTime`, whose width is fixed by `time_precision`. A successful
-/// probe therefore proves every gap-fill the engine can emit fits the
-/// scratch buffer, which is what lets `write_gap_fill_to_scratch` treat
-/// serialization failure as unreachable. Keep it a real serialization
-/// rather than a size calculation - that is what makes the other failure
-/// modes unreachable too.
+/// probe therefore proves every gap-fill the engine can emit fits a
+/// `max_message_size` serialization window, which is what lets
+/// `write_gap_fill_to_transient` treat serialization failure as unreachable.
+/// Keep it a real serialization rather than a size calculation - that is what
+/// makes the other failure modes unreachable too.
 ///
 /// That proof holds only while `time_precision` is the value the session
 /// will actually run with - pass it from the same `SessionSettings`. The
@@ -486,13 +491,13 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.gap_fill_range.is_some()
     }
 
-    /// Serialize a `SequenceReset`-GapFill into the scratch buffer.
-    fn write_gap_fill_to_scratch(
+    /// Serialize a `SequenceReset`-GapFill into the transient arena.
+    fn write_gap_fill_to_transient(
         &mut self,
         msg_seq_num: SeqNum,
         new_seq_no: SeqNum,
         poss_dup_flag: Option<bool>,
-    ) -> Result<usize, FatalError> {
+    ) -> Result<Range<usize>, FatalError> {
         let gap_fill = build_gap_fill::<M>(
             &self.session_id,
             msg_seq_num,
@@ -500,8 +505,7 @@ impl<M: SessionMessage> SessionEngine<M> {
             poss_dup_flag,
             self.session_settings.time_precision,
         );
-        self.scratch
-            .write(|buf| gap_fill.serialize(buf))
+        self.write_transient(|buf| gap_fill.serialize(buf))
             .map_err(|error| {
                 error!(
                     msg_seq_num,
@@ -512,9 +516,8 @@ impl<M: SessionMessage> SessionEngine<M> {
     }
 
     /// Flush any accumulated gap-fill range as a SequenceReset-GapFill
-    /// written to the scratch buffer and pushed as `PendingOutput::Transient`.
-    /// No-op if no gap is accumulating.
-    /// Flush pending scratch output before calling. Serialization failure is fatal.
+    /// written to the transient arena and pushed as `PendingOutput::Transient`.
+    /// No-op if no gap is accumulating. Serialization failure is fatal.
     pub(crate) fn flush_resend_gap(&mut self) -> Result<(), FatalError> {
         self.ensure_healthy()?;
         let Some((begin, end)) = self.gap_fill_range.take() else {
@@ -527,17 +530,17 @@ impl<M: SessionMessage> SessionEngine<M> {
         let new_seq_no = end + 1;
         debug!("Resending messages from {begin} to {end} as gap fill (NewSeqNo={new_seq_no})");
 
-        let len = self.write_gap_fill_to_scratch(begin, new_seq_no, Some(true))?;
-        self.output.push_back(PendingOutput::Transient { len });
+        let range = self.write_gap_fill_to_transient(begin, new_seq_no, Some(true))?;
+        self.output.push_back(PendingOutput::Transient(range));
         Ok(())
     }
 
     /// Resend one stored message. Deserializes the stored bytes, sets
-    /// PossDupFlag=Y and OrigSendingTime, re-serializes into scratch,
-    /// and pushes `PendingOutput::Transient`.
+    /// PossDupFlag=Y and OrigSendingTime, re-serializes into the transient
+    /// arena, and pushes `PendingOutput::Transient`.
     ///
-    /// Flush pending scratch output before calling. Decoding or serialization
-    /// failure is fatal. The stored bytes remain unchanged.
+    /// Decoding or serialization failure is fatal. The stored bytes remain
+    /// unchanged.
     pub(crate) fn process_resend_message(
         &mut self,
         seq_num: SeqNum,
@@ -551,9 +554,8 @@ impl<M: SessionMessage> SessionEngine<M> {
         msg.set_orig_sending_time(Some(msg.sending_time()));
         msg.set_sending_time(UtcTimestamp::now(self.session_settings.time_precision));
         msg.set_poss_dup_flag(Some(true));
-        let len = self
-            .scratch
-            .write(|buf| msg.serialize(buf))
+        let range = self
+            .write_transient(|buf| msg.serialize(buf))
             .map_err(|error| {
                 error!(
                     seq_num,
@@ -562,7 +564,7 @@ impl<M: SessionMessage> SessionEngine<M> {
                 );
                 self.fail_storage("replay_serialize", &error)
             })?;
-        self.output.push_back(PendingOutput::Transient { len });
+        self.output.push_back(PendingOutput::Transient(range));
         Ok(())
     }
 

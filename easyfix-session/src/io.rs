@@ -13,7 +13,7 @@ use std::{
 use easyfix_core::{
     basic_types::{FixStr, NonZeroSeqNum, SeqNum, SessionStatusField},
     deserializer::DeserializeErrorKind,
-    message::{DeserializeError, MsgCat, SessionMessage},
+    message::{DeserializeError, SessionMessage},
 };
 use futures_util::StreamExt;
 pub(crate) use input_stream::{FirstMessageEvent, InputEvent, InputStream};
@@ -27,7 +27,7 @@ use tracing::{Instrument, error, info, info_span, warn};
 
 use crate::{
     application::{InputError, IoOperation, SessionEndReason, SessionHandler, Termination},
-    engine::{FatalError, InputResult, PendingOutput, SendFailure, SessionEngine},
+    engine::{AdminStep, FatalError, InputResult, PendingOutput, SessionEngine},
     initiator::SessionStart,
     io::{
         sender::{Receiver, Sender},
@@ -130,7 +130,7 @@ where
                     return Err(engine.fail_storage("fetch for send", &err).into());
                 }
             },
-            PendingOutput::Transient { len } => &engine.scratch()[..*len],
+            PendingOutput::Transient(range) => engine.transient_bytes(range.clone()),
         };
         engine
             .timer_backend()
@@ -139,15 +139,14 @@ where
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP write timed out"))??;
         bytes_written = true;
     }
+    engine.reset_transient_buffer();
     Ok(bytes_written)
 }
 
-/// Flush pending output, then stamp and deliver each queued admin message.
-/// Calls `on_admin_msg_out` before each commit; with `manages_admin_output`,
-/// only stamping and the callback are performed for those messages.
+/// Flush pending output, then prepare and deliver each queued admin message.
 ///
 /// Returns whether any bytes were written. Stops on exhausted numbering,
-/// before the unstamped message reaches its callback, or on a fatal error.
+/// critical admin serialization failure, or a fatal error.
 async fn drain_and_flush_admin_output<M, W, S, H>(
     writer: &mut W,
     storage: &mut S,
@@ -161,66 +160,33 @@ where
     H: SessionHandler<M>,
 {
     let mut bytes_written = flush_output(writer, storage, engine).await?;
-    while let Some(mut admin_msg) = engine.take_admin_output() {
-        // Header first - the message span needs the assigned seq num.
-        if !engine.fill_header(&mut admin_msg, storage)? {
-            // Unnumbered, so it cannot go out and must not reach the callback
-            // or the commit - `commit_send` would find a zero seq num. It
-            // leaves no trace on the wire, so say so here.
-            error!(
-                msg_type = %admin_msg.msg_type(),
-                "Outgoing sequence numbers exhausted, dropping admin message and \
-                 everything queued behind it",
-            );
-            break;
-        }
-        let span = info_span!(
-            "msg",
-            dir = "out",
-            msg_type = %admin_msg.msg_type(),
-            seq_num = admin_msg.msg_seq_num(),
-        );
-        bytes_written |= async {
-            handler.on_admin_msg_out(&mut admin_msg);
-            if !engine.session_settings().manages_admin_output
-                && let Err(failure) = engine.commit_send(admin_msg, storage)
-            {
-                match failure {
-                    SendFailure::Serialize(failure) => {
-                        handler.on_output_error(failure.msg, &failure.error);
-                        if engine.on_admin_serialize_error(failure.error) {
-                            return Ok(false);
-                        }
-                    }
-                    SendFailure::Fatal(error) => return Err(OutputError::Fatal(error)),
-                }
+    loop {
+        match engine.prepare_next_admin(storage, handler)? {
+            AdminStep::Empty | AdminStep::Stopped => break,
+            AdminStep::SerializeFailed => {}
+            AdminStep::Prepared => {
+                bytes_written |= flush_output(writer, storage, engine).await?;
+                // Session Test Cases Scenario 12: wait for the reply after
+                // sending Logout, not while it is queued behind replay or a
+                // blocked write. Managed output is handed to the application
+                // by the callback.
+                engine.mark_admin_written();
             }
-            // Flush before the next commit can reuse the session buffer.
-            let written = flush_output(writer, storage, engine).await?;
-            // Session Test Cases Scenario 12: wait for the reply after sending
-            // Logout, not while it is queued behind replay or a blocked write.
-            // Managed output is handed to the application by the callback.
-            engine.mark_admin_written();
-            Ok(written)
         }
-        .instrument(span)
-        .await?;
     }
     Ok(bytes_written)
 }
 
-/// Commit and write the messages the application has already staged on
-/// `app_rx`, flushing each one before the next is committed. The counterpart
-/// of [`drain_and_flush_admin_output`] for application sends.
+/// Prepare and write the messages the application has already staged on
+/// `app_rx`, flushing each one in order. The counterpart of
+/// [`drain_and_flush_admin_output`] for application sends.
 ///
 /// Drains at most as many messages as are queued on entry. Stops on exhausted
 /// numbering or a fatal error.
 ///
 /// Returns `Ok(true)` if any bytes were written to TCP.
 //
-// Per-commit flushing keeps scratch output alive until its write completes.
-//
-// The entry-count bound is what keeps that flush affordable. `flush_output`
+// The entry-count bound keeps per-message awaits bounded: `flush_output`
 // awaits, and on the single-threaded runtime a producer task runs at that await
 // and can enqueue again, so an unbounded `while let Some(_) = try_recv()` would
 // let a busy producer extend the drain indefinitely and the session would never
@@ -239,13 +205,12 @@ where
     S: MessagesStorage,
     H: SessionHandler<M>,
 {
-    // Output from the previous iteration may still borrow the session buffer.
     let mut bytes_written = flush_output(writer, storage, engine).await?;
     for _ in 0..app_rx.len() {
         let Some(msg) = app_rx.try_recv() else {
             break;
         };
-        if !prepare_user_send(engine, handler, storage, msg, SessionEngine::commit_send)? {
+        if !engine.prepare_user_send(msg, storage, handler)? {
             error!(
                 dropped = app_rx.len() + 1,
                 "Outgoing sequence numbers exhausted, abandoning the staged send queue",
@@ -255,56 +220,6 @@ where
         bytes_written |= flush_output(writer, storage, engine).await?;
     }
     Ok(bytes_written)
-}
-
-/// The commit step of [`prepare_user_send`]: either
-/// [`SessionEngine::commit_send`] (normal path) or
-/// [`SessionEngine::store_for_resend`] (post-loop drain).
-type CommitFn<M, S> = fn(&mut SessionEngine<M>, Box<M>, &mut S) -> Result<(), SendFailure<M>>;
-
-/// Stamp a staged message, run its output callback, and call `commit_fn`.
-///
-/// Returns `Ok(false)` when numbering is exhausted, before the callback or
-/// commit. Reports recoverable serialization errors through the application.
-/// The caller must stop draining on `Ok(false)` or a fatal error.
-fn prepare_user_send<M, S, H>(
-    engine: &mut SessionEngine<M>,
-    handler: &mut H,
-    storage: &mut S,
-    mut msg: Box<M>,
-    commit_fn: CommitFn<M, S>,
-) -> Result<bool, FatalError>
-where
-    M: SessionMessage,
-    S: MessagesStorage,
-    H: SessionHandler<M>,
-{
-    // Header first - the message span needs the assigned seq num.
-    if !engine.fill_header(&mut msg, storage)? {
-        error!(
-            msg_type = %msg.msg_type(),
-            "Outgoing sequence numbers exhausted, dropping staged message",
-        );
-        return Ok(false);
-    }
-    let _span = info_span!(
-        "msg",
-        dir = "out",
-        msg_type = %msg.msg_type(),
-        seq_num = msg.msg_seq_num(),
-    )
-    .entered();
-    match msg.msg_cat() {
-        MsgCat::Admin => handler.on_admin_msg_out(&mut msg),
-        MsgCat::App => handler.on_app_msg_out(&mut msg),
-    }
-    if let Err(failure) = commit_fn(engine, msg, storage) {
-        match failure {
-            SendFailure::Serialize(failure) => handler.on_output_error(failure.msg, &failure.error),
-            SendFailure::Fatal(error) => return Err(error),
-        }
-    }
-    Ok(true)
 }
 
 /// Close the staging queue, archive unsent messages when history is enabled
@@ -324,13 +239,7 @@ fn finish_staged_sends<M, S, H>(
     let mut dropped = 0;
     if engine.session_settings().persist_messages && engine.allows_final_archive() {
         while let Some(msg) = app_rx.try_recv() {
-            match prepare_user_send(
-                engine,
-                handler,
-                storage,
-                msg,
-                SessionEngine::store_for_resend,
-            ) {
+            match engine.archive_user_send(msg, storage, handler) {
                 Ok(true) => {}
                 Ok(false) | Err(_) => {
                     dropped += 1;
@@ -496,11 +405,9 @@ where
                 if should_gap_fill {
                     engine.accumulate_resend_gap(seq_num);
                 } else if engine.has_accumulated_resend_gap() {
-                    // Flush the pending gap-fill this iteration and
-                    // defer the resend to the next call. Producing
-                    // both Transients here would alias the shared
-                    // scratch buffer - the second serialize would
-                    // overwrite the first before flush_output runs.
+                    // Flush the pending gap-fill before emitting the resend so
+                    // each step produces at most one wire frame for the batch
+                    // budget.
                     engine.flush_resend_gap()?;
                     advance = false;
                 } else {
@@ -782,7 +689,7 @@ async fn run_session_loop<M, R, W, S, H>(
         // breach, then the Logout that enacts it. The two travel different
         // queues (`app_rx` versus `admin_output`), and without this drain
         // `finalize_session` would route the staged message to
-        // `store_for_resend`, persisting it for a `ResendRequest` a
+        // `archive_user_send`, persisting it for a `ResendRequest` a
         // disconnected peer will never send.
         //
         // Every other closing path (immediate `Disconnect`, `HeartbeatTimeout`,
@@ -792,7 +699,7 @@ async fn run_session_loop<M, R, W, S, H>(
         // after a Logout, or on an immediate disconnect. The resend conditions
         // keep fresh, non-PossDup sends out of the middle of a replay we still
         // owe the peer (FIX Session Layer §4.8.5) - any backlog left undrained
-        // here is not lost; `finalize_session` routes it to `store_for_resend`.
+        // here is not lost; `finalize_session` routes it to `archive_user_send`.
         // The slow-consumer caps `break` straight out of the loop, so an
         // evicted consumer's backlog is not drained here either.
         //
@@ -826,14 +733,13 @@ async fn run_session_loop<M, R, W, S, H>(
         // --- Flush & admin drain ---
         //
         // Flush any output carried over from the previous iteration (e.g. an
-        // app send), then drain admin output committing and flushing each
-        // message before the next. Flushing per commit keeps at most one
-        // committed-but-unflushed message at a time, preserving scratch bytes.
-        // A too-high ResendRequest queues both the peer's retransmission and
-        // our request for its missing messages. Finish the retransmission
-        // before sending that request (FIX Session Layer Section 4.8.8).
-        // Already committed output must still be flushed before the resend
-        // path reuses the scratch buffer.
+        // app send), then drain admin output preparing and flushing each
+        // message in turn so Logout delivery marks the ACK budget at TCP write
+        // completion. A too-high ResendRequest queues both the peer's
+        // retransmission and our request for its missing messages. Finish the
+        // retransmission before sending that request (FIX Session Layer
+        // Section 4.8.8). Already committed output still flushes before replay
+        // begins.
         // The opening Logon was flushed before entering this loop, so its
         // acknowledgement still precedes any implicit replay via tag 789.
         let output = if active_resend.is_some() || engine.has_pending_resends() {
@@ -1192,9 +1098,7 @@ async fn run_session_loop<M, R, W, S, H>(
                     && !engine.has_pending_resends()
                     && engine.accepts_app_sends()) => {
                 if let Some(msg) = msg {
-                    if prepare_user_send(engine, handler, storage, msg, SessionEngine::commit_send)
-                        .is_err()
-                    {
+                    if engine.prepare_user_send(msg, storage, handler).is_err() {
                         break 'session;
                     }
                     processed_app_send = true;

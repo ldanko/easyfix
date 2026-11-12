@@ -28,8 +28,8 @@ use crate::{
     },
 };
 
-/// With history disabled every commit must be flushed before the next
-/// serialization reuses scratch.
+/// With history disabled a batch of admin messages still reaches the wire
+/// intact and in sequence order via the transient arena.
 #[tokio::test]
 async fn drain_and_flush_admin_preserves_batch_without_history() {
     let (mut engine, mut storage) = EngineBuilder::new()
@@ -79,8 +79,8 @@ async fn drain_and_flush_admin_preserves_batch_without_history() {
     );
 }
 
-/// A batch of staged application messages must also preserve scratch until
-/// each first transmission completes.
+/// A batch of staged application messages with history disabled also reaches
+/// the wire intact and in sequence order via the transient arena.
 #[tokio::test]
 async fn drain_and_flush_app_sends_preserves_batch_without_history() {
     let (mut engine, mut storage) = EngineBuilder::new()

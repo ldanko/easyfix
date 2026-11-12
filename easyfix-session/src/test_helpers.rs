@@ -34,7 +34,7 @@ use tokio::{
 
 use crate::{
     application::{InputAction, SessionContext, SessionEnd, SessionHandler},
-    engine::{InputResult, SessionEngine},
+    engine::{AdminStep, InputResult, SessionEngine},
     io::{sender::Sender, time::TimerBackend},
     messages_storage::{InMemoryStorage, MessagesStorage, StoreError},
     session_id::SessionId,
@@ -676,27 +676,49 @@ pub(crate) fn accept_input(
     }
 }
 
-/// Send a heartbeat, fill its header, commit it to `storage` at the current
+/// Send a heartbeat, prepare and commit it to `storage` at the current
 /// sender seq num, and return the serialized bytes so the test can compare
-/// them against what later appears on the wire. Generic over storage. Side effect:
-/// advances the sender seq num and writes to `storage`.
+/// them against what later appears on the wire. Generic over storage. Side
+/// effect: advances the sender seq num and writes to `storage`.
 #[track_caller]
 pub(crate) fn commit_heartbeat<S: MessagesStorage>(
     engine: &mut SessionEngine<Message>,
     storage: &mut S,
 ) -> Vec<u8> {
+    struct CaptureBytes {
+        bytes: Vec<u8>,
+        failed: bool,
+    }
+
+    impl SessionHandler<Message> for CaptureBytes {
+        fn on_output_error(&mut self, _: Box<Message>, _: &SerializeError) {
+            self.failed = true;
+        }
+
+        async fn on_session_ready(&mut self, _: &SessionId, _: Sender<Message>) {}
+
+        async fn on_session_end(&mut self, _: &SessionId, _: SessionEnd) {}
+
+        async fn on_app_msg_in(&mut self, _: Box<Message>) -> InputAction {
+            InputAction::Accept
+        }
+
+        fn on_admin_msg_out(&mut self, msg: &mut Message) {
+            self.bytes = serialize_message(msg);
+        }
+    }
+
     engine.send_heartbeat(None);
-    let mut msg = engine.take_admin_output().unwrap();
-    assert!(
-        engine
-            .fill_header(&mut msg, storage)
-            .expect("header succeeds")
-    );
-    let expected_bytes = serialize_message(&msg);
-    engine
-        .commit_send(msg, storage)
-        .expect("commit should succeed");
-    expected_bytes
+    let mut capture = CaptureBytes {
+        bytes: Vec::new(),
+        failed: false,
+    };
+    let step = engine
+        .prepare_next_admin(storage, &mut capture)
+        .expect("prepare_next_admin should succeed");
+    assert_eq!(step, AdminStep::Prepared);
+    assert!(!capture.failed, "commit_heartbeat serialization failed");
+    capture.bytes
 }
 
 /// Minimal no-op [`SessionHandler`] for tests that only need to satisfy the trait

@@ -6,7 +6,7 @@ use std::{
     fmt::Display,
     mem,
     num::NonZeroU64,
-    ops::RangeInclusive,
+    ops::{Range, RangeInclusive},
     time::Instant,
 };
 
@@ -34,15 +34,16 @@ mod logon;
 mod logout;
 mod output;
 mod recovery;
-mod scratch_buffer;
+mod transient_arena;
 mod validation;
 
 #[cfg(test)]
 mod tests;
 
 pub(crate) use logon::supports_seq_num_reset;
+pub(crate) use output::AdminStep;
 pub(crate) use recovery::validate_gap_fill_fits;
-use scratch_buffer::ScratchBuffer;
+use transient_arena::TransientArena;
 use validation::{ValidationFailure, ValidationResult, VerifyError};
 
 /// Remaining work after processing an accepted message or a validation refusal.
@@ -63,8 +64,9 @@ enum HandlerResult {
 pub(crate) enum PendingOutput {
     /// Message serialized into storage slot.
     Stored(NonZeroSeqNum),
-    /// Bytes in scratch: a resend, gap fill, or first send without history.
-    Transient { len: usize },
+    /// Byte range in the transient arena: a resend, gap fill, or first send
+    /// without history.
+    Transient(Range<usize>),
 }
 
 /// Result of processing an inbound message.
@@ -85,50 +87,10 @@ pub(crate) enum InputResult<M> {
     Error(DeserializeError),
 }
 
-/// Serialization failure - returned by commit methods.
-///
-/// The sequence number and `SendingTime` that [`SessionEngine::fill_header`]
-/// stamped on `msg` are cleared again (see [`SessionEngine::commit_send`]),
-/// so the message can be fixed and staged again without a duplicate number
-/// or a stale time. Whatever the producer set itself stays.
-#[derive(Debug)]
-pub(crate) struct SerializeFailure<M> {
-    pub msg: Box<M>,
-    pub error: SerializeError,
-}
-
 /// The session has latched an unrecoverable storage or replay failure.
 #[derive(Debug, Error)]
 #[error("fatal storage or replay failure")]
 pub(crate) struct FatalError;
-
-#[derive(Debug)]
-pub(crate) enum SendFailure<M> {
-    Serialize(SerializeFailure<M>),
-    Fatal(FatalError),
-}
-
-impl<M> From<FatalError> for SendFailure<M> {
-    fn from(error: FatalError) -> Self {
-        Self::Fatal(error)
-    }
-}
-
-/// What the last [`SessionEngine::fill_header`] stamped on its message, so a
-/// commit that fails can undo exactly that and nothing else.
-///
-/// `fill_header` and the commit it prepares are always paired in the same
-/// synchronous stretch, and `fill_header` overwrites this unconditionally, so
-/// the record a commit reads is always the one for its own message.
-#[derive(Default)]
-struct HeaderFill {
-    /// The sequence number allocated from the storage counter - `None` when
-    /// the producer numbered the message itself and the counter was not
-    /// touched.
-    seq_num: Option<NonZeroSeqNum>,
-    /// Whether `SendingTime(52)` was stamped (it was `MIN_UTC`).
-    sending_time: bool,
-}
 
 /// Logon-protocol lifecycle state.
 ///
@@ -171,8 +133,8 @@ enum PendingLocalReset {
     ProbeSatisfied,
 }
 
-/// Classification of the admin message most recently dequeued by
-/// [`SessionEngine::take_admin_output`], used to react to critical
+/// Classification of the admin message most recently prepared by
+/// [`SessionEngine::prepare_next_admin`], used to react to critical
 /// serialization failures and `Logout` delivery without `io` branching on
 /// message types.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -222,7 +184,7 @@ struct SessionState<M> {
     // An earlier cause may already be recorded. This latch independently
     // forbids further storage work and output.
     fatal_error: bool,
-    // A Logon failed to serialize and rolled back its sequence number; do not
+    // A Logon failed to serialize without consuming its sequence number; do not
     // send or archive app messages under the aborted sequence number.
     logon_serialize_failed: bool,
     // Set when an established session ends via a freshly staged application
@@ -254,9 +216,6 @@ struct SessionState<M> {
     /// Messages received out of sequence, held until the gap is filled.
     /// Keyed by MsgSeqNum for retrieval by sequence number.
     queue: BTreeMap<SeqNum, Box<M>>,
-    /// Header stamps of the message most recently passed through
-    /// [`SessionEngine::fill_header`], awaiting its commit.
-    last_fill: HeaderFill,
     /// When this session began, driving [`SessionEngine::logon_deadline`].
     //
     // The whole handshake is measured from here, the write of our own
@@ -285,7 +244,6 @@ impl<M> SessionState<M> {
             resend_range: None,
             inbound_recovery: None,
             queue: BTreeMap::new(),
-            last_fill: HeaderFill::default(),
             started_at,
         }
     }
@@ -313,9 +271,9 @@ pub(crate) struct SessionEngine<M> {
     pending_resends: VecDeque<RangeInclusive<SeqNum>>,
     /// Current accumulating gap-fill range (begin, end) for resend processing.
     gap_fill_range: Option<(SeqNum, SeqNum)>,
-    /// Scratch buffer for transient message serialization. Encapsulates
-    /// the shared-buffer aliasing invariant - see [`ScratchBuffer`].
-    scratch: ScratchBuffer,
+    /// Linear cursor arena for transient message serialization (resends,
+    /// gap fills, and sends without history).
+    transient: TransientArena,
 }
 
 impl<M: SessionMessage> SessionEngine<M> {
@@ -338,7 +296,7 @@ impl<M: SessionMessage> SessionEngine<M> {
             admin_output: VecDeque::new(),
             pending_resends: VecDeque::new(),
             gap_fill_range: None,
-            scratch: ScratchBuffer::new(max_message_size),
+            transient: TransientArena::new(max_message_size),
         }
     }
 
@@ -398,11 +356,11 @@ impl<M: SessionMessage> SessionEngine<M> {
         !self.has_fatal_error() && !self.state.logon_serialize_failed
     }
 
-    /// Handle a serialization failure of the most recently dequeued admin
+    /// Handle a serialization failure of the most recently prepared admin
     /// message. Returns `true` if the failure ended the connection (for
     /// critical admin messages: `Logon<A>`, `Logout<5>`, or the pending
     /// running-reset probe `TestRequest<1>`).
-    pub(crate) fn on_admin_serialize_error(&mut self, error: SerializeError) -> bool {
+    pub(super) fn on_admin_serialize_error(&mut self, error: SerializeError) -> bool {
         match mem::take(&mut self.state.in_flight_admin) {
             AdminOutputKind::Logon => {
                 self.state.logon_serialize_failed = true;

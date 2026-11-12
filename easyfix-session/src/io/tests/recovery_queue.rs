@@ -306,17 +306,13 @@ async fn reconnect_logon_ack_precedes_implicit_replay() {
     let mut settings = test_helpers::default_session_settings();
     settings.enable_next_expected_msg_seq_num = true;
     let mut harness = build_harness_with_settings(settings);
-    let mut order = test_helpers::new_order_single_with_empty_header();
+    let order = test_helpers::new_order_single_with_empty_header();
     assert!(
         harness
             .engine
-            .fill_header(&mut order, &mut harness.storage)
-            .unwrap()
+            .prepare_user_send(order, &mut harness.storage, &mut test_helpers::StubHandler)
+            .expect("store prior order")
     );
-    harness
-        .engine
-        .commit_send(order, &mut harness.storage)
-        .expect("store prior order");
     // Its live send belonged to the previous connection.
     harness
         .engine
@@ -610,7 +606,7 @@ async fn queue_drains_past_batch_size_before_blocking() {
 /// The queued-message drain is the one place that decides to disconnect
 /// mid-iteration, after the terminating block at the top of the loop has
 /// already passed. Unless it hands over to that block, the staged message
-/// is routed to `store_for_resend`, consuming a sequence number for a
+/// is routed to `archive_user_send`, consuming a sequence number for a
 /// message only a `ResendRequest` from the peer we just disconnected
 /// could ever deliver.
 #[tokio::test(flavor = "local")]

@@ -22,6 +22,7 @@ use super::{
 };
 use crate::{
     application::{EndContext, SessionEndReason, TimeoutKind},
+    engine::AdminStep,
     io::{ControlMsg, flush_output, process_one_resend},
     messages_storage::MessagesStorage,
     settings::SessionSettings,
@@ -246,12 +247,11 @@ async fn recovering_one_gap_requests_the_next_queued_gap_without_new_input() {
     assert!(trailing.is_empty());
 }
 
-/// `process_one_resend` must produce at most one [`PendingOutput::Transient`]
-/// per call so the shared `engine.scratch` buffer is drained before the
-/// next serialize overwrites it. Specifically: when the next seq_num is a
-/// real resend AND a gap-fill is currently accumulating, the function
-/// flushes the gap on this invocation and leaves the cursor on the resend's
-/// seq_num - the resend itself is processed on the following call.
+/// `process_one_resend` produces at most one wire frame per call for the batch
+/// budget: when the next seq_num is a real resend AND a gap-fill is currently
+/// accumulating, the function flushes the gap on this invocation and leaves the
+/// cursor on the resend's seq_num - the resend itself is processed on the
+/// following call.
 ///
 /// This test drives `process_one_resend` end-to-end across a 3..=4 range
 /// where seq 3 is admin (gap-filled) and seq 4 is app (resent), and asserts
@@ -267,18 +267,20 @@ async fn process_one_resend_defers_real_resend_with_pending_gap() {
 
     // seq 3 - admin Heartbeat (resend_as_gap_fill returns true).
     engine.send_heartbeat(None);
-    let mut hb = engine.take_admin_output().expect("heartbeat queued");
-    assert!(engine.fill_header(&mut hb, &mut storage).unwrap());
-    engine
-        .commit_send(hb, &mut storage)
-        .expect("commit succeeds");
+    assert_eq!(
+        engine
+            .prepare_next_admin(&mut storage, &mut handler)
+            .expect("admin prepare succeeds"),
+        AdminStep::Prepared
+    );
 
     // seq 4 - app NewOrderSingle (default should_gap_fill returns false).
-    let mut nos = test_helpers::new_order_single_with_empty_header();
-    assert!(engine.fill_header(&mut nos, &mut storage).unwrap());
-    engine
-        .commit_send(nos, &mut storage)
-        .expect("commit succeeds");
+    let nos = test_helpers::new_order_single_with_empty_header();
+    assert!(
+        engine
+            .prepare_user_send(nos, &mut storage, &mut handler)
+            .expect("user send succeeds")
+    );
 
     // Drop the Stored entries the commits pushed - they're outside the
     // scope of this test. The resend path operates on storage bytes,

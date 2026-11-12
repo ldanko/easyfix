@@ -298,12 +298,12 @@ fn serialize_failure_leaves_a_producer_numbered_message_alone() {
     );
 }
 
-/// Stamping `MAX - 1` exhausts the numbering. When that commit fails the
-/// release puts the counter back where it was - at `MAX - 1` - so the next
-/// message can still use the last number. The disconnect latched by the
-/// stamping stays: it is the first writer, and the session ends either way.
+/// A serialization failure at `MAX - 1` never commits the counter or latches
+/// `SeqNumExhausted`: `MAX - 1` stays available for a subsequent message, and
+/// only once that message succeeds does the counter reach `MAX` and end the
+/// session.
 #[test]
-fn serialize_failure_at_the_ceiling_restores_the_last_usable_number() {
+fn serialize_failure_at_the_ceiling_keeps_last_usable_number_available() {
     let mut driver = EngineDriver::logged_on(SessionSettings {
         max_message_size: const { nz_len(140) },
         ..Default::default()
@@ -323,6 +323,16 @@ fn serialize_failure_at_the_ceiling_restores_the_last_usable_number() {
         SeqNum::MAX - 1
     );
     assert_eq!(errors[0].msg.msg_seq_num(), 0);
+    assert_eq!(errors[0].msg.sending_time(), UtcTimestamp::MIN_UTC);
+    assert!(driver.session_end().is_none());
+
+    let out = driver.step_send(test_helpers::heartbeat_with_empty_header());
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].msg_seq_num(), SeqNum::MAX - 1);
+    assert_eq!(
+        driver.storage().next_sender_msg_seq_num().get(),
+        SeqNum::MAX
+    );
     assert_eq!(
         driver.session_end().map(|end| end.context),
         Some(EndContext::Closing(SessionEndReason::SeqNumExhausted))
@@ -375,7 +385,7 @@ fn on_user_send_allocates_sequential_seq_nums() {
 }
 
 #[rstest]
-fn sender_counter_failure_stops_before_serialization(
+fn sender_counter_failure_after_store_stops_before_output(
     #[values(FailureTiming::Before, FailureTiming::After)] timing: FailureTiming,
 ) {
     let mut storage = FailingStorage::new();
@@ -388,7 +398,11 @@ fn sender_counter_failure_stops_before_serialization(
         driver.session_end().map(|end| end.context),
         Some(EndContext::Closing(SessionEndReason::StorageError))
     );
-    assert_eq!(driver.storage().trace.borrow().serialized, 0);
+    assert_eq!(driver.storage().trace.borrow().serialized, 1);
+    assert_eq!(
+        driver.storage().trace.borrow().calls.last(),
+        Some(&StorageOp::SetSender)
+    );
 
     // Subsequent send must not touch failed storage.
     let out = driver.step_send(test_helpers::heartbeat_with_empty_header());
@@ -396,7 +410,7 @@ fn sender_counter_failure_stops_before_serialization(
 }
 
 #[rstest]
-fn backend_store_failure_never_rolls_back_numbering(
+fn backend_store_failure_leaves_sender_counter_unchanged(
     #[values(FailureTiming::Before, FailureTiming::After)] timing: FailureTiming,
     #[values(false, true)] archive_only: bool,
 ) {
@@ -412,7 +426,15 @@ fn backend_store_failure_never_rolls_back_numbering(
         assert!(out.is_empty());
     }
 
-    assert_eq!(driver.storage().sender.get(), 2);
+    assert_eq!(driver.storage().sender.get(), 1);
+    assert!(
+        !driver
+            .storage()
+            .trace
+            .borrow()
+            .calls
+            .contains(&StorageOp::SetSender)
+    );
     assert_eq!(
         driver.storage().trace.borrow().calls.last(),
         Some(&StorageOp::Store)
@@ -423,38 +445,8 @@ fn backend_store_failure_never_rolls_back_numbering(
     );
 }
 
-#[rstest]
-fn serialization_rollback_failure_is_fatal_with_or_without_history(
-    #[values(false, true)] persist_messages: bool,
-    #[values(FailureTiming::Before, FailureTiming::After)] timing: FailureTiming,
-) {
-    let mut storage = FailingStorage::new();
-    storage.max_message_size = 140;
-    // 1st SetSender reserves seq 1; 2nd SetSender is the rollback after serialization fails.
-    storage.fail_on(StorageOp::SetSender, 2, timing);
-    let mut driver = EngineDriver::logged_on_with_storage(
-        SessionSettings {
-            max_message_size: const { nz_len(140) },
-            persist_messages,
-            ..Default::default()
-        },
-        storage,
-    );
-
-    let out = driver.step_send(test_helpers::new_order_single_with_empty_header());
-    assert!(out.is_empty());
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::StorageError))
-    );
-    assert_eq!(
-        driver.storage().trace.borrow().calls.last(),
-        Some(&StorageOp::SetSender)
-    );
-}
-
 #[test]
-fn disabled_history_serializes_first_send_to_scratch_and_releases_failed_number() {
+fn disabled_history_serializes_first_send_to_transient_arena_without_advancing_on_error() {
     let mut storage = FailingStorage::new();
     storage.fail_on(StorageOp::Store, 1, FailureTiming::Before);
     let mut driver = EngineDriver::logged_on_with_storage(
@@ -473,6 +465,14 @@ fn disabled_history_serializes_first_send_to_scratch_and_releases_failed_number(
     assert_eq!(errors[0].msg.msg_seq_num(), 0);
     assert_eq!(errors[0].msg.sending_time(), UtcTimestamp::MIN_UTC);
     assert_eq!(driver.storage().sender.get(), 1);
+    assert!(
+        !driver
+            .storage()
+            .trace
+            .borrow()
+            .calls
+            .contains(&StorageOp::SetSender)
+    );
 
     let out = driver.step_send(test_helpers::heartbeat_with_empty_header());
     assert_eq!(out.len(), 1);

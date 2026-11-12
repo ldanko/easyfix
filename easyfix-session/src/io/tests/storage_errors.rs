@@ -92,7 +92,8 @@ async fn fatal_storage_failures_close_transport_sender_and_notify_once(
     assert_eq!(log.output_errors(), 0);
     assert_eq!(log.app_out().len(), if nth == 3 { 2 } else { 0 });
     if op == StorageOp::SetSender && nth == 1 {
-        assert!(log.admin_out().is_empty());
+        assert_eq!(log.admin_out().len(), 1);
+        assert!(bytes.is_empty());
     }
     assert!(
         !bytes.windows(6).any(|v| v == b"\x0135=4\x01"),
@@ -421,10 +422,13 @@ async fn gap_fill_policy_and_retransmission_preserve_original_record() {
     let (mut engine, _) = EngineBuilder::new().logged_on().build();
     let mut storage = FailingStorage::new();
     let mut original = test_helpers::new_order_single_with_empty_header();
-    original.set_sending_time(UtcTimestamp::unix_epoch(TimePrecision::Millis));
-    assert!(engine.fill_header(&mut original, &mut storage).unwrap());
-    let original_time = original.sending_time();
-    engine.commit_send(original, &mut storage).unwrap();
+    let original_time = UtcTimestamp::unix_epoch(TimePrecision::Millis);
+    original.set_sending_time(original_time);
+    assert!(
+        engine
+            .prepare_user_send(original, &mut storage, &mut test_helpers::StubHandler)
+            .unwrap()
+    );
     let original_bytes = storage.records[&nz_seq(1)].clone();
     let (mut writer, reader) = io::duplex(65536);
     flush_output(&mut writer, &mut storage, &mut engine)
