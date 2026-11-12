@@ -56,31 +56,28 @@ The session ignores a request if it is not established, is already resetting,
 or is ending. Application sending pauses when the session begins processing
 the request, rather than immediately when the method is called.
 
-Preparation requires a clean session with no active recovery, parked
-out-of-order messages, or unanswered keep-alive probes. When clean, it
-immediately sends a single `TestRequest` with its own `TestReqID(112)` and
-waits for the matching `Heartbeat`. This probe is sent even with `HeartBtInt=0`
-and always requires the matching ID, regardless of `verify_test_request_id` or
-the regular heartbeat probe limit. Ordinary in-sequence traffic arriving before
-the matching `Heartbeat` is still processed normally.
+While established, the session sends a single `TestRequest` barrier with its own
+`TestReqID(112)` and waits for the matching `Heartbeat` before resetting local
+storage. This probe is sent even with `HeartBtInt=0` and always requires the
+matching ID, regardless of `verify_test_request_id` or the regular heartbeat
+probe limit.
 
-If recovery or an unanswered keep-alive probe is active when the request is
-processed, or if a sequence gap, `ResendRequest`, or `SequenceReset` interrupts
-the probe, the session sends Logout and closes the connection with
-`SessionEndReason::ResetPreparationAborted` before resetting storage
-(`SessionEnd::reset_unconfirmed` is `false`). A peer's simultaneous reset
-`Logon(141=Y)` during the probe is also refused with Logout
-(`ValidationError::SimultaneousReset`, `SessionEndReason::InvalidLogonState`,
-with `SessionEnd::reset_unconfirmed` set to `false`). A local
-non-disconnecting `Logout` during the probe cancels preparation and performs an
+While awaiting that `Heartbeat`, the session stays established and handles
+ordinary traffic normally: in-flight sequence gaps, `ResendRequest` replays,
+`SequenceReset`, `Reject`, and decode errors heal against the intact pre-reset
+store. A peer's simultaneous reset `Logon(141=Y)` during the barrier is refused
+with Logout (`ValidationError::SeqNumResetNotAllowed`,
+`SessionEndReason::InvalidLogonState`, with `SessionEnd::reset_unconfirmed` set
+to `false`). A local `Logout` cancels the pending barrier and performs an
 ordinary logout in the previous numbering epoch.
 
-Once the matching `Heartbeat` arrives, the session resets its counters,
-discards resend history and sends the reset Logon. Application sends and
-regular keep-alive output remain held until acknowledgement. A local `Logout`
-issued while the reset remains unconfirmed sends the farewell Logout and
-closes the connection immediately with `SessionEnd::reset_unconfirmed` set to
-`true`. The heartbeat interval already in force is retained, including zero
+Once the matching `Heartbeat` arrives and any in-flight old-epoch replies,
+outbound resends, and inbound recovery have drained, the session resets its
+counters, discards resend history and sends the reset Logon. Application sends
+and regular keep-alive output remain held until acknowledgement. A local
+`Logout` issued while the reset remains unconfirmed sends the farewell Logout
+and closes the connection immediately with `SessionEnd::reset_unconfirmed` set
+to `true`. The heartbeat interval already in force is retained, including zero
 (Transport Section 5.1); a peer's reset Logon proposing a different interval is
 refused with Logout before resetting storage (Session Layer Sections 4.3.4 and
 4.3.5.1).
@@ -178,11 +175,10 @@ After the connection has fully ended, choose an agreed recovery method:
   session and register storage with agreed counters.
 
 Resetting only one side offline does not repair an unconfirmed exchange.
-Coordinate both sides before resuming (Session Layer Section 4.1; Session
-Test Cases Scenario 9). A `TimeoutKind::ResetPreparation` or
-`SessionEndReason::ResetPreparationAborted` needs no such recovery: the local
-reset did not happen. An application refusing a valid reset acknowledgement
-also does not make the peer's numbering unconfirmed.
+Coordinate both sides before resuming (Session Layer Section 4.1; Session Test
+Cases Scenario 9). A `TimeoutKind::ResetPreparation` needs no such recovery: the
+local reset did not happen. An application refusing a valid reset
+acknowledgement also does not make the peer's numbering unconfirmed.
 
 ## Storage failures
 

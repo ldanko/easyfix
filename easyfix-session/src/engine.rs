@@ -4,6 +4,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, HashSet, VecDeque},
     fmt::Display,
+    mem,
     num::NonZeroU64,
     ops::RangeInclusive,
     time::Instant,
@@ -142,9 +143,6 @@ enum LogonState {
     LogonSent,
     /// Both directions logged on. Normal traffic flows.
     Established,
-    /// A single running-reset probe is outstanding; application sends are held.
-    /// Recovery interrupts preparation and closes the connection.
-    ResetProbe,
     /// Our reset Logon is outstanding; only its ACK or a refusal is accepted
     /// while the reset remains unconfirmed. Uses the separate Logon-response
     /// budget; application sends and normal keep-alive output stay held.
@@ -158,6 +156,32 @@ enum LogonState {
     /// to expire). Terminal for the protocol: the IO loop stops feeding input
     /// here, so no handler runs in this state. `sent_at` drives the deadline.
     LogoutAcknowledged { sent_at: Instant },
+}
+
+/// Progress of a locally requested running-session reset while still in
+/// [`LogonState::Established`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingLocalReset {
+    /// Our `TestRequest(RESET-n)` barrier is outstanding; waiting for the
+    /// peer's matching `Heartbeat`.
+    AwaitingProbe(FixString),
+    /// The matching `Heartbeat` arrived; waiting for any old-epoch output,
+    /// outbound resend, or inbound recovery to drain before resetting storage
+    /// and sending `Logon(141=Y, 34=1)`.
+    ProbeSatisfied,
+}
+
+/// Classification of the admin message most recently dequeued by
+/// [`SessionEngine::take_admin_output`], used to react to critical
+/// serialization failures and `Logout` delivery without `io` branching on
+/// message types.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AdminOutputKind {
+    #[default]
+    Other,
+    Logon,
+    Logout,
+    ResetProbe,
 }
 
 /// Phase of a locally requested running reset, for the IO time budgets.
@@ -183,10 +207,12 @@ struct SessionState<M> {
     /// A locally initiated reset has not yet been confirmed by the peer.
     /// Cleared only by validation of a fresh, correctly formed reset ACK.
     local_reset_unconfirmed: bool,
-    reset_probe_id: Option<FixString>,
+    pending_local_reset: Option<PendingLocalReset>,
     // Never reset with the FIX counters: a late Heartbeat must not match a
     // later probe, even when the clock has not advanced.
     reset_probe_count: u64,
+    /// Kind of the admin message currently being prepared/flushed.
+    in_flight_admin: AdminOutputKind,
     /// `Some` once the session has decided to end the connection, carrying
     /// why. Read by the IO loop via [`SessionEngine::should_disconnect`];
     /// the TCP socket isn't actually closed until the loop breaks and the
@@ -246,8 +272,9 @@ impl<M> SessionState<M> {
             logon_state: LogonState::Idle,
             opening_complete: false,
             local_reset_unconfirmed: false,
-            reset_probe_id: None,
+            pending_local_reset: None,
             reset_probe_count: 0,
+            in_flight_admin: AdminOutputKind::Other,
             disconnect: None,
             fatal_error: false,
             logon_serialize_failed: false,
@@ -330,10 +357,7 @@ impl<M: SessionMessage> SessionEngine<M> {
     pub(crate) fn is_logged_on(&self) -> bool {
         matches!(
             self.state.logon_state,
-            LogonState::Established
-                | LogonState::ResetProbe
-                | LogonState::ResetSent
-                | LogonState::LogoutSent { .. }
+            LogonState::Established | LogonState::ResetSent | LogonState::LogoutSent { .. }
         )
     }
 
@@ -346,6 +370,7 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// `Logout<5>`.
     pub(crate) fn accepts_app_sends(&self) -> bool {
         !self.state.logon_serialize_failed
+            && self.state.pending_local_reset.is_none()
             && match self.state.logon_state {
                 LogonState::Established => true,
                 LogonState::LogoutSent { .. } => self.session_settings.manages_admin_output,
@@ -362,6 +387,7 @@ impl<M: SessionMessage> SessionEngine<M> {
     pub(crate) fn drains_app_sends_before_disconnect(&self) -> bool {
         self.state.drain_app_before_logout
             && matches!(self.state.logon_state, LogonState::Established)
+            && self.state.pending_local_reset.is_none()
             && !self.state.logon_serialize_failed
             && !self.has_fatal_error()
     }
@@ -372,93 +398,62 @@ impl<M: SessionMessage> SessionEngine<M> {
         !self.has_fatal_error() && !self.state.logon_serialize_failed
     }
 
-    /// Record a `Logon<A>` serialization failure and prevent any queued admin
-    /// or application message from being stamped under the aborted sequence
-    /// number.
-    pub(crate) fn end_logon_serialize_error(&mut self, error: SerializeError) {
-        self.state.logon_serialize_failed = true;
-        self.admin_output.clear();
-        self.end_transport(Termination::SerializeError(error));
+    /// Handle a serialization failure of the most recently dequeued admin
+    /// message. Returns `true` if the failure ended the connection (for
+    /// critical admin messages: `Logon<A>`, `Logout<5>`, or the pending
+    /// running-reset probe `TestRequest<1>`).
+    pub(crate) fn on_admin_serialize_error(&mut self, error: SerializeError) -> bool {
+        match mem::take(&mut self.state.in_flight_admin) {
+            AdminOutputKind::Logon => {
+                self.state.logon_serialize_failed = true;
+                self.admin_output.clear();
+                self.end_transport(Termination::SerializeError(error));
+                true
+            }
+            AdminOutputKind::Logout => {
+                self.admin_output.clear();
+                self.end_transport(Termination::SerializeError(error));
+                true
+            }
+            AdminOutputKind::ResetProbe => {
+                self.state.pending_local_reset = None;
+                self.admin_output.clear();
+                self.end_transport(Termination::SerializeError(error));
+                true
+            }
+            AdminOutputKind::Other => false,
+        }
     }
 
-    /// Record a `Logout<5>` serialization failure and stop outbound admin
-    /// traffic immediately without draining staged application sends, while
-    /// leaving final archiving available.
-    pub(crate) fn end_logout_serialize_error(&mut self, error: SerializeError) {
-        self.admin_output.clear();
-        self.end_transport(Termination::SerializeError(error));
-    }
-
-    /// Whether `msg` is the active running-reset probe `TestRequest<1>`.
-    pub(crate) fn is_reset_probe(&self, msg: &M) -> bool {
-        self.state.logon_state == LogonState::ResetProbe
-            && matches!(
-                msg.try_as_admin(),
-                Some(AdminBase::TestRequest(tr))
-                    if self.state.reset_probe_id.as_deref() == Some(tr.test_req_id.as_ref())
-            )
-    }
-
-    /// Record a reset-probe `TestRequest<1>` serialization failure and end the
-    /// connection immediately so preparation cannot stall waiting for a reply
-    /// to an unsent probe.
-    pub(crate) fn end_reset_probe_serialize_error(&mut self, error: SerializeError) {
-        self.state.reset_probe_id = None;
-        self.admin_output.clear();
-        self.end_transport(Termination::SerializeError(error));
+    /// Mark the most recently dequeued admin message as delivered to the
+    /// transport (or handed to the application under `manages_admin_output`).
+    pub(crate) fn mark_admin_written(&mut self) {
+        if mem::take(&mut self.state.in_flight_admin) == AdminOutputKind::Logout {
+            self.mark_logout_written();
+        }
     }
 
     pub(crate) fn reset_phase(&self) -> Option<ResetPhase> {
-        match self.state.logon_state {
-            LogonState::ResetProbe => Some(ResetPhase::Probe),
-            LogonState::ResetSent => Some(ResetPhase::Sent),
-            _ => None,
+        if self.state.logon_state == LogonState::ResetSent {
+            Some(ResetPhase::Sent)
+        } else if self.state.pending_local_reset.is_some() {
+            Some(ResetPhase::Probe)
+        } else {
+            None
         }
     }
 
-    /// Whether recovery and keep-alive probes are clear for starting an
-    /// in-session reset immediately.
-    fn is_clean_for_reset<S: MessagesStorage>(
-        &self,
-        active_resend_none: bool,
-        storage: &S,
-    ) -> bool {
-        active_resend_none
-            && !self.has_pending_resends()
-            && !self.has_accumulated_resend_gap()
-            && self.inbound_recovery_finished(storage)
-            && self.state.queue.is_empty()
-            && self.state.grace_period_test_req_ids.is_empty()
-    }
-
-    /// Abort running-session reset preparation before local numbering changes.
-    pub(super) fn abort_reset_preparation(&mut self, text: &'static FixStr) {
-        warn!("{text}");
-        self.state.reset_probe_id = None;
-        self.push_logout(None, Some(Cow::Borrowed(text)));
-        self.begin_disconnect(SessionEndReason::ResetPreparationAborted);
-    }
-
-    /// Start a running-session reset with a single `TestRequest` probe if the
-    /// session is established and clean. Aborts the connection when established
-    /// but recovery or a keep-alive probe is active; ignores requests outside
-    /// established state.
-    pub(crate) fn request_running_session_reset<S: MessagesStorage>(
-        &mut self,
-        active_resend_none: bool,
-        storage: &S,
-    ) {
+    /// Start a running-session reset barrier with a `TestRequest` probe while
+    /// remaining in `Established` (FIX Session Layer §4.4.2). Ignores requests
+    /// outside established state, while disconnecting, or while a local reset
+    /// barrier is already pending.
+    pub(crate) fn request_running_session_reset(&mut self) {
         if self.state.logon_state != LogonState::Established
             || !self.state.opening_complete
             || self.should_disconnect()
+            || self.state.pending_local_reset.is_some()
         {
-            warn!("running reset requested outside established state, ignoring");
-            return;
-        }
-        if !self.is_clean_for_reset(active_resend_none, storage) {
-            self.abort_reset_preparation(fix_str!(
-                "Cannot reset sequence numbers during active recovery or keep-alive probe"
-            ));
+            warn!("running reset requested outside established state or already pending, ignoring");
             return;
         }
         let Some(count) = self.state.reset_probe_count.checked_add(1) else {
@@ -468,9 +463,8 @@ impl<M: SessionMessage> SessionEngine<M> {
         };
         self.state.reset_probe_count = count;
         let id = FixString::from_ascii_lossy(format!("RESET-{count}").into_bytes());
-        self.state.reset_probe_id = Some(id.clone());
+        self.state.pending_local_reset = Some(PendingLocalReset::AwaitingProbe(id.clone()));
         self.send_test_request(Cow::Owned(id));
-        self.state.logon_state = LogonState::ResetProbe;
     }
 
     /// Whether the session has recorded an ending decision or transport loss.
@@ -497,15 +491,28 @@ impl<M: SessionMessage> SessionEngine<M> {
             LogonState::Idle | LogonState::LogonSent => EndContext::Logon,
             LogonState::Established if self.state.opening_complete => EndContext::Established,
             LogonState::Established => EndContext::Logon,
-            LogonState::ResetProbe => EndContext::ResetPreparation,
             LogonState::ResetSent => EndContext::Reset,
             LogonState::LogoutSent { .. } => EndContext::LocalLogout,
             LogonState::LogoutAcknowledged { .. } => EndContext::RemoteLogout,
         }
     }
 
+    /// Cancel any pending running-session reset barrier and drop its unsent
+    /// probe `TestRequest<1>` from `admin_output`, if still queued.
+    pub(super) fn cancel_pending_local_reset(&mut self) {
+        if let Some(PendingLocalReset::AwaitingProbe(id)) = self.state.pending_local_reset.take() {
+            self.admin_output.retain(|msg| {
+                !matches!(
+                    msg.try_as_admin(),
+                    Some(AdminBase::TestRequest(tr)) if tr.test_req_id.as_ref() == &*id
+                )
+            });
+        }
+    }
+
     fn record_end(&mut self, context: EndContext, termination: Termination) {
         if self.state.disconnect.is_none() {
+            self.cancel_pending_local_reset();
             self.state.disconnect = Some(SessionEnd {
                 context,
                 termination,
@@ -637,14 +644,7 @@ impl<M: SessionMessage> SessionEngine<M> {
     pub(crate) fn on_reset_timeout(&mut self) {
         let (kind, text) = match self.reset_phase() {
             Some(ResetPhase::Probe) => {
-                if let Some(id) = self.state.reset_probe_id.take() {
-                    self.admin_output.retain(|msg| {
-                        !matches!(
-                            msg.try_as_admin(),
-                            Some(AdminBase::TestRequest(tr)) if tr.test_req_id.as_ref() == &*id
-                        )
-                    });
-                }
+                self.cancel_pending_local_reset();
                 (
                     TimeoutKind::ResetPreparation,
                     fix_str!(
@@ -663,16 +663,18 @@ impl<M: SessionMessage> SessionEngine<M> {
     }
 
     /// Stage a farewell Logout and disconnect immediately. When called from
-    /// `Established` before any Logout has been staged, allow the terminating
-    /// iteration to flush application messages already staged ahead of that
-    /// Logout.
+    /// `Established` (with no pending reset barrier) before any Logout has
+    /// been staged, allow the terminating iteration to flush application
+    /// messages already staged ahead of that Logout.
     pub(super) fn disconnect_with_logout(
         &mut self,
         session_status: Option<SessionStatusField>,
         text: Option<Cow<'static, FixStr>>,
     ) {
-        let was_established =
-            !self.state.logon_serialize_failed && self.state.logon_state == LogonState::Established;
+        let was_established = !self.state.logon_serialize_failed
+            && self.state.logon_state == LogonState::Established
+            && self.state.pending_local_reset.is_none();
+        self.cancel_pending_local_reset();
         let staged_logout = self.push_logout(session_status, text);
         if was_established && staged_logout {
             self.state.drain_app_before_logout = true;

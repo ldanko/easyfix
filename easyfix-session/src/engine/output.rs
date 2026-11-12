@@ -9,7 +9,10 @@ use easyfix_core::{
 };
 use tracing::{error, warn};
 
-use super::{FatalError, HeaderFill, PendingOutput, SendFailure, SerializeFailure, SessionEngine};
+use super::{
+    AdminOutputKind, FatalError, HeaderFill, PendingLocalReset, PendingOutput, SendFailure,
+    SerializeFailure, SessionEngine,
+};
 use crate::{
     application::SessionEndReason,
     messages_storage::{MessagesStorage, StoreError},
@@ -88,7 +91,21 @@ impl<M: SessionMessage> SessionEngine<M> {
     }
 
     pub(crate) fn take_admin_output(&mut self) -> Option<Box<M>> {
-        self.admin_output.pop_front()
+        let msg = self.admin_output.pop_front()?;
+        self.state.in_flight_admin = match msg.try_as_admin() {
+            Some(AdminBase::Logon(_)) => AdminOutputKind::Logon,
+            Some(AdminBase::Logout(_)) => AdminOutputKind::Logout,
+            Some(AdminBase::TestRequest(tr))
+                if matches!(
+                    &self.state.pending_local_reset,
+                    Some(PendingLocalReset::AwaitingProbe(id)) if tr.test_req_id.as_ref() == &**id
+                ) =>
+            {
+                AdminOutputKind::ResetProbe
+            }
+            _ => AdminOutputKind::Other,
+        };
+        Some(msg)
     }
 
     pub(crate) fn has_admin_output(&self) -> bool {

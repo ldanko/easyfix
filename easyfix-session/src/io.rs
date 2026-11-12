@@ -11,7 +11,6 @@ use std::{
 };
 
 use easyfix_core::{
-    base_messages::MsgTypeBase,
     basic_types::{FixStr, NonZeroSeqNum, SeqNum, SessionStatusField},
     deserializer::DeserializeErrorKind,
     message::{DeserializeError, MsgCat, SessionMessage},
@@ -175,9 +174,6 @@ where
             );
             break;
         }
-        let is_logout = admin_msg.msg_type() == MsgTypeBase::Logout;
-        let is_logon = admin_msg.msg_type() == MsgTypeBase::Logon;
-        let is_reset_probe = engine.is_reset_probe(&admin_msg);
         let span = info_span!(
             "msg",
             dir = "out",
@@ -192,24 +188,7 @@ where
                 match failure {
                     SendFailure::Serialize(failure) => {
                         handler.on_output_error(failure.msg, &failure.error);
-                        if is_logon {
-                            // An unsent Logon rolled back its sequence number;
-                            // stop immediately and prevent stamping or
-                            // archiving app messages under the aborted number.
-                            engine.end_logon_serialize_error(failure.error);
-                            return Ok(false);
-                        }
-                        if is_logout {
-                            // No reply can arrive for an unsent Logout, and
-                            // its unarmed ACK timer cannot end the session.
-                            engine.end_logout_serialize_error(failure.error);
-                            return Ok(false);
-                        }
-                        if is_reset_probe {
-                            // No Heartbeat can answer an unsent reset probe, so
-                            // waiting for `running_session_reset_timeout` would
-                            // stall preparation.
-                            engine.end_reset_probe_serialize_error(failure.error);
+                        if engine.on_admin_serialize_error(failure.error) {
                             return Ok(false);
                         }
                     }
@@ -221,9 +200,7 @@ where
             // Session Test Cases Scenario 12: wait for the reply after sending
             // Logout, not while it is queued behind replay or a blocked write.
             // Managed output is handed to the application by the callback.
-            if is_logout {
-                engine.mark_logout_written();
-            }
+            engine.mark_admin_written();
             Ok(written)
         }
         .instrument(span)
@@ -731,15 +708,10 @@ async fn await_peer_close<M, R>(
     }
 }
 
-fn dispatch_control<M: SessionMessage, S: MessagesStorage>(
-    msg: ControlMsg,
-    active_resend_none: bool,
-    engine: &mut SessionEngine<M>,
-    storage: &S,
-) {
+fn dispatch_control<M: SessionMessage>(msg: ControlMsg, engine: &mut SessionEngine<M>) {
     match msg {
         ControlMsg::ResetRunningSession => {
-            engine.request_running_session_reset(active_resend_none, storage);
+            engine.request_running_session_reset();
         }
         ControlMsg::Logout {
             session_status,
@@ -814,7 +786,7 @@ async fn run_session_loop<M, R, W, S, H>(
         // disconnected peer will never send.
         //
         // Every other closing path (immediate `Disconnect`, `HeartbeatTimeout`,
-        // `ResetPreparationAborted`, `Logout` ACK per Scenario 13(a), `Logout`
+        // `Timeout(ResetPreparation)`, `Logout` ACK per Scenario 13(a), `Logout`
         // `SerializeError`, pre-Logon closure, or any `LogoutSent` exit) skips
         // this drain so nothing goes out ahead of an unacknowledged handshake,
         // after a Logout, or on an immediate disconnect. The resend conditions
@@ -1016,6 +988,12 @@ async fn run_session_loop<M, R, W, S, H>(
             {
                 break 'session;
             }
+            if engine
+                .maybe_complete_pending_reset(active_resend.is_none(), storage)
+                .is_err()
+            {
+                break 'session;
+            }
             if check_session_timeouts(&mut timers, engine) {
                 continue 'session;
             }
@@ -1033,19 +1011,27 @@ async fn run_session_loop<M, R, W, S, H>(
             continue 'session;
         }
 
-        timers.sync(engine);
-
         // Pick up next resend range from engine's queue
         if active_resend.is_none() {
             active_resend = engine.take_pending_resend();
         }
+        match engine.maybe_complete_pending_reset(active_resend.is_none(), storage) {
+            Ok(true) => {
+                check_session_timeouts(&mut timers, engine);
+                continue 'session;
+            }
+            Ok(false) => {}
+            Err(_) => break 'session,
+        }
+
+        timers.sync(engine);
         if check_session_timeouts(&mut timers, engine) {
             continue 'session;
         }
 
         // --- Control check (non-blocking, highest priority) ---
         if let Ok(msg) = control_rx.try_recv() {
-            dispatch_control(msg, active_resend.is_none(), engine, storage);
+            dispatch_control(msg, engine);
             check_session_timeouts(&mut timers, engine);
             continue;
         }
@@ -1125,6 +1111,12 @@ async fn run_session_loop<M, R, W, S, H>(
                         if dispatch_input_result(result, engine, storage, handler).await.is_err() {
                             break 'session;
                         }
+                        if engine
+                            .maybe_complete_pending_reset(active_resend.is_none(), storage)
+                            .is_err()
+                        {
+                            break 'session;
+                        }
                         check_session_timeouts(&mut timers, engine);
                     }
                     Some(InputEvent::DeserializeError(error)) => {
@@ -1136,6 +1128,12 @@ async fn run_session_loop<M, R, W, S, H>(
                             Err(_) => break 'session,
                         };
                         if dispatch_input_result(result, engine, storage, handler).await.is_err() {
+                            break 'session;
+                        }
+                        if engine
+                            .maybe_complete_pending_reset(active_resend.is_none(), storage)
+                            .is_err()
+                        {
                             break 'session;
                         }
                         check_session_timeouts(&mut timers, engine);
@@ -1204,7 +1202,7 @@ async fn run_session_loop<M, R, W, S, H>(
             }
 
             Some(msg) = control_rx.recv() => {
-                dispatch_control(msg, active_resend.is_none(), engine, storage);
+                dispatch_control(msg, engine);
                 check_session_timeouts(&mut timers, engine);
             }
         }

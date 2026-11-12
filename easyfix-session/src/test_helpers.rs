@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     error::Error as StdError,
     future, io,
-    num::{NonZeroU16, NonZeroU64},
+    num::NonZeroU16,
     pin::Pin,
     rc::Rc,
     task::{Context, Poll},
@@ -276,7 +276,6 @@ pub(crate) struct EngineBuilder {
     session_settings: SessionSettings,
     timer_backend: TimerBackend,
     logged_on: bool,
-    heartbeat_interval_in_force: Option<Option<NonZeroU64>>,
 }
 
 impl EngineBuilder {
@@ -286,7 +285,6 @@ impl EngineBuilder {
             session_settings: default_session_settings(),
             timer_backend: TimerBackend::Tokio,
             logged_on: false,
-            heartbeat_interval_in_force: None,
         }
     }
 
@@ -305,34 +303,9 @@ impl EngineBuilder {
         self
     }
 
-    pub fn heartbeat_interval_in_force(mut self, interval: Option<NonZeroU64>) -> Self {
-        self.heartbeat_interval_in_force = Some(interval);
-        self
-    }
-
-    pub fn accept_reset_on_connect(mut self, accept: bool) -> Self {
-        self.session_settings.accept_reset_on_connect = accept;
-        self
-    }
-
-    pub fn accept_reset_in_session(mut self, accept: bool) -> Self {
-        self.session_settings.accept_reset_in_session = accept;
-        self
-    }
-
     pub fn auto_disconnect_after_no_logon_response(mut self, budget: Duration) -> Self {
         self.session_settings
             .auto_disconnect_after_no_logon_response = budget;
-        self
-    }
-
-    pub fn verify_test_request_id(mut self, verify: bool) -> Self {
-        self.session_settings.verify_test_request_id = verify;
-        self
-    }
-
-    pub fn enable_next_expected_msg_seq_num(mut self) -> Self {
-        self.session_settings.enable_next_expected_msg_seq_num = true;
         self
     }
 
@@ -357,9 +330,6 @@ impl EngineBuilder {
             SessionEngine::new(self.session_id, self.session_settings, self.timer_backend);
         if self.logged_on {
             engine.set_logged_on();
-        }
-        if let Some(interval) = self.heartbeat_interval_in_force {
-            engine.set_heartbeat_interval_in_force(interval);
         }
         engine
     }
@@ -666,19 +636,6 @@ pub(crate) fn timestamp_offset_secs(secs: i64) -> UtcTimestamp {
 // extraction guards (drain-or-panic); every test asserts its actual verdict at
 // the call site.
 // ---------------------------------------------------------------------------
-
-/// Drain exactly one admin message from the engine's admin output queue.
-#[track_caller]
-pub(crate) fn take_admin(engine: &mut SessionEngine<Message>) -> Box<Message> {
-    engine
-        .take_admin_output()
-        .expect("expected admin message in output")
-}
-
-/// Drain and discard the engine's entire admin output queue.
-pub(crate) fn drain_all_admin(engine: &mut SessionEngine<Message>) {
-    while engine.take_admin_output().is_some() {}
-}
 
 /// Unwrap the `AdminBase` view of a message. The `expect` is a structural
 /// guard (the message under test is known-admin); the *which-admin* verdict

@@ -9,9 +9,11 @@ use easyfix_core::{
     fix_str,
     message::SessionMessage,
 };
-use tracing::{error, warn};
+use tracing::warn;
 
-use super::{FatalError, HandlerResult, LogonState, SessionEngine, ValidationResult};
+use super::{
+    FatalError, HandlerResult, LogonState, PendingLocalReset, SessionEngine, ValidationResult,
+};
 use crate::{application::SessionEndReason, messages_storage::MessagesStorage};
 
 impl<M: SessionMessage> SessionEngine<M> {
@@ -20,14 +22,14 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.reset_phase().is_some()
     }
 
-    /// Hold all regular keep-alive output after our reset Logon.
+    /// Hold all regular keep-alive output after our reset Logon, and once the
+    /// reset probe is satisfied while waiting for old-epoch work to drain.
     fn keep_alive_silent(&self) -> bool {
         self.state.logon_state == LogonState::ResetSent
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_heartbeat_interval_in_force(&mut self, interval: Option<NonZeroU64>) {
-        self.state.heartbeat_interval = interval;
+            || matches!(
+                self.state.pending_local_reset,
+                Some(PendingLocalReset::ProbeSatisfied)
+            )
     }
 
     /// Effective heartbeat interval, or `None` when heartbeats are disabled
@@ -89,44 +91,64 @@ impl<M: SessionMessage> SessionEngine<M> {
             self.state.grace_period_test_req_ids.clear();
         }
         self.advance_target(storage)?;
-        if self.state.logon_state == LogonState::ResetProbe
-            && self
-                .state
-                .reset_probe_id
-                .as_deref()
-                .is_some_and(|id| heartbeat.test_req_id.as_deref() == Some(id))
-        {
+        if matches!(
+            &self.state.pending_local_reset,
+            Some(PendingLocalReset::AwaitingProbe(id))
+                if heartbeat.test_req_id.as_deref() == Some(&**id)
+        ) {
             if storage.next_target_msg_seq_num().get() == SeqNum::MAX {
                 warn!("reset probe response exhausted incoming sequence numbers");
-                return Ok(HandlerResult::Handled);
+            } else {
+                self.state.pending_local_reset = Some(PendingLocalReset::ProbeSatisfied);
             }
-            // ResetProbe starts clean (`is_clean_for_reset`) and aborts on any
-            // gap or recovery message before reaching here.
-            debug_assert!(self.state.queue.is_empty() && self.inbound_recovery_finished(storage));
-            // The IO drain must commit old-numbered replies before this
-            // Heartbeat can discard their store and start fresh numbering.
-            debug_assert!(self.admin_output.is_empty());
-            if !self.admin_output.is_empty() {
-                error!("sequence number reset reached with unflushed admin output");
-            }
-            self.reset_storage(storage)?;
-            self.state.reset_probe_id = None;
-            self.discard_recovery_state();
-            self.state.local_reset_unconfirmed = true;
-            let next_expected = self
-                .session_settings
-                .enable_next_expected_msg_seq_num
-                .then_some(1);
-            self.state.next_expected_msg_seq_num = next_expected.and_then(NonZeroSeqNum::new);
-            // Production writers originate in u16 settings or nonnegative
-            // wire Int values, so the effective interval always fits Int.
-            let heart_bt_int =
-                Int::try_from(self.state.heartbeat_interval.map_or(0, NonZeroU64::get))
-                    .unwrap_or(Int::MAX);
-            self.send_logon_response(heart_bt_int, true, next_expected);
-            self.state.logon_state = LogonState::ResetSent;
         }
         Ok(HandlerResult::Handled)
+    }
+
+    /// Complete a satisfied running-session reset barrier once all old-epoch
+    /// outbound replies, resends, and inbound recovery have drained.
+    ///
+    /// Returns `Ok(true)` if storage was reset and `Logon(141=Y, 34=1)` was
+    /// staged (entering [`LogonState::ResetSent`]).
+    pub(crate) fn maybe_complete_pending_reset<S: MessagesStorage>(
+        &mut self,
+        active_resend_none: bool,
+        storage: &mut S,
+    ) -> Result<bool, FatalError> {
+        self.ensure_healthy()?;
+        if self.should_leave_loop()
+            || self.state.logon_state != LogonState::Established
+            || !matches!(
+                self.state.pending_local_reset,
+                Some(PendingLocalReset::ProbeSatisfied)
+            )
+            || !active_resend_none
+            || self.has_pending_resends()
+            || self.has_accumulated_resend_gap()
+            || !self.admin_output.is_empty()
+            || !self.output.is_empty()
+            || !self.state.queue.is_empty()
+            || !self.inbound_recovery_finished(storage)
+        {
+            return Ok(false);
+        }
+        self.reset_storage(storage)?;
+        self.state.pending_local_reset = None;
+        self.state.grace_period_test_req_ids.clear();
+        self.discard_recovery_state();
+        self.state.local_reset_unconfirmed = true;
+        let next_expected = self
+            .session_settings
+            .enable_next_expected_msg_seq_num
+            .then_some(1);
+        self.state.next_expected_msg_seq_num = next_expected.and_then(NonZeroSeqNum::new);
+        // Production writers originate in u16 settings or nonnegative
+        // wire Int values, so the effective interval always fits Int.
+        let heart_bt_int = Int::try_from(self.state.heartbeat_interval.map_or(0, NonZeroU64::get))
+            .unwrap_or(Int::MAX);
+        self.send_logon_response(heart_bt_int, true, next_expected);
+        self.state.logon_state = LogonState::ResetSent;
+        Ok(true)
     }
 
     pub(super) fn on_test_request<S: MessagesStorage>(

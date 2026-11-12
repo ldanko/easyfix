@@ -642,7 +642,7 @@ async fn reset_probe_serialize_error_ends_preparation_without_blocking_archive()
     assert!(out.is_empty());
     assert_eq!(driver.handler().output_errors().len(), 1);
     let end = driver.session_end().unwrap();
-    assert_eq!(end.context, EndContext::ResetPreparation);
+    assert_eq!(end.context, EndContext::Established);
     assert!(!end.reset_unconfirmed);
     assert_matches!(
         end.termination,

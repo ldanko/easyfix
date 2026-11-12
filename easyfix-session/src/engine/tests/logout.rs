@@ -28,7 +28,7 @@ enum PreLogoutState {
     Idle,
     LogonSent,
     Established,
-    ResetProbe,
+    PendingReset,
 }
 
 #[test]
@@ -294,12 +294,12 @@ fn accepts_app_sends_is_disabled_after_send_logout_from_any_state(
         PreLogoutState::Idle,
         PreLogoutState::LogonSent,
         PreLogoutState::Established,
-        PreLogoutState::ResetProbe
+        PreLogoutState::PendingReset
     )]
     state: PreLogoutState,
 ) {
     let mut driver = match state {
-        PreLogoutState::Established | PreLogoutState::ResetProbe => {
+        PreLogoutState::Established | PreLogoutState::PendingReset => {
             EngineDriver::logged_on(SessionSettings::default())
         }
         PreLogoutState::Idle | PreLogoutState::LogonSent => {
@@ -310,7 +310,7 @@ fn accepts_app_sends_is_disabled_after_send_logout_from_any_state(
         PreLogoutState::LogonSent => {
             let _ = driver.open_initiator(SessionStart::Resume);
         }
-        PreLogoutState::ResetProbe => {
+        PreLogoutState::PendingReset => {
             let _ = driver.step_control(ControlMsg::ResetRunningSession);
         }
         PreLogoutState::Idle | PreLogoutState::Established => {}
@@ -389,15 +389,34 @@ fn drains_app_sends_before_disconnect_only_for_fresh_established_logout() {
     assert_msg_type(&out[0], MsgTypeBase::Logout);
     assert_eq!(driver.handler().app_out_count(), 0);
 
-    // ResetPreparationAborted from Established does not drain.
+    // ResetPreparation timeout does not drain staged app sends.
     let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    let _ = driver.step_timeout(TimeoutEvent::Input);
+    let _ = driver.step_control(ControlMsg::ResetRunningSession);
     driver.stage_app(test_helpers::new_order_single_with_empty_header());
-    let out = driver.step_control(ControlMsg::ResetRunningSession);
+    let out = driver.step_timeout(TimeoutEvent::Reset);
+    assert_eq!(
+        driver.session_end().map(|end| end.context),
+        Some(EndContext::Closing(SessionEndReason::Timeout(
+            TimeoutKind::ResetPreparation
+        )))
+    );
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
+    assert_eq!(driver.handler().app_out_count(), 0);
+
+    // Disconnecting Logout during a pending reset barrier does not drain staged app sends.
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    let _ = driver.step_control(ControlMsg::ResetRunningSession);
+    driver.stage_app(test_helpers::new_order_single_with_empty_header());
+    let out = driver.step_control(ControlMsg::Logout {
+        session_status: None,
+        text: None,
+        disconnect: true,
+    });
     assert_eq!(
         driver.session_end().map(|end| end.context),
         Some(EndContext::Closing(
-            SessionEndReason::ResetPreparationAborted
+            SessionEndReason::ApplicationForcedDisconnect
         ))
     );
     assert_eq!(out.len(), 1);

@@ -187,11 +187,8 @@ impl<M: SessionMessage> SessionEngine<M> {
         let reset_seq_num_flag = logon.reset_seq_num_flag.unwrap_or(false);
 
         // Verify the header before judging reset permission and ACK fields.
-        // Logon's too-high handling follows its acknowledgement (including
-        // retransmitted reset Logons in `ResetProbe`, so a malformed
-        // PossDupFlag=Y header such as missing OrigSendingTime(122) draws its
-        // normal Reject rather than aborting preparation). A local reset ACK
-        // has its sequence number checked together with tag 141.
+        // Logon's too-high handling follows its acknowledgement. A local reset
+        // ACK has its sequence number checked together with tag 141.
         if let Some(hr) = self.validate(
             header,
             MsgTypeField::from(MsgTypeBase::Logon),
@@ -210,7 +207,7 @@ impl<M: SessionMessage> SessionEngine<M> {
                 return Ok(Some(ValidationResult::Failure(failure)));
             }
         } else if reset_seq_num_flag
-            && (self.answers_logon() || self.state.logon_state == LogonState::ResetProbe)
+            && self.answers_logon()
             && header.poss_dup_flag.unwrap_or(false)
         {
             return self
@@ -238,7 +235,7 @@ impl<M: SessionMessage> SessionEngine<M> {
     ) -> Result<(), ValidationFailure> {
         if header.poss_dup_flag.unwrap_or(false) {
             return Err(self.validation_failure(
-                ValidationError::ResetAcknowledgementRetransmitted,
+                ValidationError::InvalidSeqNumReset,
                 Some(Cow::Borrowed(fix_str!(
                     "Retransmitted Logon cannot acknowledge sequence number reset"
                 ))),
@@ -248,7 +245,7 @@ impl<M: SessionMessage> SessionEngine<M> {
         }
         if !logon.reset_seq_num_flag.unwrap_or(false) || header.msg_seq_num != 1 {
             return Err(self.validation_failure(
-                ValidationError::InvalidResetAcknowledgement,
+                ValidationError::InvalidSeqNumReset,
                 Some(Cow::Borrowed(fix_str!(
                     "Sequence number reset acknowledgement requires ResetSeqNumFlag=Y and MsgSeqNum=1"
                 ))),
@@ -290,12 +287,6 @@ impl<M: SessionMessage> SessionEngine<M> {
             return Ok(ValidationResult::Handled);
         }
         if header.msg_seq_num > next_target {
-            if self.state.logon_state == LogonState::ResetProbe {
-                self.abort_reset_preparation(fix_str!(
-                    "Sequence number reset preparation aborted by sequence gap"
-                ));
-                return Ok(ValidationResult::Handled);
-            }
             return Ok(ValidationResult::Enqueue);
         }
         self.consume_seq_num(MsgTypeBase::Logon.into(), header.msg_seq_num, storage)?;
@@ -304,28 +295,30 @@ impl<M: SessionMessage> SessionEngine<M> {
 
     /// Check the numbering and permission for a new peer reset request.
     fn check_peer_reset(&self, seq_num: SeqNum) -> Option<ValidationFailure> {
-        let (error, text) = if matches!(self.state.logon_state, LogonState::ResetProbe) {
+        let (error, text) = if self.state.pending_local_reset.is_some() {
             (
-                ValidationError::SimultaneousReset,
-                Cow::Borrowed(fix_str!("Simultaneous sequence number reset is not supported")),
+                ValidationError::SeqNumResetNotAllowed,
+                Cow::Borrowed(fix_str!(
+                    "Simultaneous sequence number reset is not supported"
+                )),
             )
         } else if seq_num != 1 {
             (
-                ValidationError::InvalidResetSequenceNumber,
+                ValidationError::InvalidSeqNumReset,
                 Cow::Owned(FixString::from_ascii_lossy(
                     format!("ResetSeqNumFlag=Y requires MsgSeqNum=1, got {seq_num}").into_bytes(),
                 )),
             )
         } else if matches!(self.state.logon_state, LogonState::LogonSent) {
             (
-                ValidationError::UnsolicitedReset,
+                ValidationError::SeqNumResetNotAllowed,
                 Cow::Borrowed(fix_str!("Unsolicited ResetSeqNumFlag=Y in Logon response")),
             )
         } else if matches!(self.state.logon_state, LogonState::Idle)
             && !self.session_settings.accept_reset_on_connect
         {
             (
-                ValidationError::ResetNotAllowedOnConnect,
+                ValidationError::SeqNumResetNotAllowed,
                 Cow::Borrowed(fix_str!(
                     "Resetting the sequence number upon FIX connection establishment is not supported"
                 )),
@@ -334,7 +327,7 @@ impl<M: SessionMessage> SessionEngine<M> {
             && !self.session_settings.accept_reset_in_session
         {
             (
-                ValidationError::ResetNotAllowedInSession,
+                ValidationError::SeqNumResetNotAllowed,
                 Cow::Borrowed(fix_str!("Resetting the sequence number is not supported")),
             )
         } else {
@@ -458,7 +451,7 @@ impl<M: SessionMessage> SessionEngine<M> {
 
         // 2. Transition to Established.
         self.state.logon_state = LogonState::Established;
-        self.state.reset_probe_id = None;
+        self.state.pending_local_reset = None;
 
         // Whether tag 789 is in play at all: the setting, plus the peer
         // having offered one (we mirror its capability rather than impose

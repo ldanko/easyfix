@@ -267,12 +267,11 @@ impl<M: SessionMessage> SessionEngine<M> {
             LogonState::LogonSent | LogonState::ResetSent => {
                 msg_type == MsgTypeBase::Logon || msg_type == MsgTypeBase::Logout
             }
-            // Established / ResetProbe: anything except a spurious second
-            // Logon without ResetSeqNumFlag=Y. A crossing reset Logon(141=Y)
-            // during ResetProbe is refused by `check_peer_reset` with Logout.
-            LogonState::Established | LogonState::ResetProbe => {
-                msg_type != MsgTypeBase::Logon || reset_pending
-            }
+            // Established: anything except a spurious second Logon without
+            // ResetSeqNumFlag=Y. A crossing reset Logon(141=Y) while a local
+            // reset barrier is pending is refused by `check_peer_reset` with
+            // Logout.
+            LogonState::Established => msg_type != MsgTypeBase::Logon || reset_pending,
             // Logout in flight: keep accepting messages already on the wire -
             // heartbeats, app messages, the peer's Logout response, and any
             // ResendRequest or resend response expected before disconnect
@@ -404,16 +403,7 @@ impl<M: SessionMessage> SessionEngine<M> {
             .err()?;
 
         Some(match error {
-            VerifyError::TooHigh => {
-                if self.state.logon_state == LogonState::ResetProbe {
-                    self.abort_reset_preparation(fix_str!(
-                        "Sequence number reset preparation aborted by sequence gap"
-                    ));
-                    ValidationResult::Handled
-                } else {
-                    ValidationResult::Enqueue
-                }
-            }
+            VerifyError::TooHigh => ValidationResult::Enqueue,
 
             VerifyError::Duplicate => ValidationResult::Handled,
 
@@ -443,7 +433,7 @@ impl<M: SessionMessage> SessionEngine<M> {
             )),
             VerifyError::UnexpectedMessageDuringReset { msg_type } => {
                 ValidationResult::Failure(self.validation_failure(
-                    ValidationError::UnexpectedMessageDuringReset,
+                    ValidationError::UnexpectedMessage,
                     Some(Cow::Owned(unexpected_reset_logout_text(msg_type))),
                     SequenceAction::Preserve,
                     None,
@@ -471,13 +461,6 @@ impl<M: SessionMessage> SessionEngine<M> {
             false,
         ) {
             return Some(result);
-        }
-
-        if self.state.logon_state == LogonState::ResetProbe {
-            self.abort_reset_preparation(fix_str!(
-                "Sequence number reset preparation aborted by SequenceReset"
-            ));
-            return Some(ValidationResult::Handled);
         }
 
         // A GapFill reaches this check in sequence. Equality is invalid
@@ -511,18 +494,8 @@ impl<M: SessionMessage> SessionEngine<M> {
         storage: &mut S,
     ) -> Option<ValidationResult> {
         const MSG_TYPE: MsgTypeField = MsgTypeBase::ResendRequest.raw_value();
-        let check_too_high = self.state.logon_state == LogonState::ResetProbe;
-        if let Some(result) =
-            self.validate(header, MSG_TYPE, storage, check_too_high, true, false)
-        {
+        if let Some(result) = self.validate(header, MSG_TYPE, storage, false, true, false) {
             return Some(result);
-        }
-
-        if self.state.logon_state == LogonState::ResetProbe {
-            self.abort_reset_preparation(fix_str!(
-                "Sequence number reset preparation aborted by ResendRequest"
-            ));
-            return Some(ValidationResult::Handled);
         }
 
         let begin_seq_no = resend_request.begin_seq_no;
@@ -574,19 +547,18 @@ impl<M: SessionMessage> SessionEngine<M> {
             ValidationError::InvalidNewSeqNo { .. } | ValidationError::InvalidResendRange => None,
             ValidationError::MsgSeqNumTooLow { .. } => Some(SessionEndReason::MsgSeqNumTooLow),
             ValidationError::UnexpectedMessage => {
-                return ValidationFailure {
-                    error,
-                    reaction: ValidationReaction::Disconnect(SessionEndReason::InvalidLogonState),
-                };
+                if text.is_none() {
+                    return ValidationFailure {
+                        error,
+                        reaction: ValidationReaction::Disconnect(
+                            SessionEndReason::InvalidLogonState,
+                        ),
+                    };
+                }
+                Some(SessionEndReason::InvalidLogonState)
             }
-            ValidationError::UnexpectedMessageDuringReset
-            | ValidationError::ResetAcknowledgementRetransmitted
-            | ValidationError::InvalidResetAcknowledgement
-            | ValidationError::InvalidResetSequenceNumber
-            | ValidationError::UnsolicitedReset
-            | ValidationError::ResetNotAllowedOnConnect
-            | ValidationError::ResetNotAllowedInSession
-            | ValidationError::SimultaneousReset
+            ValidationError::SeqNumResetNotAllowed
+            | ValidationError::InvalidSeqNumReset
             | ValidationError::UnsupportedEncryptMethod
             | ValidationError::InvalidHeartBtInt
             | ValidationError::HeartBtIntMismatch { .. }

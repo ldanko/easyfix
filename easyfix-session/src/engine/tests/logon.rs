@@ -147,7 +147,7 @@ fn invalid_encrypt_method_keeps_parser_reasons(
     false,
 )]
 #[case(
-    ValidationError::InvalidResetSequenceNumber,
+    ValidationError::InvalidSeqNumReset,
     EngineDriver::new(SessionSettings {
         accept_reset_on_connect: true,
         ..Default::default()
@@ -159,7 +159,7 @@ fn invalid_encrypt_method_keeps_parser_reasons(
     false,
 )]
 #[case(
-    ValidationError::UnsolicitedReset,
+    ValidationError::SeqNumResetNotAllowed,
     EngineDriver::new(SessionSettings::default()),
     1,
     30,
@@ -168,7 +168,7 @@ fn invalid_encrypt_method_keeps_parser_reasons(
     true
 )]
 #[case(
-    ValidationError::ResetNotAllowedOnConnect,
+    ValidationError::SeqNumResetNotAllowed,
     EngineDriver::new(SessionSettings {
         accept_reset_on_connect: false,
         ..Default::default()
@@ -180,7 +180,7 @@ fn invalid_encrypt_method_keeps_parser_reasons(
     false,
 )]
 #[case(
-    ValidationError::ResetNotAllowedInSession,
+    ValidationError::SeqNumResetNotAllowed,
     EngineDriver::logged_on(SessionSettings {
         accept_reset_in_session: false,
         ..Default::default()

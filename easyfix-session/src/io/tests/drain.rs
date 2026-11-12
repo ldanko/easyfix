@@ -352,8 +352,8 @@ async fn logout_serialize_error_in_logout_sent_archives_staged_app_without_sendi
 }
 
 /// If the running-reset probe `TestRequest<1>` fails serialization, the loop
-/// must close immediately with `EndContext::ResetPreparation` and
-/// `Termination::SerializeError` rather than stalling in `ResetProbe` until
+/// must close immediately with `EndContext::Established` and
+/// `Termination::SerializeError` rather than stalling until
 /// `running_session_reset_timeout` (or indefinitely under `Duration::MAX`).
 #[tokio::test(flavor = "local", start_paused = true)]
 async fn reset_probe_serialize_error_closes_immediately_even_with_unbounded_timeout() {
@@ -364,7 +364,7 @@ async fn reset_probe_serialize_error_closes_immediately_even_with_unbounded_time
     let sender = harness.sender.clone();
     harness.handler.on_admin_msg_out(move |msg| {
         if SessionMessage::msg_type(&*msg) == MsgTypeBase::TestRequest {
-            // Stage while ResetProbe is definitely active.
+            // Stage while the running-reset barrier is active.
             sender
                 .send(test_helpers::new_order_single_with_empty_header())
                 .unwrap();
@@ -387,7 +387,7 @@ async fn reset_probe_serialize_error_closes_immediately_even_with_unbounded_time
     assert_matches!(
         events_rx.recv().await.unwrap(),
         TestEvent::SessionEnd(SessionEndSnapshot {
-            context: EndContext::ResetPreparation,
+            context: EndContext::Established,
             termination: TerminationSnapshot::SerializeError(SerializeErrorSnapshot::EmptyValue),
             reset_unconfirmed: false,
         })

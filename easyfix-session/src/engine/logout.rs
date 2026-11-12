@@ -76,7 +76,7 @@ impl<M: SessionMessage> SessionEngine<M> {
             return;
         }
         if self.push_logout(session_status, text) {
-            self.state.reset_probe_id = None;
+            self.cancel_pending_local_reset();
             self.state.logon_state = LogonState::LogoutSent { sent_at: None };
         }
     }
@@ -145,7 +145,7 @@ impl<M: SessionMessage> SessionEngine<M> {
         _logout: LogoutBase<'_>,
         storage: &mut S,
     ) -> Result<HandlerResult, FatalError> {
-        self.state.reset_probe_id = None;
+        self.cancel_pending_local_reset();
         self.advance_target(storage)?;
         Ok(match self.state.logon_state {
             LogonState::LogoutSent { .. } => {

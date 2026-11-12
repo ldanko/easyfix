@@ -955,7 +955,7 @@ async fn reset_probe_cancelled_by_graceful_logout_does_not_send_held_app_message
     let probe = read_one_message(&mut client_io, &mut rbuf).await;
     assert_eq!(SessionMessage::msg_type(&*probe), MsgTypeBase::TestRequest);
 
-    // Stage an order while ResetProbe holds app sends, then cancel with Logout.
+    // Stage an order while the reset barrier holds app sends, then cancel with Logout.
     sender
         .send(test_helpers::new_order_single_with_empty_header())
         .unwrap();
@@ -994,7 +994,7 @@ async fn reset_probe_cancelled_by_graceful_logout_does_not_send_held_app_message
     client_io.read_to_end(&mut trailing).await.unwrap();
     assert!(
         rbuf.is_empty() && trailing.is_empty(),
-        "held app message must not be sent after cancelling ResetProbe with Logout"
+        "held app message must not be sent after cancelling reset barrier with Logout"
     );
 }
 

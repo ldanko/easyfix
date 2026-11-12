@@ -1,511 +1,505 @@
-use std::{assert_matches, io, num::NonZeroU64};
+use std::{assert_matches, borrow::Cow, num::NonZeroU16};
 
 use easyfix_core::{
     base_messages::{AdminBase, MsgTypeBase, SessionRejectReasonBase},
-    basic_types::FixStr,
+    basic_types::{FixStr, Int, SeqNum},
     deserializer::{DeserializeErrorKind, GarbledReason},
     fix_str,
+    message::{DeserializeError, HeaderAccess, SessionMessage},
 };
+use easyfix_test_messages::Message;
 use rstest::rstest;
 
-use super::{
-    reset_support::{
-        commit_reset_admin, reset_ack, reset_callback_action, reset_waiting_engine,
-        reset_waiting_engine_with_origin, running_reset_probe,
-    },
-    support::assert_msg_type,
-};
+use super::support::{EngineDriver, RecordedInputError, TimeoutEvent, assert_msg_type};
 use crate::{
     application::{
-        EndContext, InputAction, IoOperation, SessionEndReason, Termination, TimeoutKind,
-        ValidationError,
+        EndContext, InputAction, SessionEndReason, Termination, TimeoutKind, ValidationError,
     },
-    engine::{InputResult, LogonState},
+    engine::supports_seq_num_reset,
+    initiator::SessionStart,
+    io::ControlMsg,
     messages_storage::MessagesStorage,
-    test_helpers,
-    test_helpers::{EngineBuilder, accept_input, as_admin, take_admin},
+    settings::SessionSettings,
+    test_helpers::{
+        self, CountedResetMessage, FailingStorage, FailureTiming, StorageOp, as_admin, nz_seq,
+    },
 };
 
-#[rstest]
-#[case::lower_echo(30, 20)]
-#[case::higher_echo(20, 30)]
-#[case::matching_echo(20, 20)]
-fn running_reset_ack_uses_the_effective_heartbeat_and_current_sender_counter(
-    #[case] effective: u64,
-    #[case] echoed: i64,
-) {
-    let (mut engine, mut storage) = EngineBuilder::new()
-        .logged_on()
-        .heartbeat_interval_in_force(NonZeroU64::new(effective))
-        .build();
-    let id = running_reset_probe(&mut engine, &mut storage);
-    accept_input(
-        &mut engine,
-        test_helpers::heartbeat(1, Some(id)),
-        &mut storage,
+#[track_caller]
+fn start_running_reset_sent(settings: SessionSettings) -> EngineDriver {
+    let mut driver = EngineDriver::logged_on(settings);
+    let out = driver.step_control(ControlMsg::ResetRunningSession);
+    assert_eq!(out.len(), 1);
+    let AdminBase::TestRequest(tr) = as_admin(&out[0]) else {
+        panic!("expected reset probe TestRequest");
+    };
+    let probe_id = tr.test_req_id.into_owned();
+    let out = driver.step_input(test_helpers::heartbeat(1, Some(probe_id)));
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].msg_seq_num(), 1);
+    assert_matches!(
+        as_admin(&out[0]),
+        AdminBase::Logon(l) if l.reset_seq_num_flag == Some(true)
     );
-    let logon = commit_reset_admin(&mut engine, &mut storage);
-    assert_matches!(as_admin(&logon), AdminBase::Logon(l) if l.heart_bt_int == i64::try_from(effective).unwrap());
-    let before = engine.state.logon_state;
-    let ack = test_helpers::logon_with_options(
-        1,
+    driver
+}
+
+fn peer_reset_ack(
+    seq: SeqNum,
+    heart_bt_int: Int,
+    reset_flag: Option<bool>,
+    next_expected: Option<SeqNum>,
+) -> Box<Message> {
+    test_helpers::logon_with_options(
+        seq,
         fix_str!("TARGET"),
         fix_str!("SENDER"),
-        echoed,
-        Some(true),
-        None,
-    );
-    accept_input(&mut engine, ack, &mut storage);
-    assert!(!engine.state.local_reset_unconfirmed);
-    assert_eq!(engine.state.heartbeat_interval, NonZeroU64::new(effective));
-    if echoed == i64::try_from(effective).unwrap() {
-        assert_eq!(engine.state.logon_state, LogonState::Established);
-        assert_eq!(storage.next_target_msg_seq_num().get(), 2);
-        assert_eq!(storage.next_sender_msg_seq_num().get(), 2);
-    } else {
-        assert_eq!(
-            engine.session_end().map(|end| end.context),
-            Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
-        );
-        assert_eq!(engine.state.logon_state, before);
-        assert_eq!(storage.next_target_msg_seq_num().get(), 1);
-        let reply = commit_reset_admin(&mut engine, &mut storage);
-        let expected = format!("HeartBtInt(108) not echoed: expected {effective}, got {echoed}");
-        assert_matches!(as_admin(&reply), AdminBase::Logout(l) if l.text.as_deref() == Some(FixStr::from_ascii(expected.as_bytes()).unwrap()));
-        assert_eq!(storage.next_sender_msg_seq_num().get(), 3);
-    }
-    assert!(!engine.has_admin_output());
+        heart_bt_int,
+        reset_flag,
+        next_expected,
+    )
+}
+
+#[test]
+fn reset_support_checks_the_converted_logon() {
+    let settings = SessionSettings::default();
+    assert!(!supports_seq_num_reset::<CountedResetMessage>(&settings));
+    assert!(supports_seq_num_reset::<Message>(&settings));
 }
 
 #[rstest]
-fn running_reset_ack_uses_the_current_sender_counter_for_tag_789(
-    #[values(false, true)] enabled: bool,
-    #[values(None, Some(1), Some(2), Some(3), Some(40))] offered: Option<u32>,
+fn initial_reset_storage_failure_emits_no_logon(
+    #[values(FailureTiming::Before, FailureTiming::After)] timing: FailureTiming,
 ) {
-    let (mut engine, mut storage) = reset_waiting_engine_with_origin(true);
-    engine.session_settings.enable_next_expected_msg_seq_num = enabled;
-    let sender = storage.next_sender_msg_seq_num().get();
-    accept_input(&mut engine, reset_ack(1, Some(true), offered), &mut storage);
-    let refused = enabled && offered.is_some_and(|n| n > sender);
+    let mut storage = FailingStorage::new();
+    storage.sender = nz_seq(40);
+    storage.target = nz_seq(40);
+    storage.fail_on(StorageOp::Reset, 1, timing);
+    let mut driver = EngineDriver::with_storage(SessionSettings::default(), storage);
+
+    let out = driver.open_initiator(SessionStart::Reset);
+    assert!(out.is_empty());
+    let end = driver.session_end().unwrap();
     assert_eq!(
-        engine.session_end().map(|end| end.context),
-        refused.then_some(EndContext::Closing(SessionEndReason::InvalidLogonState))
+        end.context,
+        EndContext::Closing(SessionEndReason::StorageError)
     );
-    assert_eq!(engine.state.local_reset_unconfirmed, refused);
-    assert_eq!(
-        engine.session_end().map(|end| end.reset_unconfirmed),
-        refused.then_some(true)
-    );
-    assert_eq!(
-        storage.next_target_msg_seq_num().get(),
-        if refused { 1 } else { 2 }
-    );
-    if refused {
-        let _ = commit_reset_admin(&mut engine, &mut storage);
-    }
-    assert!(!engine.has_admin_output());
-    let expected: Vec<_> = if enabled && !refused {
-        offered
-            .filter(|n| *n < sender)
-            .map(|n| n..=sender - 1)
-            .into_iter()
-            .collect()
-    } else {
-        Vec::new()
-    };
-    assert_eq!(
-        engine.pending_resends.iter().cloned().collect::<Vec<_>>(),
-        expected
-    );
-    if !refused {
-        assert_eq!(engine.state.logon_state, LogonState::Established);
-        assert_eq!(storage.next_sender_msg_seq_num().get(), sender);
-    }
+    assert!(!end.reset_unconfirmed);
 }
 
 #[rstest]
-#[tokio::test]
-async fn rejected_reset_ack_disconnects_after_reject_and_logout(
-    #[values(false, true)] running: bool,
+#[case::resume(SessionStart::Resume, 5, None)]
+#[case::reset(SessionStart::Reset, 1, Some(true))]
+#[test]
+fn open_initiator_selects_stored_or_reset_numbering(
+    #[case] start: SessionStart,
+    #[case] expected_seq: SeqNum,
+    #[case] expected_flag: Option<bool>,
 ) {
-    let (mut engine, mut storage) = reset_waiting_engine_with_origin(running);
-    let initial = storage
-        .fetch(test_helpers::nz_seq(1), test_helpers::nz_seq(1))
-        .await
-        .unwrap()
-        .to_vec();
-    let InputResult::AdminMsg(ack) = engine
-        .on_input(reset_ack(1, Some(true), None), &mut storage)
-        .unwrap()
-    else {
-        panic!("expected ACK");
-    };
-    engine
-        .process_admin_input(ack, reset_callback_action(0), &mut storage)
+    let mut driver = EngineDriver::new(SessionSettings {
+        enable_next_expected_msg_seq_num: true,
+        ..Default::default()
+    });
+    driver
+        .storage_mut()
+        .set_next_sender_msg_seq_num(nz_seq(5))
         .unwrap();
-    assert!(!engine.state.local_reset_unconfirmed);
-    assert!(engine.should_disconnect());
-    assert_eq!(
-        engine.session_end().map(|end| end.context),
-        Some(EndContext::Closing(
-            SessionEndReason::ApplicationForcedDisconnect
-        ))
-    );
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
-    let reject = commit_reset_admin(&mut engine, &mut storage);
-    assert_eq!(reject.header.msg_seq_num, 2);
-    assert_matches!(as_admin(&reject), AdminBase::Reject(r)
-            if r.ref_seq_num == 1
-                && r.ref_msg_type.as_deref() == Some(fix_str!("A"))
-                && r.session_reject_reason == Some(SessionRejectReasonBase::ValueIsIncorrect.into()));
-    let logout = commit_reset_admin(&mut engine, &mut storage);
-    assert_eq!(logout.header.msg_seq_num, 3);
-    assert_matches!(as_admin(&logout), AdminBase::Logout(l)
-            if l.text.as_deref() == Some(fix_str!("Reset Logon acknowledgement rejected by application")));
-    assert!(!engine.has_admin_output());
-    assert_eq!(storage.next_sender_msg_seq_num().get(), 4);
-    assert_eq!(
-        storage
-            .fetch(test_helpers::nz_seq(1), test_helpers::nz_seq(1))
-            .await
-            .unwrap(),
-        initial.as_slice()
+    driver
+        .storage_mut()
+        .set_next_target_msg_seq_num(nz_seq(7))
+        .unwrap();
+
+    let out = driver.open_initiator(start);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].msg_seq_num(), expected_seq);
+    assert_matches!(
+        as_admin(&out[0]),
+        AdminBase::Logon(l)
+            if l.reset_seq_num_flag == expected_flag
+                && l.next_expected_msg_seq_num == Some(if start == SessionStart::Reset { 1 } else { 7 })
     );
 }
 
 #[test]
-fn reset_timeout_outside_a_reset_has_no_effect() {
-    let (mut engine, _) = EngineBuilder::new().logged_on().build();
-    engine.on_reset_timeout();
-    assert!(!engine.has_admin_output());
-    assert!(!engine.should_disconnect());
-}
+fn reset_sent_confirms_and_checks_tag_789_against_current_sender_counter() {
+    let settings = SessionSettings {
+        heartbeat_interval: Some(NonZeroU16::new(20).unwrap()),
+        enable_next_expected_msg_seq_num: true,
+        ..Default::default()
+    };
+    let mut driver = start_running_reset_sent(settings);
 
-#[rstest]
-fn disconnect_preserves_the_cause_and_records_unconfirmed_reset_separately(
-    #[values(
-        SessionEndReason::ApplicationForcedDisconnect,
-        SessionEndReason::InvalidLogonState
-    )]
-    reason: SessionEndReason,
-    #[values(false, true)] unconfirmed: bool,
-) {
-    let (mut engine, _) = reset_waiting_engine();
-    engine.state.local_reset_unconfirmed = unconfirmed;
-    engine.begin_disconnect(reason);
-    let expected = EndContext::Closing(reason);
-    assert_eq!(engine.session_end().map(|end| end.context), Some(expected));
-    assert_eq!(engine.session_end().unwrap().reset_unconfirmed, unconfirmed);
-    engine.state.local_reset_unconfirmed = !unconfirmed;
-    engine.begin_disconnect(SessionEndReason::StorageError);
-    assert_eq!(engine.session_end().map(|end| end.context), Some(expected));
-    assert_eq!(engine.session_end().unwrap().reset_unconfirmed, unconfirmed);
-    engine.end_transport(Termination::IoError {
-        operation: IoOperation::Write,
-        error: io::Error::new(io::ErrorKind::BrokenPipe, "farewell failed"),
+    // Valid ACK with 789=2 (equal to current next_sender=2) succeeds.
+    let out = driver.step_input(peer_reset_ack(1, 20, Some(true), Some(2)));
+    assert!(out.is_empty());
+    assert!(driver.session_end().is_none());
+    assert_eq!(driver.storage().next_sender_msg_seq_num().get(), 2);
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
+
+    // Too-high 789 (> next_sender=2) refuses before confirmation.
+    let mut driver = start_running_reset_sent(SessionSettings {
+        enable_next_expected_msg_seq_num: true,
+        ..Default::default()
     });
-    let end = engine.session_end().unwrap();
-    assert_eq!(end.context, expected);
-    assert_eq!(end.reset_unconfirmed, unconfirmed);
-    assert_matches!(&end.termination, Termination::IoError { operation: IoOperation::Write, error }
-            if error.kind() == io::ErrorKind::BrokenPipe && error.to_string() == "farewell failed");
+    let out = driver.step_input(peer_reset_ack(1, 30, Some(true), Some(3)));
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
+    assert_matches!(
+        driver.handler().input_errors(),
+        [RecordedInputError::Validation {
+            error: ValidationError::InvalidNextExpectedMsgSeqNum { next_sender: 2 },
+            ..
+        }]
+    );
+    let end = driver.session_end().unwrap();
+    assert_eq!(
+        end.context,
+        EndContext::Closing(SessionEndReason::InvalidLogonState)
+    );
+    assert!(end.reset_unconfirmed);
 }
 
-#[rstest]
-fn reset_waiting_logon_timeout_reports_whether_the_reset_was_confirmed(
-    #[values(false, true)] unconfirmed: bool,
-) {
-    let (mut engine, _) = reset_waiting_engine();
-    engine.state.local_reset_unconfirmed = unconfirmed;
-    engine.on_logon_timeout();
-    let end = engine.session_end().unwrap();
+#[test]
+fn reset_sent_timeout_ends_with_logon_timeout_and_reset_unconfirmed() {
+    let mut driver = start_running_reset_sent(SessionSettings::default());
+    let out = driver.step_timeout(TimeoutEvent::Reset);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].msg_seq_num(), 2);
+    assert_matches!(
+        as_admin(&out[0]),
+        AdminBase::Logout(l)
+            if l.text.as_deref() == Some(fix_str!("Sequence number reset not acknowledged"))
+    );
+    let end = driver.session_end().unwrap();
     assert_eq!(
         end.context,
         EndContext::Closing(SessionEndReason::Timeout(TimeoutKind::Logon))
     );
-    assert_eq!(end.reset_unconfirmed, unconfirmed);
     assert_matches!(end.termination, Termination::Timeout(TimeoutKind::Logon));
-    assert!(!engine.has_admin_output());
-}
-
-#[rstest]
-#[case(LogonState::Idle, EndContext::Logon)]
-#[case(LogonState::LogonSent, EndContext::Logon)]
-#[case(LogonState::Established, EndContext::Established)]
-#[case(LogonState::ResetProbe, EndContext::ResetPreparation)]
-#[case(LogonState::ResetSent, EndContext::Reset)]
-#[case(LogonState::LogoutSent { sent_at: None }, EndContext::LocalLogout)]
-fn transport_failure_keeps_the_session_phase_and_reset_recovery_state(
-    #[case] state: LogonState,
-    #[case] context: EndContext,
-    #[values(false, true)] unconfirmed: bool,
-) {
-    let (mut engine, _) = EngineBuilder::new().build();
-    engine.state.logon_state = state;
-    if !matches!(state, LogonState::Idle | LogonState::LogonSent) {
-        engine.mark_opening_complete();
-    }
-    engine.state.local_reset_unconfirmed = unconfirmed;
-    engine.end_transport(Termination::IoError {
-        operation: IoOperation::Read,
-        error: io::Error::new(io::ErrorKind::ConnectionReset, "peer reset"),
-    });
-    let end = engine.session_end().unwrap();
-    assert_eq!(end.context, context);
-    assert_eq!(end.reset_unconfirmed, unconfirmed);
-    assert_matches!(&end.termination, Termination::IoError { operation: IoOperation::Read, error }
-            if error.kind() == io::ErrorKind::ConnectionReset && error.to_string() == "peer reset");
-}
-
-#[rstest]
-fn farewell_write_failure_preserves_the_timeout_that_started_teardown(
-    #[values(
-        TimeoutKind::Logon,
-        TimeoutKind::LogoutResponse,
-        TimeoutKind::ResetPreparation
-    )]
-    timeout: TimeoutKind,
-) {
-    let (mut engine, _) = EngineBuilder::new().build();
-    engine.end_timeout(timeout);
-    engine.end_transport(Termination::IoError {
-        operation: IoOperation::Write,
-        error: io::Error::new(io::ErrorKind::BrokenPipe, "farewell failed"),
-    });
-    let end = engine.session_end().unwrap();
-    assert_eq!(
-        end.context,
-        EndContext::Closing(SessionEndReason::Timeout(timeout))
-    );
-    assert_matches!(&end.termination, Termination::IoError { operation: IoOperation::Write, error }
-            if error.kind() == io::ErrorKind::BrokenPipe && error.to_string() == "farewell failed");
-}
-
-#[rstest]
-fn application_cannot_keep_reset_ack_open_after_consuming_its_number(
-    #[values(false, true)] running: bool,
-    #[values(0, 1, 2, 3)] action: usize,
-) {
-    let (mut engine, mut storage) = reset_waiting_engine_with_origin(running);
-    let InputResult::AdminMsg(msg) = engine
-        .on_input(test_helpers::logout(1), &mut storage)
-        .unwrap()
-    else {
-        panic!("expected Logout callback")
-    };
-    engine
-        .process_admin_input(msg, reset_callback_action(action), &mut storage)
-        .unwrap();
-    engine.end_session_if_reset_ack_number_consumed(&storage);
-    assert_eq!(
-        engine.session_end().map(|end| end.context),
-        Some(EndContext::Closing(if action >= 1 {
-            SessionEndReason::ApplicationForcedDisconnect
-        } else {
-            SessionEndReason::InvalidLogonState
-        }))
-    );
-    assert!(engine.session_end().unwrap().reset_unconfirmed);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
-    assert!(engine.state.local_reset_unconfirmed);
-    let expected: &[MsgTypeBase] = match action {
-        0 => &[MsgTypeBase::Reject, MsgTypeBase::Logout],
-        1 | 3 => &[MsgTypeBase::Logout],
-        _ => &[],
-    };
-    assert_eq!(engine.admin_output.len(), expected.len());
-    for msg_type in expected {
-        assert_msg_type(&take_admin(&mut engine), *msg_type);
-    }
-}
-
-#[rstest]
-fn reset_ack_number_guard_preserves_completed_input_outcomes(
-    #[values(false, true)] running: bool,
-    #[values(0, 1, 2, 3, 4)] action: usize,
-) {
-    let (mut engine, mut storage) = reset_waiting_engine_with_origin(running);
-    let initial_state = engine.state.logon_state;
-    let InputResult::AdminMsg(msg) = engine
-        .on_input(reset_ack(1, Some(true), None), &mut storage)
-        .unwrap()
-    else {
-        panic!("expected ACK callback")
-    };
-    assert!(!engine.state.local_reset_unconfirmed);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 1);
-    engine
-        .process_admin_input(
-            msg,
-            if action == 4 {
-                InputAction::Accept
-            } else {
-                reset_callback_action(action)
-            },
-            &mut storage,
-        )
-        .unwrap();
-    let ended = matches!(action, 0 | 2 | 3);
-    let expected_reason = ended.then_some(EndContext::Closing(
-        SessionEndReason::ApplicationForcedDisconnect,
-    ));
-    let expected_replies: &[MsgTypeBase] = match action {
-        0 => &[MsgTypeBase::Reject, MsgTypeBase::Logout],
-        1 | 3 => &[MsgTypeBase::Logout],
-        _ => &[],
-    };
-    for after_guard in [false, true] {
-        if after_guard {
-            engine.end_session_if_reset_ack_number_consumed(&storage);
-        }
-        assert_eq!(engine.session_end().map(|end| end.context), expected_reason);
-        assert_eq!(engine.should_disconnect(), ended);
-        assert_eq!(engine.admin_output.len(), expected_replies.len());
-        for (reply, expected_type) in engine.admin_output.iter().zip(expected_replies) {
-            assert_msg_type(reply, *expected_type);
-        }
-        assert_eq!(storage.next_sender_msg_seq_num().get(), 2);
-        assert_eq!(storage.next_target_msg_seq_num().get(), 2);
-        assert!(!engine.state.local_reset_unconfirmed);
-        match action {
-            1 => {
-                assert_matches!(engine.state.logon_state, LogonState::LogoutSent { .. });
-                assert!(engine.logout_deadline().is_none());
-            }
-            4 => assert_eq!(engine.state.logon_state, LogonState::Established),
-            _ => assert_eq!(engine.state.logon_state, initial_state),
-        }
-    }
-    let mut expected_seq_num = 2;
-    while let Some(mut reply) = engine.take_admin_output() {
-        assert!(engine.fill_header(&mut reply, &mut storage).unwrap());
-        assert_eq!(reply.header.msg_seq_num, expected_seq_num);
-        assert!(engine.commit_send(reply, &mut storage).is_ok());
-        expected_seq_num += 1;
-    }
-    let final_sender = match action {
-        0 => 4,
-        1 | 3 => 3,
-        _ => 2,
-    };
-    assert_eq!(storage.next_sender_msg_seq_num().get(), final_sender);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
-    if running && action == 1 {
-        accept_input(&mut engine, test_helpers::logout(2), &mut storage);
-        assert_eq!(storage.next_target_msg_seq_num().get(), 3);
-        assert_eq!(
-            engine.session_end().map(|end| end.context),
-            Some(EndContext::LocalLogout)
-        );
-        assert!(!engine.has_admin_output());
-    }
-}
-
-#[rstest]
-fn header_rejected_ack_fails_the_reset(
-    #[values(false, true)] running: bool,
-    #[values(false, true)] wrong_comp_id: bool,
-) {
-    let (mut engine, mut storage) = reset_waiting_engine_with_origin(running);
-    let mut ack = reset_ack(1, Some(true), None);
-    ack.header.poss_dup_flag = Some(true);
-    if wrong_comp_id {
-        ack.header.sender_comp_id = fix_str!("WRONG").to_owned();
-    }
-    assert_matches!(
-        engine
-            .process_input_without_callback(ack, &mut storage)
-            .unwrap(),
-        InputResult::Handled
-    );
-    assert_eq!(
-        engine.session_end().map(|end| end.context),
-        Some(EndContext::Closing(if wrong_comp_id {
-            SessionEndReason::InvalidCompId
-        } else {
-            SessionEndReason::InvalidLogonState
-        }))
-    );
-    assert!(engine.session_end().unwrap().reset_unconfirmed);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
-    let (expected_reason, expected_text) = if wrong_comp_id {
-        (
-            SessionRejectReasonBase::CompIdProblem,
-            fix_str!("SenderCompID does not match"),
-        )
-    } else {
-        (
-            SessionRejectReasonBase::RequiredTagMissing,
-            fix_str!("Required tag missing: OrigSendingTime(122)"),
-        )
-    };
-    assert_matches!(as_admin(&take_admin(&mut engine)), AdminBase::Reject(reject)
-            if reject.ref_tag_id == Some(if wrong_comp_id { 49 } else { 122 })
-            && reject.session_reject_reason == Some(expected_reason.into())
-            && reject.text.as_deref() == Some(expected_text));
-    assert_matches!(as_admin(&take_admin(&mut engine)), AdminBase::Logout(logout)
-            if logout.text.as_deref() == Some(expected_text));
-    assert!(!engine.has_admin_output());
-}
-
-#[rstest]
-fn garbled_reset_response_leaves_confirmation_and_numbering_unchanged(
-    #[values(false, true)] running: bool,
-) {
-    let (mut engine, mut storage) = reset_waiting_engine_with_origin(running);
-    engine
-        .on_deserialize_error(
-            DeserializeErrorKind::Garbled(GarbledReason::MessageNotWellFormed).into(),
-            &mut storage,
-        )
-        .unwrap();
-    engine.end_session_if_reset_ack_number_consumed(&storage);
-    assert!(engine.state.local_reset_unconfirmed);
-    assert!(engine.session_end().map(|end| end.context).is_none());
-    assert_eq!(storage.next_target_msg_seq_num().get(), 1);
-    assert!(!engine.has_admin_output());
-    if running {
-        assert_matches!(
-            engine
-                .process_input_without_callback(test_helpers::heartbeat(2, None), &mut storage)
-                .unwrap(),
-            InputResult::Handled
-        );
-        assert_eq!(
-            engine.session_end().map(|end| end.context),
-            Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
-        );
-        assert!(engine.session_end().unwrap().reset_unconfirmed);
-        assert_eq!(storage.next_target_msg_seq_num().get(), 1);
-        let logout = commit_reset_admin(&mut engine, &mut storage);
-        assert_matches!(as_admin(&logout), AdminBase::Logout(l) if l.text.as_deref() == Some(fix_str!("Unexpected Heartbeat(0) during sequence number reset")));
-        assert_eq!(storage.next_sender_msg_seq_num().get(), 3);
-        assert!(!engine.has_admin_output());
-    }
+    assert!(end.reset_unconfirmed);
 }
 
 #[test]
-fn logout_sent_never_accepts_logon() {
-    let (mut engine, mut storage) = EngineBuilder::new()
-        .logged_on()
-        .accept_reset_in_session(true)
-        .build();
-    engine.on_control_logout(None, None, false);
-    let _ = commit_reset_admin(&mut engine, &mut storage);
-    let InputResult::ValidationError { msg, failure } = engine
-        .on_input(reset_ack(1, Some(true), None), &mut storage)
-        .unwrap()
-    else {
-        panic!("expected UnexpectedMessage validation failure");
-    };
-    assert_eq!(failure.error, ValidationError::UnexpectedMessage);
-    engine
-        .process_validation_failure(msg, failure, &mut storage)
-        .unwrap();
-    assert_eq!(
-        engine.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
+fn reset_timeout_outside_a_reset_has_no_effect() {
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    assert!(driver.step_timeout(TimeoutEvent::Reset).is_empty());
+    assert!(driver.session_end().is_none());
+}
+
+#[rstest]
+#[case::missing_flag(1, None)]
+#[case::flag_false(1, Some(false))]
+#[case::wrong_seq(2, Some(true))]
+#[test]
+fn invalid_reset_ack_is_refused_with_invalid_seq_num_reset(
+    #[case] seq: SeqNum,
+    #[case] reset_flag: Option<bool>,
+) {
+    let mut driver = start_running_reset_sent(SessionSettings::default());
+    let out = driver.step_input(peer_reset_ack(seq, 30, reset_flag, None));
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].msg_seq_num(), 2);
+    assert_matches!(
+        as_admin(&out[0]),
+        AdminBase::Logout(l)
+            if l.text.as_deref()
+                == Some(fix_str!(
+                    "Sequence number reset acknowledgement requires ResetSeqNumFlag=Y and MsgSeqNum=1"
+                ))
     );
-    assert!(!engine.session_end().unwrap().reset_unconfirmed);
-    assert!(!engine.has_admin_output());
+    assert_matches!(
+        driver.handler().input_errors(),
+        [RecordedInputError::Validation {
+            error: ValidationError::InvalidSeqNumReset,
+            ..
+        }]
+    );
+    assert_eq!(ValidationError::InvalidSeqNumReset.tag(), None);
+    assert_eq!(ValidationError::InvalidSeqNumReset.reject_reason(), None);
+    let end = driver.session_end().unwrap();
+    assert_eq!(
+        end.context,
+        EndContext::Closing(SessionEndReason::InvalidLogonState)
+    );
+    assert!(end.reset_unconfirmed);
+}
+
+#[test]
+fn retransmitted_logon_cannot_acknowledge_a_local_reset() {
+    let mut driver = start_running_reset_sent(SessionSettings::default());
+    let mut ack = peer_reset_ack(1, 30, Some(true), None);
+    ack.set_poss_dup_flag(Some(true));
+    ack.set_orig_sending_time(Some(ack.sending_time()));
+
+    let out = driver.step_input(ack);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].msg_seq_num(), 2);
+    assert_matches!(
+        as_admin(&out[0]),
+        AdminBase::Logout(l)
+            if l.text.as_deref()
+                == Some(fix_str!("Retransmitted Logon cannot acknowledge sequence number reset"))
+    );
+    assert_matches!(
+        driver.handler().input_errors(),
+        [RecordedInputError::Validation {
+            error: ValidationError::InvalidSeqNumReset,
+            ..
+        }]
+    );
+    let end = driver.session_end().unwrap();
+    assert_eq!(
+        end.context,
+        EndContext::Closing(SessionEndReason::InvalidLogonState)
+    );
+    assert!(end.reset_unconfirmed);
+}
+
+#[rstest]
+#[case::app_message(test_helpers::new_order_single(5), fix_str!("Unexpected MsgType(D) during sequence number reset"))]
+#[case::heartbeat(test_helpers::heartbeat(1, None), fix_str!("Unexpected Heartbeat(0) during sequence number reset"))]
+#[test]
+fn unexpected_message_during_reset_sent_emits_logout_and_unexpected_message_error(
+    #[case] msg: Box<Message>,
+    #[case] expected_text: &'static FixStr,
+) {
+    let mut driver = start_running_reset_sent(SessionSettings::default());
+    let out = driver.step_input(msg);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].msg_seq_num(), 2);
+    assert_matches!(
+        as_admin(&out[0]),
+        AdminBase::Logout(l) if l.text.as_deref() == Some(expected_text)
+    );
+    assert_matches!(
+        driver.handler().input_errors(),
+        [RecordedInputError::Validation {
+            error: ValidationError::UnexpectedMessage,
+            ..
+        }]
+    );
+    let end = driver.session_end().unwrap();
+    assert_eq!(
+        end.context,
+        EndContext::Closing(SessionEndReason::InvalidLogonState)
+    );
+    assert!(end.reset_unconfirmed);
+}
+
+#[test]
+fn undecodable_messages_during_reset_sent_preserve_state_and_unknown_type_rules() {
+    // Known non-Logon/Logout type with recovered header -> Logout with diagnostic text, no Reject.
+    let mut driver = start_running_reset_sent(SessionSettings::default());
+    let err = test_helpers::body_reject_error(
+        fix_str!("D"),
+        test_helpers::inbound_header(1),
+        Some(55),
+        SessionRejectReasonBase::RequiredTagMissing,
+    );
+    let out = driver.step_deserialize_error(err);
+    assert_eq!(out.len(), 1);
+    assert_matches!(
+        as_admin(&out[0]),
+        AdminBase::Logout(l)
+            if l.text.as_deref() == Some(fix_str!("Unexpected MsgType(D) during sequence number reset"))
+    );
+    assert!(driver.session_end().unwrap().reset_unconfirmed);
+
+    // Unknown MsgType without recovered header retains decoder Reject followed by Logout.
+    let mut driver = start_running_reset_sent(SessionSettings::default());
+    let err = DeserializeError {
+        kind: DeserializeErrorKind::Reject {
+            msg_type: Some(fix_str!("ZZ").to_owned()),
+            seq_num: 1,
+            tag: Some(35),
+            reason: SessionRejectReasonBase::InvalidMsgType.into(),
+        },
+        header: None,
+    };
+    let out = driver.step_deserialize_error(err);
+    assert_eq!(out.len(), 2);
+    assert_msg_type(&out[0], MsgTypeBase::Reject);
+    assert_msg_type(&out[1], MsgTypeBase::Logout);
+    assert!(driver.session_end().unwrap().reset_unconfirmed);
+}
+
+#[rstest]
+#[case::verify_logout_true(true)]
+#[case::verify_logout_false(false)]
+#[test]
+fn peer_refusing_logout_during_reset_sent_bypasses_seq_checks_and_leaves_unconfirmed(
+    #[case] verify_logout: bool,
+) {
+    let settings = SessionSettings {
+        verify_logout,
+        ..Default::default()
+    };
+    let mut driver = start_running_reset_sent(settings);
+
+    // Peer refuses with its old numbering (seq 42 != 1): still accepted and acknowledged.
+    let out = driver.step_input(test_helpers::logout(42));
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].msg_seq_num(), 2);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
+    assert!(driver.deadline(TimeoutEvent::PeerClose).is_some());
+
+    // Transport close reports RemoteLogout with reset_unconfirmed = true.
+    driver.step_transport_error(Termination::PeerClose);
+    let end = driver.session_end().unwrap();
+    assert_eq!(end.context, EndContext::RemoteLogout);
+    assert!(end.reset_unconfirmed);
+}
+
+#[test]
+fn peer_refusing_logout_still_validates_comp_id_when_verify_logout_is_false() {
+    let settings = SessionSettings {
+        verify_logout: false,
+        ..Default::default()
+    };
+    let mut driver = start_running_reset_sent(settings);
+    let mut bad_logout = test_helpers::logout(42);
+    bad_logout.set_sender_comp_id(fix_str!("WRONG").to_owned());
+
+    let out = driver.step_input(bad_logout);
+    assert_eq!(out.len(), 2);
+    assert_msg_type(&out[0], MsgTypeBase::Reject);
+    assert_msg_type(&out[1], MsgTypeBase::Logout);
+    let end = driver.session_end().unwrap();
+    assert_eq!(
+        end.context,
+        EndContext::Closing(SessionEndReason::InvalidCompId)
+    );
+    assert!(end.reset_unconfirmed);
+}
+
+#[rstest]
+#[case::graceful(false)]
+#[case::disconnecting(true)]
+#[test]
+fn local_logout_during_unconfirmed_reset_disconnects_immediately(#[case] disconnect: bool) {
+    let mut driver = start_running_reset_sent(SessionSettings::default());
+    let out = driver.step_control(ControlMsg::Logout {
+        session_status: None,
+        text: Some(Cow::Borrowed(fix_str!("Aborting"))),
+        disconnect,
+    });
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].msg_seq_num(), 2);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
+    let end = driver.session_end().unwrap();
+    assert_eq!(
+        end.context,
+        EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect)
+    );
+    assert!(end.reset_unconfirmed);
+}
+
+#[test]
+fn rejected_confirmed_reset_ack_emits_reject_and_logout_with_reset_confirmed() {
+    let mut driver = start_running_reset_sent(SessionSettings::default());
+    driver.handler_mut().push_admin_action(InputAction::Reject {
+        reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
+        tag: None,
+        text: Some(Cow::Borrowed(fix_str!("Bad credentials"))),
+    });
+
+    let out = driver.step_input(peer_reset_ack(1, 30, Some(true), None));
+    assert_eq!(out.len(), 2);
+    assert_msg_type(&out[0], MsgTypeBase::Reject);
+    assert_matches!(
+        as_admin(&out[1]),
+        AdminBase::Logout(l)
+            if l.text.as_deref() == Some(fix_str!("Reset Logon acknowledgement rejected by application"))
+    );
+    let end = driver.session_end().unwrap();
+    assert_eq!(
+        end.context,
+        EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect)
+    );
+    assert!(!end.reset_unconfirmed);
+}
+
+#[rstest]
+#[case::bad_encrypt_method(true, 30, None)]
+#[case::wrong_heart_bt_int(false, 15, None)]
+#[case::zero_next_expected(false, 30, Some(0))]
+#[test]
+fn invalid_ack_body_after_confirmation_ends_session_with_reset_confirmed(
+    #[case] bad_encrypt_method: bool,
+    #[case] heart_bt_int: Int,
+    #[case] next_expected: Option<SeqNum>,
+) {
+    let settings = SessionSettings {
+        enable_next_expected_msg_seq_num: next_expected.is_some(),
+        ..Default::default()
+    };
+    let mut driver = start_running_reset_sent(settings);
+    let ack = if bad_encrypt_method {
+        let bytes = test_helpers::logon_bytes_with_encrypt_method(1, "1", true);
+        Message::from_bytes(&bytes).unwrap()
+    } else {
+        peer_reset_ack(1, heart_bt_int, Some(true), next_expected)
+    };
+
+    let out = driver.step_input(ack);
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
+    let end = driver.session_end().unwrap();
+    assert_eq!(
+        end.context,
+        EndContext::Closing(SessionEndReason::InvalidLogonState)
+    );
+    // Reset was already confirmed before body checks ran.
+    assert!(!end.reset_unconfirmed);
+}
+
+#[test]
+fn garbled_reset_response_leaves_confirmation_pending() {
+    let mut driver = start_running_reset_sent(SessionSettings::default());
+    let out = driver.step_deserialize_error(DeserializeError {
+        kind: DeserializeErrorKind::Garbled(GarbledReason::InvalidChecksum),
+        header: None,
+    });
+    assert!(out.is_empty());
+    assert!(driver.session_end().is_none());
+
+    // Subsequent valid ACK still confirms the reset.
+    let out = driver.step_input(peer_reset_ack(1, 30, Some(true), None));
+    assert!(out.is_empty());
+    assert!(driver.session_end().is_none());
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
+}
+
+#[test]
+fn logout_sent_never_accepts_reset_logon() {
+    let settings = SessionSettings {
+        accept_reset_in_session: true,
+        ..Default::default()
+    };
+    let mut driver = EngineDriver::logged_on(settings);
+    let out = driver.step_control(ControlMsg::Logout {
+        session_status: None,
+        text: None,
+        disconnect: false,
+    });
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
+
+    let out = driver.step_input(peer_reset_ack(1, 30, Some(true), None));
+    assert!(
+        out.is_empty(),
+        "LogoutSent refuses Logon with silent disconnect"
+    );
+    assert_matches!(
+        driver.handler().input_errors(),
+        [RecordedInputError::Validation {
+            error: ValidationError::UnexpectedMessage,
+            ..
+        }]
+    );
+    let end = driver.session_end().unwrap();
+    assert_eq!(
+        end.context,
+        EndContext::Closing(SessionEndReason::InvalidLogonState)
+    );
 }

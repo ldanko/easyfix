@@ -75,31 +75,16 @@ pub enum ValidationError {
     /// The message is not allowed in the current session state.
     #[error("message is not allowed in the current session state")]
     UnexpectedMessage,
-    /// The message is not an acknowledgement or refusal of a pending reset.
-    #[error("unexpected message while awaiting sequence number reset confirmation")]
-    UnexpectedMessageDuringReset,
-    /// A retransmitted Logon cannot confirm a locally initiated reset.
-    #[error("retransmitted Logon cannot acknowledge sequence number reset")]
-    ResetAcknowledgementRetransmitted,
-    /// A reset acknowledgement lacks ResetSeqNumFlag=Y or MsgSeqNum=1.
-    #[error("reset acknowledgement requires ResetSeqNumFlag=Y and MsgSeqNum=1")]
-    InvalidResetAcknowledgement,
-    /// A reset request has a MsgSeqNum other than 1.
-    #[error("ResetSeqNumFlag=Y requires MsgSeqNum=1")]
-    InvalidResetSequenceNumber,
-    /// A Logon response requests a reset that was not initiated locally.
-    #[error("unsolicited ResetSeqNumFlag=Y in Logon response")]
-    UnsolicitedReset,
-    /// The session does not permit a reset during connection establishment.
-    #[error("sequence number reset on connection establishment is not allowed")]
-    ResetNotAllowedOnConnect,
-    /// The session does not permit a reset while established.
-    #[error("sequence number reset in an established session is not allowed")]
-    ResetNotAllowedInSession,
-    /// The peer initiated a reset while a local running reset was already in
-    /// preparation.
-    #[error("simultaneous sequence number reset is not supported")]
-    SimultaneousReset,
+    /// A sequence-number reset is not permitted in the current state or
+    /// configuration (including simultaneous reset initiation and unsolicited
+    /// `ResetSeqNumFlag(141)=Y` in a Logon response).
+    #[error("sequence number reset is not allowed")]
+    SeqNumResetNotAllowed,
+    /// A sequence-number reset request or acknowledgement is malformed
+    /// (for example, `MsgSeqNum(34) != 1`, missing `ResetSeqNumFlag(141)=Y`,
+    /// or `PossDupFlag(43)=Y` on a reset acknowledgement).
+    #[error("invalid sequence number reset")]
+    InvalidSeqNumReset,
     /// EncryptMethod requests an unsupported encryption method.
     #[error("unsupported EncryptMethod(98)")]
     UnsupportedEncryptMethod,
@@ -138,20 +123,14 @@ impl ValidationError {
             Self::CompIdMismatch { tag, .. } => Some(*tag),
             Self::SendingTimeAccuracy { .. } => Some(52),
             Self::MissingOrigSendingTime | Self::OrigSendingTimeAfterSendingTime => Some(122),
-            Self::MsgSeqNumTooLow { .. } | Self::InvalidResetSequenceNumber => Some(34),
-            Self::ResetAcknowledgementRetransmitted => Some(43),
-            Self::UnsolicitedReset
-            | Self::ResetNotAllowedOnConnect
-            | Self::ResetNotAllowedInSession
-            | Self::SimultaneousReset => Some(141),
+            Self::MsgSeqNumTooLow { .. } => Some(34),
+            Self::SeqNumResetNotAllowed => Some(141),
             Self::UnsupportedEncryptMethod => Some(98),
             Self::InvalidHeartBtInt | Self::HeartBtIntMismatch { .. } => Some(108),
             Self::InvalidNextExpectedMsgSeqNum { .. } => Some(789),
             Self::InvalidResendRange => Some(7),
             Self::InvalidNewSeqNo { .. } => Some(36),
-            Self::UnexpectedMessage
-            | Self::UnexpectedMessageDuringReset
-            | Self::InvalidResetAcknowledgement => None,
+            Self::UnexpectedMessage | Self::InvalidSeqNumReset => None,
         }
     }
 
@@ -290,10 +269,9 @@ pub struct SessionEnd {
 pub enum EndContext {
     /// The initial Logon handshake was in progress.
     Logon,
-    /// The session was exchanging ordinary traffic.
+    /// The session was exchanging ordinary traffic (including while awaiting a
+    /// running-reset `TestRequest<1>` barrier before local numbering changes).
     Established,
-    /// A running reset was requested but local numbering had not been reset.
-    ResetPreparation,
     /// A running reset Logon was awaiting acknowledgement.
     Reset,
     /// A locally requested Logout was queued or awaiting acknowledgement.
@@ -356,12 +334,6 @@ pub enum TimeoutKind {
 /// Why the session decided to end its connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionEndReason {
-    /// Running-session reset preparation was aborted before local numbering
-    /// was reset - either because recovery or an outstanding keep-alive probe
-    /// was active when requested, or because recovery interrupted the reset
-    /// probe. The session sends a farewell `Logout<5>` and disconnects with
-    /// [`SessionEnd::reset_unconfirmed`] set to `false`.
-    ResetPreparationAborted,
     /// A new out-of-order message would exceed the inbound queue limit.
     /// The session sends a farewell Logout and disconnects without advancing
     /// its expected incoming sequence number or clearing stored history.

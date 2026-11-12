@@ -458,9 +458,7 @@ async fn zero_reset_preparation_timeout_sends_logout_without_unsent_probe() {
     assert_matches!(
         peer.events.recv().await.unwrap(),
         TestEvent::SessionEnd(SessionEndSnapshot {
-            context: EndContext::Closing(SessionEndReason::Timeout(
-                TimeoutKind::ResetPreparation
-            )),
+            context: EndContext::Closing(SessionEndReason::Timeout(TimeoutKind::ResetPreparation)),
             termination: TerminationSnapshot::Timeout(TimeoutKind::ResetPreparation),
             reset_unconfirmed: false
         })

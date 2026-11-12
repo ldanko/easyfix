@@ -592,16 +592,14 @@ where
     /// Agree the timing and initiating side with the peer, which must accept
     /// in-session resets (FIX Session Layer Section 4.4.2).
     ///
-    /// Sends a single `TestRequest` probe if the session is established and
-    /// clean; once its matching `Heartbeat` arrives, resets the counters and
-    /// discards resend history. Queued outgoing application messages remain
-    /// queued and are sent in order with new sequence numbers after
-    /// acknowledgement. If recovery or a keep-alive probe is active when the
-    /// request is processed, or interrupts the probe, the session sends Logout
-    /// and disconnects with
-    /// [`SessionEndReason::ResetPreparationAborted`](crate::SessionEndReason::ResetPreparationAborted)
-    /// before resetting storage. `Ok(())` does not confirm completion; requests
-    /// outside an established session or during another reset are ignored.
+    /// Sends a single `TestRequest` barrier while remaining established and
+    /// holding new application sends; in-flight gaps and resends heal normally
+    /// against the intact store. Once the matching `Heartbeat` arrives and
+    /// in-flight recovery drains, resets the counters, discards resend history,
+    /// and sends `Logon(141=Y, 34=1)`. Queued outgoing application messages
+    /// remain queued and are sent in order with new sequence numbers after
+    /// acknowledgement. `Ok(())` does not confirm completion; requests outside
+    /// an established session or during another reset are ignored.
     ///
     /// See [session resets](crate::session_reset) for preparation, time limits,
     /// callbacks and recovery after failure.

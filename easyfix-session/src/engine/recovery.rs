@@ -248,13 +248,13 @@ impl<M: SessionMessage> SessionEngine<M> {
         // messages parked behind a gap the reset closed by fiat.
         //
         // The IO loop's own `active_resend` needs no clearing here. At
-        // connection start the loop has not begun. Live resets run during
-        // input dispatch: an accepted peer Logon or a fresh probe Heartbeat.
-        // The loop holds both fresh input and the queued drain until active
-        // and pending replays finish; recovery aborts an active reset probe
-        // and blocks starting a new reset. Keep those gates:
-        // dispatching input during a replay could renumber the session while
-        // its remaining output still names the old numbering.
+        // connection start the loop has not begun. Live resets run either on
+        // an accepted peer Logon (the loop holds fresh input and queued drain
+        // until active and pending replays finish) or via
+        // `maybe_complete_pending_reset`, which waits until `active_resend`,
+        // `pending_resends`, `admin_output`, `output`, `queue`, and inbound
+        // recovery are all clear. Keep those gates: renumbering during a
+        // replay could invalidate remaining output naming the old numbering.
         self.pending_resends.clear();
         self.gap_fill_range = None;
         self.state.resend_range = None;
@@ -564,11 +564,6 @@ impl<M: SessionMessage> SessionEngine<M> {
             })?;
         self.output.push_back(PendingOutput::Transient { len });
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(super) fn queued_count(&self) -> usize {
-        self.state.queue.len()
     }
 
     /// Take the next queued out-of-order message after gap recovery.

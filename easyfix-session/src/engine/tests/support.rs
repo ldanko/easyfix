@@ -31,24 +31,6 @@ use crate::{
     test_helpers::{self, SerializeErrorSnapshot},
 };
 
-// Retained while `reset_*.rs` tests still drive `SessionEngine` directly.
-impl SessionEngine<Message> {
-    /// Drive validation and its refusal reaction without an application callback.
-    pub(super) fn process_input_without_callback(
-        &mut self,
-        msg: Box<Message>,
-        storage: &mut impl MessagesStorage,
-    ) -> Result<InputResult<Message>, FatalError> {
-        match self.on_input(msg, storage)? {
-            InputResult::ValidationError { msg, failure } => {
-                self.process_validation_failure(msg, failure, storage)?;
-                Ok(InputResult::Handled)
-            }
-            other => Ok(other),
-        }
-    }
-}
-
 /// Helper: check msg_type via the SessionMessage trait (returns MsgTypeField
 /// which implements PartialEq<MsgTypeBase>). The concrete Message type has an
 /// inherent msg_type() returning MsgType - we need the trait version.
@@ -83,6 +65,7 @@ pub(super) enum TimeoutEvent {
     Logon,
     Logout,
     PeerClose,
+    Reset,
     InboundRecovery,
 }
 
@@ -414,8 +397,7 @@ impl<S: MessagesStorage> EngineDriver<S> {
                 .on_control_logout(session_status, text, disconnect),
             ControlMsg::Disconnect => self.engine.on_control_disconnect(),
             ControlMsg::ResetRunningSession => {
-                self.engine
-                    .request_running_session_reset(self.active_resend.is_none(), &self.storage);
+                self.engine.request_running_session_reset();
             }
         }
         self.settle(&mut out);
@@ -432,6 +414,7 @@ impl<S: MessagesStorage> EngineDriver<S> {
             TimeoutEvent::Logon => self.engine.on_logon_timeout(),
             TimeoutEvent::Logout => self.engine.on_logout_timeout(),
             TimeoutEvent::PeerClose => self.engine.on_peer_close_timeout(),
+            TimeoutEvent::Reset => self.engine.on_reset_timeout(),
             TimeoutEvent::InboundRecovery => self.engine.check_inbound_recovery_timeout(),
         }
         self.settle(&mut out);
@@ -488,7 +471,7 @@ impl<S: MessagesStorage> EngineDriver<S> {
             TimeoutEvent::Logout => self.engine.logout_deadline(),
             TimeoutEvent::PeerClose => self.engine.awaiting_peer_close(),
             TimeoutEvent::InboundRecovery => self.engine.inbound_recovery_deadline(),
-            TimeoutEvent::Input | TimeoutEvent::Output => None,
+            TimeoutEvent::Input | TimeoutEvent::Output | TimeoutEvent::Reset => None,
         }
     }
 
@@ -639,6 +622,15 @@ impl<S: MessagesStorage> EngineDriver<S> {
                 }
             }
 
+            match self
+                .engine
+                .maybe_complete_pending_reset(self.active_resend.is_none(), &mut self.storage)
+            {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(_) => break,
+            }
+
             if self.engine.should_leave_loop() || (self.engine.has_admin_output() && !had_output) {
                 continue;
             }
@@ -681,10 +673,6 @@ impl<S: MessagesStorage> EngineDriver<S> {
                 Ok(true) => {}
                 Ok(false) | Err(_) => break,
             }
-            let msg_type = SessionMessage::msg_type(&*admin_msg);
-            let is_logout = msg_type == MsgTypeBase::Logout;
-            let is_logon = msg_type == MsgTypeBase::Logon;
-            let is_reset_probe = self.engine.is_reset_probe(&admin_msg);
 
             self.handler.on_admin_msg_out(&mut admin_msg);
             if !self.engine.session_settings().manages_admin_output
@@ -693,16 +681,7 @@ impl<S: MessagesStorage> EngineDriver<S> {
                 match failure {
                     SendFailure::Serialize(failure) => {
                         self.handler.on_output_error(failure.msg, &failure.error);
-                        if is_logon {
-                            self.engine.end_logon_serialize_error(failure.error);
-                            return wrote;
-                        }
-                        if is_logout {
-                            self.engine.end_logout_serialize_error(failure.error);
-                            return wrote;
-                        }
-                        if is_reset_probe {
-                            self.engine.end_reset_probe_serialize_error(failure.error);
+                        if self.engine.on_admin_serialize_error(failure.error) {
                             return wrote;
                         }
                     }
@@ -713,9 +692,7 @@ impl<S: MessagesStorage> EngineDriver<S> {
             if self.engine.has_fatal_error() {
                 return wrote;
             }
-            if is_logout {
-                self.engine.mark_logout_written();
-            }
+            self.engine.mark_admin_written();
         }
         wrote
     }

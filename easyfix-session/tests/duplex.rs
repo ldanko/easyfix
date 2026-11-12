@@ -27,11 +27,9 @@ use easyfix_core::{
 use easyfix_session::{
     Acceptor, AcceptorError, EndContext, InMemoryStorage, Initiator, InitiatorError, InputAction,
     IoOperation, MessagesStorage, SendError, Sender, SerializeError, SessionContext, SessionEnd,
-    SessionEndReason, SessionHandler, SessionId, SessionSettings, ShutdownMode, TimeoutKind,
+    SessionEndReason, SessionHandler, SessionId, SessionSettings, ShutdownMode,
 };
 use easyfix_test_messages::{Body, Message};
-use futures_util::FutureExt;
-use rstest::rstest;
 use tokio::{
     io::{self, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf, split},
     sync::mpsc::{self, error::TryRecvError},
@@ -45,7 +43,6 @@ use common::{
     ObservedStorage, RecordingObserver, StorageSnapshot, TEST_PEER_ADDR, TEST_TIMEOUT,
     build_session_settings, new_order_single_with_empty_header, peer_header, peer_logon_bytes,
     peer_logout_bytes, peer_test_request_bytes, read_one_message, serialize_message,
-    try_read_one_message,
 };
 
 fn reset_settings() -> SessionSettings {
@@ -617,88 +614,6 @@ async fn echo_reset_probe(peer: &mut RawPeerSession, seq: SeqNum) {
     peer.write(&serialize_message(&response)).await;
 }
 
-/// A timer Heartbeat sent before the peer reads the reset Logon is legal
-/// ordinary traffic (Session Test Cases 4(a)). Its arrival in the reset
-/// window is a timing race; it does not imply a peer protocol violation.
-#[rstest]
-#[case::application(false)]
-#[case::timer_heartbeat(true)]
-#[tokio::test(flavor = "local", start_paused = true)]
-async fn unexpected_application_or_peer_timer_heartbeat_ends_the_reset_window(
-    #[case] heartbeat: bool,
-) {
-    let (events_tx, mut events) = mpsc::unbounded_channel();
-    let acceptor = Acceptor::<Message, InMemoryStorage, _>::new(test_handler(events_tx));
-    let sid = acceptor_session_id();
-    register_in_memory_session(&acceptor, sid.clone(), reset_settings());
-    let mut peer = connect_raw_peer(&acceptor, sid.clone(), 65536);
-    peer.logon(1, 0).await;
-    assert_matches!(recv_event(&mut events).await, TestEvent::AdminMsgIn(_, m) if matches!(m.try_as_admin(), Some(AdminBase::Logon(l)) if l.reset_seq_num_flag.is_none()));
-    assert_matches!(recv_event(&mut events).await, TestEvent::SessionReady(..));
-    acceptor.request_running_session_reset(&sid).await.unwrap();
-    echo_reset_probe(&mut peer, 2).await;
-    let unexpected = if heartbeat {
-        Message::from_admin(
-            peer_header(&peer.peer_sid, 501),
-            AdminBase::Heartbeat(HeartbeatBase { test_req_id: None }),
-        )
-    } else {
-        let mut order = new_order_single_with_empty_header();
-        order.header = peer_header(&peer.peer_sid, 501).into();
-        *order
-    };
-    peer.write(&serialize_message(&unexpected)).await;
-    let logon = peer.read().await;
-    assert_eq!(logon.msg_seq_num(), 1);
-    assert_matches!(logon.try_as_admin(), Some(AdminBase::Logon(l)) if l.reset_seq_num_flag == Some(true));
-    let logout = peer.read().await;
-    assert_eq!(logout.msg_seq_num(), 2);
-    let expected = if heartbeat {
-        fix_str!("Unexpected Heartbeat(0) during sequence number reset")
-    } else {
-        fix_str!("Unexpected MsgType(D) during sequence number reset")
-    };
-    assert_matches!(logout.try_as_admin(), Some(AdminBase::Logout(l)) if l.text.as_deref() == Some(expected));
-    assert_matches!(recv_event(&mut events).await, TestEvent::AdminMsgIn(_, m) if matches!(m.try_as_admin(), Some(AdminBase::Heartbeat(h)) if h.test_req_id.is_some()));
-    assert_matches!(
-        recv_event(&mut events).await,
-        TestEvent::SessionEnd(
-            _,
-            SessionEndSnapshot {
-                context: EndContext::Closing(SessionEndReason::InvalidLogonState),
-                termination: TerminationSnapshot::LocalClose,
-                reset_unconfirmed: true
-            }
-        )
-    );
-    assert!(peer.read_to_close().await.is_empty());
-    peer.handle.await.unwrap();
-    let mut storage = acceptor.remove_session(&sid).unwrap();
-    assert_eq!(storage.next_sender_msg_seq_num().get(), 3);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 1);
-    assert_eq!(
-        storage
-            .fetch(
-                NonZeroSeqNum::new(1).unwrap(),
-                NonZeroSeqNum::new(1).unwrap()
-            )
-            .await
-            .unwrap(),
-        serialize_message(&logon).as_slice()
-    );
-    assert_eq!(
-        storage
-            .fetch(
-                NonZeroSeqNum::new(2).unwrap(),
-                NonZeroSeqNum::new(2).unwrap()
-            )
-            .await
-            .unwrap(),
-        serialize_message(&logout).as_slice()
-    );
-    assert!(events.try_recv().is_err());
-}
-
 #[tokio::test(flavor = "local", start_paused = true)]
 async fn acceptor_disconnect_shutdown_stores_sends_held_by_an_unconfirmed_reset() {
     let (events_tx, mut events) = mpsc::unbounded_channel();
@@ -767,79 +682,6 @@ async fn acceptor_disconnect_shutdown_stores_sends_held_by_an_unconfirmed_reset(
             )
             .await
             .is_err()
-    );
-    assert!(events.try_recv().is_err());
-}
-
-#[tokio::test(flavor = "local", start_paused = true)]
-async fn a_peer_without_matching_probe_ids_cannot_finish_a_reset() {
-    let (events_tx, mut events) = mpsc::unbounded_channel();
-    let acceptor = Acceptor::<Message, InMemoryStorage, _>::new(test_handler(events_tx));
-    let sid = acceptor_session_id();
-    let mut settings = reset_settings();
-    settings.verify_test_request_id = false;
-    settings.running_session_reset_timeout = Duration::from_secs(30);
-    register_in_memory_session(&acceptor, sid.clone(), settings);
-    let mut peer = connect_raw_peer(&acceptor, sid.clone(), 65536);
-    peer.logon(1, 0).await;
-    assert_matches!(recv_event(&mut events).await, TestEvent::AdminMsgIn(_, m) if matches!(m.try_as_admin(), Some(AdminBase::Logon(_))));
-    assert_matches!(recv_event(&mut events).await, TestEvent::SessionReady(..));
-    acceptor.request_running_session_reset(&sid).await.unwrap();
-    let probe = peer.read().await;
-    assert_eq!(probe.msg_seq_num(), 2);
-    assert_matches!(probe.try_as_admin(), Some(AdminBase::TestRequest(r)) if r.test_req_id.as_ref() != fix_str!("WRONG"));
-    for (seq, id) in [(2, None), (3, Some(fix_str!("WRONG")))] {
-        peer.write(&common::peer_heartbeat_bytes(&peer.peer_sid, seq, id))
-            .await;
-        assert_matches!(recv_event(&mut events).await, TestEvent::AdminMsgIn(_, m) if matches!(m.try_as_admin(), Some(AdminBase::Heartbeat(h)) if h.test_req_id.as_deref() == id));
-        assert!(
-            try_read_one_message(&mut peer.peer_r, &mut peer.peer_buf)
-                .now_or_never()
-                .is_none()
-        );
-    }
-    time::advance(Duration::from_secs(30)).await;
-    let logout = peer.read().await;
-    assert_eq!(logout.msg_seq_num(), 3);
-    assert_matches!(logout.try_as_admin(), Some(AdminBase::Logout(l)) if l.text.as_deref() == Some(fix_str!("Sequence number reset preparation timed out (no response to TestRequest)")));
-    assert_matches!(
-        recv_event(&mut events).await,
-        TestEvent::SessionEnd(
-            _,
-            SessionEndSnapshot {
-                context: EndContext::Closing(SessionEndReason::Timeout(
-                    TimeoutKind::ResetPreparation
-                )),
-                termination: TerminationSnapshot::Timeout(TimeoutKind::ResetPreparation),
-                reset_unconfirmed: false
-            }
-        )
-    );
-    assert!(peer.read_to_close().await.is_empty());
-    peer.handle.await.unwrap();
-    let mut storage = acceptor.remove_session(&sid).unwrap();
-    assert_eq!(storage.next_sender_msg_seq_num().get(), 4);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 4);
-    let original = Message::from_bytes(
-        storage
-            .fetch(
-                NonZeroSeqNum::new(1).unwrap(),
-                NonZeroSeqNum::new(1).unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_matches!(original.try_as_admin(), Some(AdminBase::Logon(l)) if l.reset_seq_num_flag.is_none());
-    assert_eq!(
-        storage
-            .fetch(
-                NonZeroSeqNum::new(2).unwrap(),
-                NonZeroSeqNum::new(2).unwrap()
-            )
-            .await
-            .unwrap(),
-        serialize_message(&probe).as_slice()
     );
     assert!(events.try_recv().is_err());
 }

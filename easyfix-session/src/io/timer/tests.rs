@@ -8,9 +8,7 @@ use tokio::time;
 
 use super::{SessionTimers, TimerEvent};
 use crate::{
-    io::{
-        time::{Sleep, TimerBackend},
-    },
+    io::time::{Sleep, TimerBackend},
     test_helpers,
     test_helpers::{EngineBuilder, accept_input},
 };
