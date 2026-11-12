@@ -647,32 +647,33 @@ pub(crate) fn as_admin(msg: &Message) -> AdminBase<'_> {
 
 /// Drive an inbound message through the standard "validate -> callback ->
 /// accept" flow used by the IO loop, including validation refusal reactions.
-/// The caller inspects the returned `InputResult` and a session-ending
-/// verdict through `engine.session_end()`.
 #[track_caller]
 pub(crate) fn accept_input(
     engine: &mut SessionEngine<Message>,
     msg: Box<Message>,
     storage: &mut impl MessagesStorage,
-) -> InputResult<Message> {
-    match engine.on_input(msg, storage).expect("input succeeds") {
-        InputResult::ValidationError { msg, failure } => {
-            engine
-                .process_validation_failure(msg, failure, storage)
-                .expect("validation refusal succeeds");
-            InputResult::Handled
-        }
-        InputResult::AdminMsg(m) => engine
-            .process_admin_input(m, InputAction::Accept, storage)
+) {
+    let InputResult::Deliver {
+        msg,
+        seq_num,
+        msg_type,
+        admin,
+        span,
+    } = engine
+        .on_input(msg, storage, &mut StubHandler)
+        .expect("input succeeds")
+    else {
+        return;
+    };
+
+    let _entered = span.enter();
+    match admin {
+        Some(admin) => engine
+            .process_admin_input(msg, seq_num, msg_type, admin, InputAction::Accept, storage)
             .expect("admin input succeeds"),
-        InputResult::AppMsg(m) => {
-            let ref_seq_num = m.msg_seq_num();
-            let ref_msg_type = SessionMessage::msg_type(&*m);
-            engine
-                .process_app_input(ref_seq_num, ref_msg_type, InputAction::Accept, storage)
-                .expect("app input succeeds")
-        }
-        other => other,
+        None => engine
+            .process_app_input(seq_num, msg_type, InputAction::Accept, storage)
+            .expect("app input succeeds"),
     }
 }
 

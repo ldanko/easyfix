@@ -11,10 +11,11 @@ use easyfix_core::{
 use tracing::{info, warn};
 
 use super::{
-    FatalError, HandlerResult, LogonState, SessionEngine, ValidationResult, output::text_field,
+    FatalError, HandlerResult, LogonState, SessionEngine, output::text_field,
+    validation::HeaderCheck,
 };
 use crate::{
-    application::{SessionEndReason, Termination, TimeoutKind},
+    application::{SessionEndReason, SessionHandler, Termination, TimeoutKind},
     messages_storage::MessagesStorage,
 };
 
@@ -116,33 +117,37 @@ impl<M: SessionMessage> SessionEngine<M> {
         true
     }
 
-    pub(super) fn on_logout<S: MessagesStorage>(
+    pub(super) fn on_logout<S: MessagesStorage, H: SessionHandler<M>>(
         &mut self,
+        msg: &M,
         header: &HeaderBase<'_>,
-        _logout: LogoutBase<'_>,
         storage: &mut S,
-    ) -> Option<ValidationResult> {
+        handler: &mut H,
+    ) -> Result<Option<HandlerResult>, FatalError> {
         if self.state.local_reset_unconfirmed {
             self.validate(
                 header,
                 MsgTypeBase::Logout.into(),
                 storage,
-                false,
-                false,
-                false,
+                Some((msg, handler)),
+                HeaderCheck::NO_SEQ,
             )
         } else if self.session_settings.verify_logout {
             const MSG_TYPE: MsgTypeField = MsgTypeBase::Logout.raw_value();
-            self.validate(header, MSG_TYPE, storage, true, true, false)
+            self.validate(
+                header,
+                MSG_TYPE,
+                storage,
+                Some((msg, handler)),
+                HeaderCheck::STRICT,
+            )
         } else {
-            None
+            Ok(None)
         }
     }
 
     pub(super) fn process_logout<S: MessagesStorage>(
         &mut self,
-        _header: &HeaderBase<'_>,
-        _logout: LogoutBase<'_>,
         storage: &mut S,
     ) -> Result<HandlerResult, FatalError> {
         self.cancel_pending_local_reset();

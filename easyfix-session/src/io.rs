@@ -6,12 +6,10 @@ mod timer;
 #[cfg(test)]
 mod tests;
 
-use std::{
-    borrow::Cow, error::Error as StdError, future::Future, io, ops::RangeInclusive, time::Instant,
-};
+use std::{borrow::Cow, error::Error as StdError, future::Future, io, time::Instant};
 
 use easyfix_core::{
-    basic_types::{FixStr, NonZeroSeqNum, SeqNum, SessionStatusField},
+    basic_types::{FixStr, SessionStatusField},
     deserializer::DeserializeErrorKind,
     message::{DeserializeError, SessionMessage},
 };
@@ -23,11 +21,11 @@ use tokio::{
     sync::mpsc,
     task,
 };
-use tracing::{Instrument, error, info, info_span, warn};
+use tracing::{Instrument, error, info, warn};
 
 use crate::{
-    application::{InputError, IoOperation, SessionEndReason, SessionHandler, Termination},
-    engine::{AdminStep, FatalError, InputResult, PendingOutput, SessionEngine},
+    application::{IoOperation, SessionEndReason, SessionHandler, Termination},
+    engine::{AdminStep, FatalError, InputResult, PendingOutput, ResendStep, SessionEngine},
     initiator::SessionStart,
     io::{
         sender::{Receiver, Sender},
@@ -267,9 +265,8 @@ where
     handler.on_session_end(engine.session_id(), end).await;
 }
 
-/// Deliver a validated input result to the application and apply its response.
-/// Check reset acknowledgement and incoming numbering limits after processing.
-/// A fatal error stops dispatch without running those final checks.
+/// Deliver a validated input result to the async application callback and feed
+/// its decision back into the engine.
 async fn dispatch_input_result<M, S, H>(
     result: InputResult<M>,
     engine: &mut SessionEngine<M>,
@@ -281,82 +278,38 @@ where
     S: MessagesStorage,
     H: SessionHandler<M>,
 {
-    if engine.has_fatal_error() {
-        return Err(FatalError);
-    }
-    match result {
-        InputResult::ValidationError { msg, failure } => {
-            let span = info_span!(
-                "msg",
-                dir = "in",
-                msg_type = %msg.msg_type(),
-                seq_num = msg.msg_seq_num(),
-            );
-            let _entered = span.enter();
-            handler.on_input_error(InputError::Validation {
-                msg: &msg,
-                error: &failure.error,
-            });
-            engine.process_validation_failure(msg, failure, storage)?;
-        }
-        InputResult::Handled => {}
-        InputResult::AppMsg(msg) => {
-            // Capture the routing fields before handing ownership to the
-            // application - the Reject branch in `process_app_input`
-            // still needs them after the callback consumes `msg`.
-            let ref_seq_num = msg.msg_seq_num();
-            let ref_msg_type = msg.msg_type();
-            let span = info_span!(
-                "msg",
-                dir = "in",
-                msg_type = %ref_msg_type,
-                seq_num = ref_seq_num,
-            );
-            async {
-                let action = handler.on_app_msg_in(msg).await;
-                engine.process_app_input(ref_seq_num, ref_msg_type, action, storage)
-            }
-            .instrument(span)
-            .await?;
-        }
-        InputResult::AdminMsg(msg) => {
-            let span = info_span!(
-                "msg",
-                dir = "in",
-                msg_type = %msg.msg_type(),
-                seq_num = msg.msg_seq_num(),
-            );
-            async {
+    let InputResult::Deliver {
+        msg,
+        seq_num,
+        msg_type,
+        admin,
+        span,
+    } = result
+    else {
+        return Ok(());
+    };
+
+    async {
+        match admin {
+            Some(admin) => {
                 let action = handler.on_admin_msg_in(&msg).await;
-                engine.process_admin_input(msg, action, storage)
+                engine.process_admin_input(msg, seq_num, msg_type, admin, action, storage)
             }
-            .instrument(span)
-            .await?;
-        }
-        InputResult::Error(error) => {
-            handler.on_input_error(InputError::Deserialize(&error));
+            None => {
+                let action = handler.on_app_msg_in(msg).await;
+                engine.process_app_input(seq_num, msg_type, action, storage)
+            }
         }
     }
-    // Every production entry to the engine's input path funnels through here,
-    // and it runs after `process_admin_input` / `process_app_input` - the phase
-    // where the incoming counter actually advances. Reacting once, here, is
-    // what keeps a numbering-exhausted Logout from being emitted alongside one
-    // a handler already sent.
-    engine.end_session_if_reset_ack_number_consumed(storage);
-    engine.end_session_if_target_numbering_exhausted(storage);
-    engine.request_next_queued_gap(storage);
-    Ok(())
+    .instrument(span)
+    .await
 }
 
-/// Process one message from the active resend range.
+/// Process one message from the active (or next pending) resend range.
 ///
-/// Queue a replay or accumulate a gap according to message type, application
-/// policy and history settings. Advance the cursor only when handled;
-/// an accumulated gap may be queued first, leaving the current message pending.
-/// Returns `Ok(false)` when the range is exhausted. Storage or replay failures
+/// Returns `Ok(false)` when no resend work remains. Storage or replay failures
 /// are fatal. The caller must flush pending output before the next invocation.
 async fn process_one_resend<M, S, H>(
-    active_resend: &mut Option<RangeInclusive<SeqNum>>,
     storage: &mut S,
     engine: &mut SessionEngine<M>,
     handler: &mut H,
@@ -366,66 +319,21 @@ where
     S: MessagesStorage,
     H: SessionHandler<M>,
 {
-    if engine.has_fatal_error() {
-        return Err(FatalError);
-    }
-    let Some(range) = active_resend else {
-        return Ok(false);
-    };
-
-    let seq_num = *range.start();
-    let range_end = *range.end();
-    if seq_num > range_end {
-        *active_resend = None;
-        return Ok(false);
-    }
-
-    let mut advance = true;
-
-    if !engine.session_settings().persist_messages {
-        engine.accumulate_resend_gap(seq_num);
-    } else {
-        let (Some(seq), Some(end)) = (NonZeroSeqNum::new(seq_num), NonZeroSeqNum::new(range_end))
-        else {
-            return Err(engine.fail_storage("replay range", &"zero sequence number"));
-        };
-        let bytes = match storage.fetch(seq, end).await {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                error!(seq_num, range_end, operation = "fetch for replay", %err, "storage read failed");
-                return Err(engine.fail_storage("fetch for replay", &err));
-            }
-        };
-        // Deserialize to check if we should gap-fill
-        match M::from_bytes(bytes) {
-            Ok(msg) => {
-                let should_gap_fill =
-                    engine.resend_as_gap_fill(&msg) || handler.should_gap_fill(&msg);
-
-                if should_gap_fill {
-                    engine.accumulate_resend_gap(seq_num);
-                } else if engine.has_accumulated_resend_gap() {
-                    // Flush the pending gap-fill before emitting the resend so
-                    // each step produces at most one wire frame for the batch
-                    // budget.
-                    engine.flush_resend_gap()?;
-                    advance = false;
-                } else {
-                    engine.process_resend_message(seq_num, bytes)?;
+    match engine.next_resend_step()? {
+        ResendStep::Done => Ok(false),
+        ResendStep::Advanced => Ok(true),
+        ResendStep::Fetch { seq, end } => {
+            let bytes = match storage.fetch(seq, end).await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    error!(%seq, %end, operation = "fetch for replay", %err, "storage read failed");
+                    return Err(engine.fail_storage("fetch for replay", &err));
                 }
-            }
-            Err(err) => {
-                error!(%err, seq_num, operation = "decode replay", "failed to decode stored message");
-                return Err(engine.fail_storage("decode replay", &err));
-            }
+            };
+            engine.process_resend_bytes(bytes, handler)?;
+            Ok(true)
         }
     }
-
-    if advance {
-        *active_resend = (seq_num < range_end).then(|| (seq_num + 1)..=range_end);
-    }
-
-    Ok(true)
 }
 
 /// The role-specific opening move of a session - what goes through the engine
@@ -481,17 +389,16 @@ pub(crate) async fn session_loop<M, R, W, S, H>(
 
     let opening_result = match opening {
         SessionOpening::SendLogon(start) => engine.send_logon_request(storage, start),
-        SessionOpening::FirstMessage(first_msg) => {
-            let result = match first_msg {
-                Ok(msg) => engine.on_input(msg, storage),
-                Err(error) => engine.on_deserialize_error(error, storage),
-            };
-            match result {
+        SessionOpening::FirstMessage(Ok(msg)) => {
+            match engine.on_input(msg, storage, &mut handler) {
                 Ok(result) => {
                     dispatch_input_result(result, &mut engine, storage, &mut handler).await
                 }
                 Err(error) => Err(error),
             }
+        }
+        SessionOpening::FirstMessage(Err(error)) => {
+            engine.on_deserialize_error(error, storage, &mut handler)
         }
     };
 
@@ -655,7 +562,6 @@ async fn run_session_loop<M, R, W, S, H>(
     let max_outbound_queued_messages = engine.session_settings().max_outbound_queued_messages;
     let max_outbound_lag = engine.session_settings().max_outbound_lag;
 
-    let mut active_resend: Option<RangeInclusive<SeqNum>> = None;
     // Give messages held during recovery or reset one lag-cap grace window
     // to drain after sends resume.
     let mut prev_sends_held = false;
@@ -714,8 +620,7 @@ async fn run_session_loop<M, R, W, S, H>(
         // for the peer's close if its Logout could not be acknowledged.
         if engine.should_leave_loop() {
             if engine.drains_app_sends_before_disconnect()
-                && active_resend.is_none()
-                && !engine.has_pending_resends()
+                && !engine.has_resend_work()
                 && let Err(err) =
                     drain_and_flush_app_sends(writer, storage, engine, handler, app_rx).await
             {
@@ -742,7 +647,7 @@ async fn run_session_loop<M, R, W, S, H>(
         // begins.
         // The opening Logon was flushed before entering this loop, so its
         // acknowledgement still precedes any implicit replay via tag 789.
-        let output = if active_resend.is_some() || engine.has_pending_resends() {
+        let output = if engine.has_resend_work() {
             flush_output(writer, storage, engine).await
         } else {
             drain_and_flush_admin_output(writer, storage, engine, handler).await
@@ -768,8 +673,7 @@ async fn run_session_loop<M, R, W, S, H>(
         //
         // Detect held sends resuming and arm the lag-cap grace window.
         // Kept outside the `is_logged_on()` gate so no transition is missed.
-        let sends_held =
-            active_resend.is_some() || engine.has_pending_resends() || !engine.accepts_app_sends();
+        let sends_held = engine.has_resend_work() || !engine.accepts_app_sends();
         if prev_sends_held && !sends_held {
             sends_released_at = Some(time.now());
         }
@@ -804,14 +708,9 @@ async fn run_session_loop<M, R, W, S, H>(
         }
 
         // --- Resend batch (if active) ---
-        if active_resend.is_some() {
+        if engine.has_active_resend() {
             for _ in 0..resend_batch_size {
-                // `false` means the range is exhausted, and it always leaves
-                // `active_resend` cleared - so any residual gap belongs to
-                // the block below, which is the only one that also writes it
-                // to TCP. Flushing it here would consume `gap_fill_range` and
-                // disarm that block's guard.
-                match process_one_resend(&mut active_resend, storage, engine, handler).await {
+                match process_one_resend(storage, engine, handler).await {
                     Ok(true) => {}
                     Ok(false) => break,
                     Err(_) => break 'session,
@@ -820,28 +719,6 @@ async fn run_session_loop<M, R, W, S, H>(
                     Ok(written) => any_bytes_written |= written,
                     Err(err) => {
                         error!(%err, "failed to flush resend message");
-                        err.disconnect(engine);
-                        break 'session;
-                    }
-                }
-            }
-            // The range can exhaust with a trailing gap-fill still
-            // accumulating: when the final seq num is a gap-fill candidate,
-            // `process_one_resend` accumulates it and clears `active_resend`.
-            // Both ways out of the batch loop above land here - the count
-            // limit (which is the only one the default `resend_batch_size
-            // = 1` ever reaches) and the `break`. This is the single place
-            // that flushes the residual gap AND writes it to TCP; leaving it
-            // orphaned stalls the peer's NextNumIn below the gap and
-            // deadlocks recovery (FIX Session Layer §4.8.5; Scenario 8).
-            if active_resend.is_none() && engine.has_accumulated_resend_gap() {
-                if engine.flush_resend_gap().is_err() {
-                    break 'session;
-                }
-                match flush_output(writer, storage, engine).await {
-                    Ok(written) => any_bytes_written |= written,
-                    Err(err) => {
-                        error!(%err, "failed to flush trailing resend gap-fill");
                         err.disconnect(engine);
                         break 'session;
                     }
@@ -871,10 +748,9 @@ async fn run_session_loop<M, R, W, S, H>(
             if check_session_timeouts(&mut timers, engine) {
                 continue 'session;
             }
-            // A gap-closing input may have requested a replay that the loop
-            // has not picked up yet. Hold queued input until both that work
-            // and any active replay (including its trailing gap-fill) finish.
-            if active_resend.is_some() || engine.has_pending_resends() {
+            // A gap-closing input may have requested a replay. Hold queued
+            // input until all active and pending replay finishes.
+            if engine.has_resend_work() {
                 break;
             }
             // Flush each staged reply before dispatching another queued
@@ -883,7 +759,7 @@ async fn run_session_loop<M, R, W, S, H>(
             if engine.should_leave_loop() || engine.has_admin_output() {
                 break;
             }
-            let result = match engine.next_queued_message(storage) {
+            let result = match engine.next_queued_message(storage, handler) {
                 Ok(Some(result)) => result,
                 Ok(None) => break,
                 Err(_) => break 'session,
@@ -894,10 +770,7 @@ async fn run_session_loop<M, R, W, S, H>(
             {
                 break 'session;
             }
-            if engine
-                .maybe_complete_pending_reset(active_resend.is_none(), storage)
-                .is_err()
-            {
+            if engine.maybe_complete_pending_reset(storage).is_err() {
                 break 'session;
             }
             if check_session_timeouts(&mut timers, engine) {
@@ -909,19 +782,12 @@ async fn run_session_loop<M, R, W, S, H>(
         // be stamped before any reset, and must not wait for another event.
         // Continuing also preserves the terminating block's application-send
         // gate if this dispatch ended an unconfirmed reset.
-        if engine.should_leave_loop()
-            || (engine.has_admin_output()
-                && active_resend.is_none()
-                && !engine.has_pending_resends())
-        {
+        if engine.should_leave_loop() || (engine.has_admin_output() && !engine.has_resend_work()) {
             continue 'session;
         }
 
-        // Pick up next resend range from engine's queue
-        if active_resend.is_none() {
-            active_resend = engine.take_pending_resend();
-        }
-        match engine.maybe_complete_pending_reset(active_resend.is_none(), storage) {
+        engine.activate_pending_resend();
+        match engine.maybe_complete_pending_reset(storage) {
             Ok(true) => {
                 check_session_timeouts(&mut timers, engine);
                 continue 'session;
@@ -976,7 +842,7 @@ async fn run_session_loop<M, R, W, S, H>(
         // not whether the queue is non-empty: messages sitting beyond a gap
         // that is still open are not processable, and spinning on them would
         // busy-loop the session.
-        if active_resend.is_some()
+        if engine.has_resend_work()
             || engine.has_queued_message(storage.next_target_msg_seq_num().get())
         {
             continue;
@@ -1010,17 +876,14 @@ async fn run_session_loop<M, R, W, S, H>(
                         if check_session_timeouts(&mut timers, engine) {
                             continue 'session;
                         }
-                        let result = match engine.on_input(msg, storage) {
+                        let result = match engine.on_input(msg, storage, handler) {
                             Ok(result) => result,
                             Err(_) => break 'session,
                         };
                         if dispatch_input_result(result, engine, storage, handler).await.is_err() {
                             break 'session;
                         }
-                        if engine
-                            .maybe_complete_pending_reset(active_resend.is_none(), storage)
-                            .is_err()
-                        {
+                        if engine.maybe_complete_pending_reset(storage).is_err() {
                             break 'session;
                         }
                         check_session_timeouts(&mut timers, engine);
@@ -1029,17 +892,10 @@ async fn run_session_loop<M, R, W, S, H>(
                         if check_session_timeouts(&mut timers, engine) {
                             continue 'session;
                         }
-                        let result = match engine.on_deserialize_error(error, storage) {
-                            Ok(result) => result,
-                            Err(_) => break 'session,
-                        };
-                        if dispatch_input_result(result, engine, storage, handler).await.is_err() {
+                        if engine.on_deserialize_error(error, storage, handler).is_err() {
                             break 'session;
                         }
-                        if engine
-                            .maybe_complete_pending_reset(active_resend.is_none(), storage)
-                            .is_err()
-                        {
+                        if engine.maybe_complete_pending_reset(storage).is_err() {
                             break 'session;
                         }
                         check_session_timeouts(&mut timers, engine);
@@ -1094,9 +950,7 @@ async fn run_session_loop<M, R, W, S, H>(
             }, if (engine.is_logged_on()
                     && !engine.accepts_app_sends()
                     && max_outbound_queued_messages.is_some())
-                || (active_resend.is_none()
-                    && !engine.has_pending_resends()
-                    && engine.accepts_app_sends()) => {
+                || (!engine.has_resend_work() && engine.accepts_app_sends()) => {
                 if let Some(msg) = msg {
                     if engine.prepare_user_send(msg, storage, handler).is_err() {
                         break 'session;

@@ -11,14 +11,14 @@ use std::{
 };
 
 use easyfix_core::{
-    base_messages::{AdminBase, MsgTypeBase},
+    base_messages::{AdminBase, LogonBase, MsgTypeBase, ResendRequestBase, SequenceResetBase},
     basic_types::{FixStr, FixString, MsgTypeField, NonZeroSeqNum, SeqNum, SessionStatusField},
     fix_str,
-    message::{DeserializeError, SessionMessage},
+    message::SessionMessage,
     serializer::SerializeError,
 };
 use thiserror::Error;
-use tracing::{error, info, warn};
+use tracing::{Span, error, info, info_span, warn};
 
 use crate::{
     application::{EndContext, SessionEnd, SessionEndReason, Termination, TimeoutKind},
@@ -42,9 +42,9 @@ mod tests;
 
 pub(crate) use logon::supports_seq_num_reset;
 pub(crate) use output::AdminStep;
-pub(crate) use recovery::validate_gap_fill_fits;
+pub(crate) use recovery::{ResendStep, validate_gap_fill_fits};
 use transient_arena::TransientArena;
-use validation::{ValidationFailure, ValidationResult, VerifyError};
+use validation::VerifyError;
 
 /// Remaining work after processing an accepted message or a validation refusal.
 #[derive(Debug)]
@@ -69,22 +69,39 @@ pub(crate) enum PendingOutput {
     Transient(Range<usize>),
 }
 
+/// Owned admin-body projection carried from validation across the async
+/// `on_admin_msg_in` callback into [`SessionEngine::process_admin_input`].
+#[derive(Debug)]
+pub(crate) enum ValidatedAdmin {
+    Heartbeat { test_req_id: Option<FixString> },
+    TestRequest { test_req_id: FixString },
+    ResendRequest(ResendRequestBase),
+    Reject,
+    SequenceReset(SequenceResetBase),
+    Logout,
+    Logon(LogonBase),
+}
+
+pub(super) fn msg_span(dir: &'static str, msg_type: MsgTypeField, seq_num: SeqNum) -> Span {
+    info_span!("msg", dir, %msg_type, seq_num)
+}
+
 /// Result of processing an inbound message.
 #[derive(Debug)]
 pub(crate) enum InputResult<M> {
-    /// Decoded message refused by session validation; reaction is deferred.
-    ValidationError {
-        msg: Box<M>,
-        failure: ValidationFailure,
-    },
-    /// Engine handled internally, no callback needed.
+    /// Engine handled internally, no async callback needed.
     Handled,
-    /// Application message - call on_app_msg_in.
-    AppMsg(Box<M>),
-    /// Admin message - call on_admin_msg_in.
-    AdminMsg(Box<M>),
-    /// Deserialization error - call on_input_error with InputError::Deserialize.
-    Error(DeserializeError),
+    /// Validated message ready for the async application callback inside
+    /// `span`. `admin` is `Some` for administrative messages (`on_admin_msg_in`
+    /// -> [`SessionEngine::process_admin_input`]) and `None` for application
+    /// messages (`on_app_msg_in` -> [`SessionEngine::process_app_input`]).
+    Deliver {
+        msg: Box<M>,
+        seq_num: SeqNum,
+        msg_type: MsgTypeField,
+        admin: Option<ValidatedAdmin>,
+        span: Span,
+    },
 }
 
 /// The session has latched an unrecoverable storage or replay failure.
@@ -209,6 +226,8 @@ struct SessionState<M> {
     // `Int`, adopted as-is (no upper bound, see `check_heart_bt_int`), and
     // `u64` is what `Duration::from_secs` takes.
     heartbeat_interval: Option<NonZeroU64>,
+    /// Active outbound resend range currently being replayed.
+    active_resend: Option<RangeInclusive<SeqNum>>,
     /// Range of sequence numbers we've requested the peer to resend
     /// (via ResendRequest). Used for suppression of redundant requests.
     resend_range: Option<RangeInclusive<SeqNum>>,
@@ -241,6 +260,7 @@ impl<M> SessionState<M> {
             grace_period_test_req_ids: HashSet::new(),
             next_expected_msg_seq_num: None,
             heartbeat_interval: None,
+            active_resend: None,
             resend_range: None,
             inbound_recovery: None,
             queue: BTreeMap::new(),
@@ -667,6 +687,18 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.begin_disconnect(SessionEndReason::ApplicationForcedDisconnect);
     }
 
+    /// Complete an inbound processing step once its protocol reaction and any
+    /// application callback have finished. Skipped on fatal storage or replay
+    /// errors.
+    pub(super) fn finish_input_step<S: MessagesStorage>(&mut self, storage: &S) {
+        if self.has_fatal_error() {
+            return;
+        }
+        self.end_session_if_reset_ack_number_consumed(storage);
+        self.end_session_if_target_numbering_exhausted(storage);
+        self.request_next_queued_gap(storage);
+    }
+
     /// End the session when the incoming counter reaches `SeqNum::MAX`.
     ///
     /// Called once per processed input, after the protocol handlers have run.
@@ -703,7 +735,7 @@ impl<M: SessionMessage> SessionEngine<M> {
     //
     // The counter itself preserves exhaustion across reconnects. This also
     // handles SequenceReset raising NextNumIn directly to MAX.
-    pub(crate) fn end_session_if_target_numbering_exhausted<S: MessagesStorage>(
+    pub(super) fn end_session_if_target_numbering_exhausted<S: MessagesStorage>(
         &mut self,
         storage: &S,
     ) {
@@ -735,10 +767,7 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// Stop an unconfirmed reset if a completed input used up the number
     /// reserved for its acknowledgement. Call only after the callback and
     /// its decision have been fully applied.
-    pub(crate) fn end_session_if_reset_ack_number_consumed<S: MessagesStorage>(
-        &mut self,
-        storage: &S,
-    ) {
+    fn end_session_if_reset_ack_number_consumed<S: MessagesStorage>(&mut self, storage: &S) {
         if self.should_disconnect()
             || !self.state.local_reset_unconfirmed
             || !matches!(

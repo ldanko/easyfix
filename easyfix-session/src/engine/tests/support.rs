@@ -2,7 +2,6 @@ use std::{
     collections::VecDeque,
     future::Future,
     mem,
-    ops::RangeInclusive,
     pin::pin,
     ptr,
     task::{Context, Poll, Waker},
@@ -11,7 +10,7 @@ use std::{
 
 use easyfix_core::{
     base_messages::MsgTypeBase,
-    basic_types::{MsgTypeField, NonZeroSeqNum, SeqNum},
+    basic_types::{MsgTypeField, SeqNum},
     deserializer::raw_message,
     message::{DeserializeError, HeaderAccess, SessionMessage},
     serializer::SerializeError,
@@ -22,7 +21,7 @@ use crate::{
     application::{
         InputAction, InputError, SessionEnd, SessionHandler, Termination, ValidationError,
     },
-    engine::{AdminStep, FatalError, InputResult, PendingOutput, SessionEngine},
+    engine::{AdminStep, FatalError, InputResult, PendingOutput, ResendStep, SessionEngine},
     initiator::SessionStart,
     io::{ControlMsg, sender::Sender, time::TimerBackend},
     messages_storage::{InMemoryStorage, MessagesStorage},
@@ -252,7 +251,6 @@ pub(super) struct EngineDriver<S = InMemoryStorage> {
     engine: SessionEngine<Message>,
     storage: S,
     handler: TestHandler,
-    active_resend: Option<RangeInclusive<SeqNum>>,
     staged_app: VecDeque<Box<Message>>,
     opened: bool,
     last_raw_wire: Vec<Vec<u8>>,
@@ -296,7 +294,6 @@ impl<S: MessagesStorage> EngineDriver<S> {
             engine,
             storage,
             handler: TestHandler::default(),
-            active_resend: None,
             staged_app: VecDeque::new(),
             opened: logged_on,
             last_raw_wire: Vec::new(),
@@ -321,7 +318,9 @@ impl<S: MessagesStorage> EngineDriver<S> {
     pub(super) fn step_input(&mut self, msg: Box<Message>) -> Vec<Message> {
         self.last_raw_wire.clear();
         let mut out = Vec::new();
-        if let Ok(result) = self.engine.on_input(msg, &mut self.storage)
+        if let Ok(result) = self
+            .engine
+            .on_input(msg, &mut self.storage, &mut self.handler)
             && self.dispatch_input_result(result).is_ok()
         {
             self.finish_step(&mut out);
@@ -333,8 +332,10 @@ impl<S: MessagesStorage> EngineDriver<S> {
     pub(super) fn step_deserialize_error(&mut self, error: DeserializeError) -> Vec<Message> {
         self.last_raw_wire.clear();
         let mut out = Vec::new();
-        if let Ok(result) = self.engine.on_deserialize_error(error, &mut self.storage)
-            && self.dispatch_input_result(result).is_ok()
+        if self
+            .engine
+            .on_deserialize_error(error, &mut self.storage, &mut self.handler)
+            .is_ok()
         {
             self.finish_step(&mut out);
         }
@@ -351,8 +352,7 @@ impl<S: MessagesStorage> EngineDriver<S> {
         if self.engine.should_leave_loop()
             || self.engine.has_fatal_error()
             || !self.engine.accepts_app_sends()
-            || self.active_resend.is_some()
-            || self.engine.has_pending_resends()
+            || self.engine.has_resend_work()
         {
             return out;
         }
@@ -493,45 +493,36 @@ impl<S: MessagesStorage> EngineDriver<S> {
     }
 
     fn dispatch_input_result(&mut self, result: InputResult<Message>) -> Result<(), FatalError> {
-        if self.engine.has_fatal_error() {
-            return Err(FatalError);
-        }
-        match result {
-            InputResult::ValidationError { msg, failure } => {
-                self.handler.on_input_error(InputError::Validation {
-                    msg: &msg,
-                    error: &failure.error,
-                });
-                self.engine
-                    .process_validation_failure(msg, failure, &mut self.storage)?;
-            }
-            InputResult::Handled => {}
-            InputResult::AppMsg(msg) => {
-                let ref_seq_num = msg.msg_seq_num();
-                let ref_msg_type = SessionMessage::msg_type(&*msg);
-                let action = poll_ready(self.handler.on_app_msg_in(msg));
-                self.engine.process_app_input(
-                    ref_seq_num,
-                    ref_msg_type,
+        let InputResult::Deliver {
+            msg,
+            seq_num,
+            msg_type,
+            admin,
+            span,
+        } = result
+        else {
+            return Ok(());
+        };
+
+        let _entered = span.enter();
+        match admin {
+            Some(admin) => {
+                let action = poll_ready(self.handler.on_admin_msg_in(&msg));
+                self.engine.process_admin_input(
+                    msg,
+                    seq_num,
+                    msg_type,
+                    admin,
                     action,
                     &mut self.storage,
-                )?;
+                )
             }
-            InputResult::AdminMsg(msg) => {
-                let action = poll_ready(self.handler.on_admin_msg_in(&msg));
+            None => {
+                let action = poll_ready(self.handler.on_app_msg_in(msg));
                 self.engine
-                    .process_admin_input(msg, action, &mut self.storage)?;
-            }
-            InputResult::Error(error) => {
-                self.handler.on_input_error(InputError::Deserialize(&error));
+                    .process_app_input(seq_num, msg_type, action, &mut self.storage)
             }
         }
-        self.engine
-            .end_session_if_reset_ack_number_consumed(&self.storage);
-        self.engine
-            .end_session_if_target_numbering_exhausted(&self.storage);
-        self.engine.request_next_queued_gap(&self.storage);
-        Ok(())
     }
 
     fn settle(&mut self, out: &mut Vec<Message>) {
@@ -541,8 +532,7 @@ impl<S: MessagesStorage> EngineDriver<S> {
             }
             if self.engine.should_leave_loop() {
                 if self.engine.drains_app_sends_before_disconnect()
-                    && self.active_resend.is_none()
-                    && !self.engine.has_pending_resends()
+                    && !self.engine.has_resend_work()
                 {
                     let count = self.staged_app.len();
                     for _ in 0..count {
@@ -560,7 +550,7 @@ impl<S: MessagesStorage> EngineDriver<S> {
                 break;
             }
 
-            let had_output = if self.active_resend.is_some() || self.engine.has_pending_resends() {
+            let had_output = if self.engine.has_resend_work() {
                 self.flush_output(out)
             } else {
                 self.drain_and_flush_admin_output(out)
@@ -572,13 +562,9 @@ impl<S: MessagesStorage> EngineDriver<S> {
                 continue;
             }
 
-            if self.active_resend.is_none() {
-                self.active_resend = self.engine.take_pending_resend();
-            }
-
-            if self.active_resend.is_some() {
+            if self.engine.has_resend_work() {
                 let mut progressed = false;
-                while self.active_resend.is_some() {
+                while self.engine.has_resend_work() {
                     match self.process_one_resend() {
                         Ok(true) => {
                             progressed = true;
@@ -591,27 +577,16 @@ impl<S: MessagesStorage> EngineDriver<S> {
                         Err(()) => return,
                     }
                 }
-                if self.active_resend.is_none() && self.engine.has_accumulated_resend_gap() {
-                    if self.engine.flush_resend_gap().is_err() {
-                        return;
-                    }
-                    self.flush_output(out);
-                    if self.engine.has_fatal_error() {
-                        return;
-                    }
-                    progressed = true;
-                }
-                if progressed || self.engine.has_pending_resends() || self.engine.has_admin_output()
-                {
+                if progressed || self.engine.has_resend_work() || self.engine.has_admin_output() {
                     continue;
                 }
             }
 
-            if !self.engine.has_admin_output()
-                && self.active_resend.is_none()
-                && !self.engine.has_pending_resends()
-            {
-                match self.engine.next_queued_message(&mut self.storage) {
+            if !self.engine.has_admin_output() && !self.engine.has_resend_work() {
+                match self
+                    .engine
+                    .next_queued_message(&mut self.storage, &mut self.handler)
+                {
                     Ok(Some(result)) => {
                         if self.dispatch_input_result(result).is_err() {
                             break;
@@ -623,10 +598,7 @@ impl<S: MessagesStorage> EngineDriver<S> {
                 }
             }
 
-            match self
-                .engine
-                .maybe_complete_pending_reset(self.active_resend.is_none(), &mut self.storage)
-            {
+            match self.engine.maybe_complete_pending_reset(&mut self.storage) {
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(_) => break,
@@ -707,63 +679,22 @@ impl<S: MessagesStorage> EngineDriver<S> {
     }
 
     fn process_one_resend(&mut self) -> Result<bool, ()> {
-        if self.engine.has_fatal_error() {
-            return Err(());
-        }
-        let Some(range) = &self.active_resend else {
-            return Ok(false);
-        };
-        let seq_num = *range.start();
-        let range_end = *range.end();
-        if seq_num > range_end {
-            self.active_resend = None;
-            return Ok(false);
-        }
-
-        let mut advance = true;
-        if !self.engine.session_settings().persist_messages {
-            self.engine.accumulate_resend_gap(seq_num);
-        } else {
-            let (Some(seq), Some(end)) =
-                (NonZeroSeqNum::new(seq_num), NonZeroSeqNum::new(range_end))
-            else {
-                let _ = self
-                    .engine
-                    .fail_storage("replay range", &"zero sequence number");
-                return Err(());
-            };
-            let bytes = match poll_ready(self.storage.fetch(seq, end)) {
-                Ok(bytes) => bytes.to_vec(),
-                Err(err) => {
-                    let _ = self.engine.fail_storage("fetch for replay", &err);
-                    return Err(());
-                }
-            };
-            match Message::from_bytes(&bytes) {
-                Ok(msg) => {
-                    let should_gap_fill =
-                        self.engine.resend_as_gap_fill(&msg) || self.handler.should_gap_fill(&msg);
-                    if should_gap_fill {
-                        self.engine.accumulate_resend_gap(seq_num);
-                    } else if self.engine.has_accumulated_resend_gap() {
-                        if self.engine.flush_resend_gap().is_err() {
-                            return Err(());
-                        }
-                        advance = false;
-                    } else if self.engine.process_resend_message(seq_num, &bytes).is_err() {
+        match self.engine.next_resend_step().map_err(|_| ())? {
+            ResendStep::Done => Ok(false),
+            ResendStep::Advanced => Ok(true),
+            ResendStep::Fetch { seq, end } => {
+                let bytes = match poll_ready(self.storage.fetch(seq, end)) {
+                    Ok(bytes) => bytes.to_vec(),
+                    Err(err) => {
+                        let _ = self.engine.fail_storage("fetch for replay", &err);
                         return Err(());
                     }
-                }
-                Err(err) => {
-                    let _ = self.engine.fail_storage("decode replay", &err);
-                    return Err(());
-                }
+                };
+                self.engine
+                    .process_resend_bytes(&bytes, &mut self.handler)
+                    .map_err(|_| ())?;
+                Ok(true)
             }
         }
-
-        if advance {
-            self.active_resend = (seq_num < range_end).then(|| (seq_num + 1)..=range_end);
-        }
-        Ok(true)
     }
 }

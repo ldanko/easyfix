@@ -6,18 +6,22 @@ use easyfix_core::{
     base_messages::{
         AdminBase, EncryptMethodBase, HeaderBase, LogonBase, MsgTypeBase, SessionStatusBase,
     },
-    basic_types::{FixStr, FixString, Int, Length, MsgTypeField, NonZeroSeqNum, SeqNum},
+    basic_types::{
+        FixStr, FixString, Int, Length, MsgTypeField, NonZeroSeqNum, SeqNum, SessionStatusField,
+    },
     fix_str,
     message::SessionMessage,
 };
 use tracing::{error, info, warn};
 
 use super::{
-    FatalError, HandlerResult, LogonState, SessionEngine, ValidationFailure, ValidationResult,
-    validation::SequenceAction,
+    FatalError, HandlerResult, LogonState, SessionEngine,
+    validation::{HeaderCheck, notify_validation_error},
 };
 use crate::{
-    application::{TimeoutKind, ValidationError, invalid_heart_bt_int_text},
+    application::{
+        SessionEndReason, SessionHandler, TimeoutKind, ValidationError, invalid_heart_bt_int_text,
+    },
     initiator::SessionStart,
     messages_storage::MessagesStorage,
     settings::SessionSettings,
@@ -166,24 +170,69 @@ impl<M: SessionMessage> SessionEngine<M> {
     }
 
     /// Validate a Logon before passing it to application input.
-    pub(super) fn on_logon<S: MessagesStorage>(
+    pub(super) fn on_logon<S: MessagesStorage, H: SessionHandler<M>>(
         &mut self,
+        msg: &M,
         header: &HeaderBase<'_>,
-        logon: LogonBase,
+        logon: &LogonBase,
         storage: &mut S,
-    ) -> Result<Option<ValidationResult>, FatalError> {
-        self.validate_logon(header, logon, storage)
+        handler: &mut H,
+    ) -> Result<Option<HandlerResult>, FatalError> {
+        self.validate_logon(msg, header, logon, storage, handler)
+    }
+
+    fn refuse_logon<H: SessionHandler<M>>(
+        &mut self,
+        msg: &M,
+        seq_num: SeqNum,
+        error: ValidationError,
+        text: Cow<'static, FixStr>,
+        session_status: Option<SessionStatusField>,
+        handler: &mut H,
+    ) -> HandlerResult {
+        notify_validation_error(Some((msg, handler)), &error);
+        self.refuse_with_logout(
+            MsgTypeBase::Logon.into(),
+            seq_num,
+            &error,
+            text,
+            session_status,
+            SessionEndReason::InvalidLogonState,
+        )
+    }
+
+    fn refuse_logon_consuming<S: MessagesStorage, H: SessionHandler<M>>(
+        &mut self,
+        msg: &M,
+        seq_num: SeqNum,
+        error: ValidationError,
+        text: Cow<'static, FixStr>,
+        storage: &mut S,
+        handler: &mut H,
+    ) -> Result<HandlerResult, FatalError> {
+        notify_validation_error(Some((msg, handler)), &error);
+        self.consume_seq_num(MsgTypeBase::Logon.into(), seq_num, storage)?;
+        Ok(self.refuse_with_logout(
+            MsgTypeBase::Logon.into(),
+            seq_num,
+            &error,
+            text,
+            None,
+            SessionEndReason::InvalidLogonState,
+        ))
     }
 
     /// Validate the header, reset permission, acknowledgement shape and body.
     /// A valid ACK confirms our local reset before the remaining body checks;
     /// retransmitted peer resets only participate in recovery.
-    pub(super) fn validate_logon<S: MessagesStorage>(
+    fn validate_logon<S: MessagesStorage, H: SessionHandler<M>>(
         &mut self,
+        msg: &M,
         header: &HeaderBase<'_>,
-        logon: LogonBase,
+        logon: &LogonBase,
         storage: &mut S,
-    ) -> Result<Option<ValidationResult>, FatalError> {
+        handler: &mut H,
+    ) -> Result<Option<HandlerResult>, FatalError> {
         let reset_seq_num_flag = logon.reset_seq_num_flag.unwrap_or(false);
 
         // Verify the header before judging reset permission and ACK fields.
@@ -193,18 +242,19 @@ impl<M: SessionMessage> SessionEngine<M> {
             header,
             MsgTypeField::from(MsgTypeBase::Logon),
             storage,
-            false,
-            !self.state.local_reset_unconfirmed,
-            reset_seq_num_flag,
-        ) {
+            Some((msg, handler)),
+            HeaderCheck {
+                too_high: false,
+                too_low: !self.state.local_reset_unconfirmed,
+                reset_pending: reset_seq_num_flag,
+            },
+        )? {
             return Ok(Some(hr));
         }
 
         if self.state.local_reset_unconfirmed {
-            if let Err(failure) =
-                self.confirm_local_reset(header, &logon, storage.next_sender_msg_seq_num().get())
-            {
-                return Ok(Some(ValidationResult::Failure(failure)));
+            if let Some(hr) = self.confirm_local_reset(msg, header, logon, storage, handler)? {
+                return Ok(Some(hr));
             }
         } else if reset_seq_num_flag
             && self.answers_logon()
@@ -214,54 +264,63 @@ impl<M: SessionMessage> SessionEngine<M> {
                 .process_retransmitted_reset_logon(header, storage)
                 .map(Some);
         } else if reset_seq_num_flag
-            && let Some(failure) = self.check_peer_reset(header.msg_seq_num)
+            && let Some(hr) = self.check_peer_reset(msg, header.msg_seq_num, handler)
         {
-            return Ok(Some(ValidationResult::Failure(failure)));
+            return Ok(Some(hr));
         }
 
-        Ok(self
-            .check_logon_body(logon, storage.next_sender_msg_seq_num().get())
-            .err()
-            .map(ValidationResult::Failure))
+        self.check_logon_body(msg, header.msg_seq_num, logon, storage, handler)
     }
 
     /// Confirm an outstanding local reset from a Logon with a validated header.
     /// Leaves confirmation pending on failure; remaining body checks run later.
-    fn confirm_local_reset(
+    fn confirm_local_reset<S: MessagesStorage, H: SessionHandler<M>>(
         &mut self,
+        msg: &M,
         header: &HeaderBase<'_>,
         logon: &LogonBase,
-        next_sender: SeqNum,
-    ) -> Result<(), ValidationFailure> {
+        storage: &mut S,
+        handler: &mut H,
+    ) -> Result<Option<HandlerResult>, FatalError> {
         if header.poss_dup_flag.unwrap_or(false) {
-            return Err(self.validation_failure(
-                ValidationError::InvalidSeqNumReset,
-                Some(Cow::Borrowed(fix_str!(
-                    "Retransmitted Logon cannot acknowledge sequence number reset"
-                ))),
-                SequenceAction::Consume,
-                None,
-            ));
+            return self
+                .refuse_logon_consuming(
+                    msg,
+                    header.msg_seq_num,
+                    ValidationError::InvalidSeqNumReset,
+                    Cow::Borrowed(fix_str!(
+                        "Retransmitted Logon cannot acknowledge sequence number reset"
+                    )),
+                    storage,
+                    handler,
+                )
+                .map(Some);
         }
         if !logon.reset_seq_num_flag.unwrap_or(false) || header.msg_seq_num != 1 {
-            return Err(self.validation_failure(
+            return Ok(Some(self.refuse_logon(
+                msg,
+                header.msg_seq_num,
                 ValidationError::InvalidSeqNumReset,
-                Some(Cow::Borrowed(fix_str!(
+                Cow::Borrowed(fix_str!(
                     "Sequence number reset acknowledgement requires ResetSeqNumFlag=Y and MsgSeqNum=1"
-                ))),
-                SequenceAction::Preserve,
+                )),
                 None,
-            ));
+                handler,
+            )));
         }
         // A too-high 789 contradicts the reset acknowledgement itself.
         // Zero is judged later as an invalid body value after confirmation.
+        let next_sender = storage.next_sender_msg_seq_num().get();
         if self.session_settings.enable_next_expected_msg_seq_num
-            && let Some(failure) = self.check_logon_next_expected_range(
+            && let Some(hr) = self.check_logon_next_expected_range(
+                msg,
+                header.msg_seq_num,
                 logon.next_expected_msg_seq_num.filter(|seq| *seq != 0),
                 next_sender,
+                handler,
             )
         {
-            return Err(failure);
+            return Ok(Some(hr));
         }
         if !self.state.queue.is_empty() {
             error!("discarding queued input after peer confirmed our sequence number reset");
@@ -270,7 +329,7 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.state.resend_range = None;
         self.state.inbound_recovery = None;
         self.state.local_reset_unconfirmed = false;
-        Ok(())
+        Ok(None)
     }
 
     /// Apply only sequence recovery for a retransmitted peer reset Logon.
@@ -279,22 +338,27 @@ impl<M: SessionMessage> SessionEngine<M> {
         &mut self,
         header: &HeaderBase<'_>,
         storage: &mut S,
-    ) -> Result<ValidationResult, FatalError> {
+    ) -> Result<HandlerResult, FatalError> {
         // A retransmitted reset carries old numbering, not permission to
         // discard the current session again. Its body is not applied.
         let next_target = storage.next_target_msg_seq_num().get();
         if next_target == SeqNum::MAX || Self::check_seq_num_too_low(header, next_target).is_err() {
-            return Ok(ValidationResult::Handled);
+            return Ok(HandlerResult::Handled);
         }
         if header.msg_seq_num > next_target {
-            return Ok(ValidationResult::Enqueue);
+            return Ok(HandlerResult::Enqueue);
         }
         self.consume_seq_num(MsgTypeBase::Logon.into(), header.msg_seq_num, storage)?;
-        Ok(ValidationResult::Handled)
+        Ok(HandlerResult::Handled)
     }
 
     /// Check the numbering and permission for a new peer reset request.
-    fn check_peer_reset(&self, seq_num: SeqNum) -> Option<ValidationFailure> {
+    fn check_peer_reset<H: SessionHandler<M>>(
+        &mut self,
+        msg: &M,
+        seq_num: SeqNum,
+        handler: &mut H,
+    ) -> Option<HandlerResult> {
         let (error, text) = if self.state.pending_local_reset.is_some() {
             (
                 ValidationError::SeqNumResetNotAllowed,
@@ -334,64 +398,53 @@ impl<M: SessionMessage> SessionEngine<M> {
             return None;
         };
         error!("{text}");
-        Some(self.validation_failure(error, Some(text), SequenceAction::Preserve, None))
+        Some(self.refuse_logon(msg, seq_num, error, text, None, handler))
     }
 
     /// Check Logon parameters after header and reset validation.
-    fn check_logon_body(
-        &self,
-        logon: LogonBase,
-        next_sender: SeqNum,
-    ) -> Result<(), ValidationFailure> {
+    fn check_logon_body<S: MessagesStorage, H: SessionHandler<M>>(
+        &mut self,
+        msg: &M,
+        seq_num: SeqNum,
+        logon: &LogonBase,
+        storage: &mut S,
+        handler: &mut H,
+    ) -> Result<Option<HandlerResult>, FatalError> {
         // The peer's MaxMessageSize(383) is deliberately not judged here -
         // see `SessionSettings::max_message_size`. It reaches the
         // application inside the Logon, ahead of the state transition in
         // `process_logon`, so refusing it is `InputAction::Logout` away.
-        if let Some(failure) = self.check_encrypt_method(logon.encrypt_method_raw) {
-            return Err(failure);
+        if let Some(hr) =
+            self.check_encrypt_method(msg, seq_num, logon.encrypt_method_raw, storage, handler)?
+        {
+            return Ok(Some(hr));
         }
 
         // A Reject consumes the expected incoming number, but none of the
         // body checks may discard storage for a peer's reset request.
-        let heart_bt_secs = self.check_heart_bt_int(logon.heart_bt_int)?;
-        let acknowledge = self.answers_logon();
-        let first_logon = matches!(self.state.logon_state, LogonState::Idle);
-        let expected_heart_bt_secs = self.state.heartbeat_interval.map_or(0, NonZeroU64::get);
-        if !first_logon && heart_bt_secs != expected_heart_bt_secs {
-            let text = if acknowledge {
-                self.state.heartbeat_interval.map_or_else(
-                    || Cow::Borrowed(fix_str!("Invalid HeartBtInt(108)")),
-                    |interval| Cow::Owned(invalid_heart_bt_int_text(interval)),
-                )
-            } else {
-                Cow::Owned(FixString::from_ascii_lossy(format!(
-                    "HeartBtInt(108) not echoed: expected {expected_heart_bt_secs}, got {heart_bt_secs}"
-                ).into_bytes()))
-            };
-            error!("{text}");
-            return Err(self.validation_failure(
-                ValidationError::HeartBtIntMismatch {
-                    expected: expected_heart_bt_secs,
-                },
-                Some(text),
-                SequenceAction::Preserve,
-                None,
-            ));
+        if let Some(hr) =
+            self.check_heart_bt_int(msg, seq_num, logon.heart_bt_int, storage, handler)?
+        {
+            return Ok(Some(hr));
         }
 
         if self.session_settings.enable_next_expected_msg_seq_num {
-            let next_sender = if logon.reset_seq_num_flag.unwrap_or(false) && acknowledge {
+            let next_sender = if logon.reset_seq_num_flag.unwrap_or(false) && self.answers_logon() {
                 1
             } else {
-                next_sender
+                storage.next_sender_msg_seq_num().get()
             };
-            if let Some(failure) =
-                self.check_logon_next_expected_range(logon.next_expected_msg_seq_num, next_sender)
-            {
-                return Err(failure);
+            if let Some(hr) = self.check_logon_next_expected_range(
+                msg,
+                seq_num,
+                logon.next_expected_msg_seq_num,
+                next_sender,
+                handler,
+            ) {
+                return Ok(Some(hr));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Whether the session answers an incoming Logon with an acknowledgement
@@ -416,12 +469,10 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// request or complete our exchange.
     pub(super) fn process_logon<S: MessagesStorage>(
         &mut self,
-        header: &HeaderBase<'_>,
+        msg_seq_num: SeqNum,
         logon: LogonBase,
         storage: &mut S,
     ) -> Result<HandlerResult, FatalError> {
-        let msg_seq_num = header.msg_seq_num;
-
         let reset_seq_num_flag = logon.reset_seq_num_flag.unwrap_or(false);
         let heart_bt_int = logon.heart_bt_int;
         let next_expected_msg_seq_num = logon.next_expected_msg_seq_num;
@@ -547,11 +598,14 @@ impl<M: SessionMessage> SessionEngine<M> {
     // Runs before the one consumer of the peer's tag 789, the implicit
     // resend. Zero has to die here: processing it would queue a resend
     // from 0 and put a gap-fill stamped MsgSeqNum(34)=0 on the wire.
-    fn check_logon_next_expected_range(
-        &self,
+    fn check_logon_next_expected_range<H: SessionHandler<M>>(
+        &mut self,
+        msg: &M,
+        seq_num: SeqNum,
         next_expected_msg_seq_num: Option<SeqNum>,
         next_sender: SeqNum,
-    ) -> Option<ValidationFailure> {
+        handler: &mut H,
+    ) -> Option<HandlerResult> {
         let next_expected = next_expected_msg_seq_num?;
         let (session_status, text): (_, Cow<'static, FixStr>) = if next_expected == 0 {
             (
@@ -574,18 +628,27 @@ impl<M: SessionMessage> SessionEngine<M> {
         };
 
         error!("{text}");
-        Some(self.validation_failure(
+        Some(self.refuse_logon(
+            msg,
+            seq_num,
             ValidationError::InvalidNextExpectedMsgSeqNum { next_sender },
-            Some(text),
-            SequenceAction::Preserve,
+            text,
             session_status,
+            handler,
         ))
     }
 
     /// Refuse a nonzero EncryptMethod before application input.
-    fn check_encrypt_method(&self, encrypt_method: Int) -> Option<ValidationFailure> {
+    fn check_encrypt_method<S: MessagesStorage, H: SessionHandler<M>>(
+        &mut self,
+        msg: &M,
+        seq_num: SeqNum,
+        encrypt_method: Int,
+        storage: &mut S,
+        handler: &mut H,
+    ) -> Result<Option<HandlerResult>, FatalError> {
         if encrypt_method == EncryptMethodBase::None as Int {
-            return None;
+            return Ok(None);
         }
 
         // Refuse the Logon without attempting encryption negotiation. The
@@ -596,38 +659,84 @@ impl<M: SessionMessage> SessionEngine<M> {
                 .into_bytes(),
         );
         error!("{text}");
-        Some(self.validation_failure(
+        self.refuse_logon_consuming(
+            msg,
+            seq_num,
             ValidationError::UnsupportedEncryptMethod,
-            Some(Cow::Owned(text)),
-            SequenceAction::Consume,
-            None,
-        ))
+            Cow::Owned(text),
+            storage,
+            handler,
+        )
+        .map(Some)
     }
 
-    /// Reject a negative HeartBtInt(108); zero disables regular heartbeats
-    /// (FIX Transport Section 5.1). The caller separately checks consistency
-    /// with the interval already in force on the connection.
+    /// Reject a negative `HeartBtInt(108)` or, after the first Logon, a value
+    /// that disagrees with the interval already in force (FIX Transport
+    /// Section 5.1). Zero disables regular heartbeats.
     ///
-    /// Returns the value as seconds when it is usable, or a deferred refusal.
-    // Runs before any reset: refusal preserves the old history, but its
-    // Reject consumes an expected incoming number and its Logout an outgoing one.
-    fn check_heart_bt_int(&self, heart_bt_int: Int) -> Result<u64, ValidationFailure> {
+    /// Returns `Ok(None)` when `HeartBtInt(108)` is valid and consistent, or
+    /// `Ok(Some(hr))` with the refusal outcome.
+    // Runs before any reset: refusal preserves the old history, while a
+    // negative value's Reject consumes an expected incoming number and its
+    // Logout an outgoing one.
+    fn check_heart_bt_int<S: MessagesStorage, H: SessionHandler<M>>(
+        &mut self,
+        msg: &M,
+        seq_num: SeqNum,
+        heart_bt_int: Int,
+        storage: &mut S,
+        handler: &mut H,
+    ) -> Result<Option<HandlerResult>, FatalError> {
         // The conversion is the check: every non-negative `Int` fits, and
         // nothing above zero is refused - the spec sets no ceiling.
-        if let Ok(secs) = u64::try_from(heart_bt_int) {
-            return Ok(secs);
+        let Ok(heart_bt_secs) = u64::try_from(heart_bt_int) else {
+            error!("Invalid HeartBtInt {heart_bt_int} (must be >= 0)");
+            let text = fix_str!("Invalid HeartBtInt(108)");
+            // The Reject is Test Cases §4.4.1 Scenario 1S(d)'s optional step 2;
+            // the Logout with Text(58) referencing the error is its step 3, and
+            // that one is not optional.
+            return self
+                .refuse_logon_consuming(
+                    msg,
+                    seq_num,
+                    ValidationError::InvalidHeartBtInt,
+                    Cow::Borrowed(text),
+                    storage,
+                    handler,
+                )
+                .map(Some);
+        };
+
+        let first_logon = matches!(self.state.logon_state, LogonState::Idle);
+        let expected_heart_bt_secs = self.state.heartbeat_interval.map_or(0, NonZeroU64::get);
+        if !first_logon && heart_bt_secs != expected_heart_bt_secs {
+            let text = if self.answers_logon() {
+                self.state.heartbeat_interval.map_or_else(
+                    || Cow::Borrowed(fix_str!("Invalid HeartBtInt(108)")),
+                    |interval| Cow::Owned(invalid_heart_bt_int_text(interval)),
+                )
+            } else {
+                Cow::Owned(FixString::from_ascii_lossy(
+                    format!(
+                        "HeartBtInt(108) not echoed: expected {expected_heart_bt_secs}, got {heart_bt_secs}"
+                    )
+                    .into_bytes(),
+                ))
+            };
+            error!("{text}");
+            return Ok(Some(self.refuse_logon(
+                msg,
+                seq_num,
+                ValidationError::HeartBtIntMismatch {
+                    expected: expected_heart_bt_secs,
+                },
+                text,
+                None,
+                handler,
+            )));
         }
-        error!("Invalid HeartBtInt {heart_bt_int} (must be >= 0)");
-        let text = fix_str!("Invalid HeartBtInt(108)");
-        // The Reject is Test Cases §4.4.1 Scenario 1S(d)'s optional step 2;
-        // the Logout with Text(58) referencing the error is its step 3, and
-        // that one is not optional.
-        Err(self.validation_failure(
-            ValidationError::InvalidHeartBtInt,
-            Some(Cow::Borrowed(text)),
-            SequenceAction::Consume,
-            None,
-        ))
+
+        Ok(None)
     }
 
     /// Echo the validated peer HeartBtInt and stage the Logon response.

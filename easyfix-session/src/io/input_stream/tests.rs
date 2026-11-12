@@ -6,7 +6,6 @@ use bytes::BytesMut;
 use easyfix_core::{
     basic_types::NonZeroLength,
     deserializer::{DeserializeErrorKind, GarbledReason},
-    fix_str,
     message::{DeserializeError, HeaderAccess},
     version::Version,
 };
@@ -18,10 +17,8 @@ use tokio::{
     time::timeout,
 };
 
-use super::{
-    FirstMessageEvent, InputEvent, InputStream, invalid_logon_identity, process_garbled_data,
-};
-use crate::{session_id::SessionId, test_helpers};
+use super::{FirstMessageEvent, InputEvent, InputStream, process_garbled_data};
+use crate::test_helpers;
 
 /// Write `bytes`, close the writer, and return an `InputStream` over the read
 /// side. Tests that need the writer open mid-test set up the duplex manually.
@@ -374,127 +371,6 @@ async fn oversized_frame_is_reported_before_its_body_arrives() {
         .expect("the declared length must end the read, not the body")
         .unwrap();
     assert_matches!(event, InputEvent::TooLarge { frame_len } if frame_len == 11 + 7 + 5000 + 7);
-}
-
-// --- invalid_logon_identity: the Scenario 1S(d) identity scan ---
-//
-// All inputs are well-framed (BodyLength and CheckSum are valid) - the
-// scan only ever runs on messages that passed framing but failed
-// decoding.
-
-/// Expected identity for bodies carrying 49=PEER / 56=OWN: the CompIDs
-/// are swapped like `SessionId::from_inbound`.
-fn expected_id() -> SessionId {
-    SessionId::new(
-        Version::FIXT11,
-        fix_str!("OWN").to_owned(),
-        fix_str!("PEER").to_owned(),
-    )
-}
-
-#[test]
-fn scan_recovers_identity_from_invalid_logon() {
-    let bytes = test_helpers::frame_message(
-        "FIXT.1.1",
-        "35=A|49=PEER|56=OWN|34=1|52=20260721-08:00:00.000|98=0|108=XX|",
-    );
-    assert_eq!(invalid_logon_identity(&bytes), Some(expected_id()));
-}
-
-/// A first message of any other type is dropped without a response
-/// (Scenario 2S) - no identity is recovered for it.
-#[test]
-fn scan_yields_no_identity_for_non_logon() {
-    let bytes = test_helpers::frame_message("FIXT.1.1", "35=5|49=PEER|56=OWN|34=1|");
-    assert!(invalid_logon_identity(&bytes).is_none());
-}
-
-/// A header XmlData(213) field may contain arbitrary bytes, including a
-/// fake `<SOH>49=` sequence. The declared XmlDataLen(212) skips the
-/// content wholesale - the fake CompID must never win over the real one.
-#[test]
-fn scan_skips_header_xml_data_content_by_declared_length() {
-    // XmlData content is "ab|49=EV" (8 bytes after SOH replacement).
-    let bytes =
-        test_helpers::frame_message("FIXT.1.1", "35=A|212=8|213=ab|49=EV|49=PEER|56=OWN|34=1|");
-    assert_eq!(invalid_logon_identity(&bytes), Some(expected_id()));
-}
-
-/// A data field without its length field directly before it cannot be
-/// delimited - scanning into its content could fabricate tags, so the
-/// scan gives up.
-#[test]
-fn scan_aborts_on_data_field_without_length_pairing() {
-    let bytes = test_helpers::frame_message("FIXT.1.1", "35=A|213=abc|49=PEER|56=OWN|34=1|");
-    assert!(invalid_logon_identity(&bytes).is_none());
-}
-
-/// A length field not followed by its data field breaks the TagValue
-/// pairing rule - the later data content could not be skipped safely.
-#[test]
-fn scan_aborts_on_length_field_with_broken_pairing() {
-    let bytes = test_helpers::frame_message("FIXT.1.1", "35=A|212=3|49=PEER|56=OWN|34=1|");
-    assert!(invalid_logon_identity(&bytes).is_none());
-}
-
-/// The scan is confined to the standard-header tag set: the first tag
-/// outside it (98 = EncryptMethod, a Logon body field) ends the walk, so
-/// CompIDs placed after it are never collected.
-#[test]
-fn scan_ignores_comp_ids_after_body_start() {
-    let bytes = test_helpers::frame_message("FIXT.1.1", "35=A|34=1|98=0|49=PEER|56=OWN|");
-    assert!(invalid_logon_identity(&bytes).is_none());
-}
-
-/// Body Data fields under tags the session layer does not know (95/96
-/// here) are unreachable - the walk stops at the first body tag, so
-/// their content cannot poison the identity.
-#[test]
-fn scan_never_enters_body_data_fields() {
-    let bytes = test_helpers::frame_message(
-        "FIXT.1.1",
-        "35=A|49=PEER|56=OWN|34=1|98=0|95=8|96=ab|49=EV|108=30|",
-    );
-    assert_eq!(invalid_logon_identity(&bytes), Some(expected_id()));
-}
-
-/// A duplicated identity-relevant tag marks the message as too damaged
-/// to trust.
-#[test]
-fn scan_aborts_on_duplicate_comp_id() {
-    let bytes = test_helpers::frame_message("FIXT.1.1", "35=A|49=PEER|49=PEER|56=OWN|34=1|");
-    assert!(invalid_logon_identity(&bytes).is_none());
-}
-
-/// An unrecognized BeginString yields no `Version`, hence no identity
-/// (the caller's silent drop then matches FIX Session Layer §4.6.4).
-#[test]
-fn scan_aborts_on_unknown_begin_string() {
-    let bytes = test_helpers::frame_message("FOO.1.1", "35=A|49=PEER|56=OWN|34=1|");
-    assert!(invalid_logon_identity(&bytes).is_none());
-}
-
-#[test]
-fn scan_aborts_on_missing_comp_id() {
-    let bytes = test_helpers::frame_message("FIXT.1.1", "35=A|49=PEER|34=1|");
-    assert!(invalid_logon_identity(&bytes).is_none());
-}
-
-/// MsgType(35) must be the third tag on the wire (TagValue encoding) -
-/// a message that opens its body with any other tag yields no identity.
-#[test]
-fn scan_aborts_when_msg_type_is_not_third_tag() {
-    let bytes = test_helpers::frame_message("FIXT.1.1", "49=PEER|35=A|56=OWN|34=1|");
-    assert!(invalid_logon_identity(&bytes).is_none());
-}
-
-/// A malformed tag ends the walkable region like any out-of-domain tag -
-/// identity collected before it stands, bytes after it are never
-/// interpreted.
-#[test]
-fn scan_stops_at_malformed_tag() {
-    let bytes = test_helpers::frame_message("FIXT.1.1", "35=A|49=PEER|56=OWN|garbage-no-equals");
-    assert_eq!(invalid_logon_identity(&bytes), Some(expected_id()));
 }
 
 // --- EOF handling ---

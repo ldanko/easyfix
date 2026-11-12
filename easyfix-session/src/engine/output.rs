@@ -8,9 +8,11 @@ use easyfix_core::{
     message::{MsgCat, SessionMessage},
     serializer::SerializeError,
 };
-use tracing::{error, info_span, warn};
+use tracing::{error, warn};
 
-use super::{AdminOutputKind, FatalError, PendingLocalReset, PendingOutput, SessionEngine};
+use super::{
+    AdminOutputKind, FatalError, PendingLocalReset, PendingOutput, SessionEngine, msg_span,
+};
 use crate::{
     application::{SessionEndReason, SessionHandler},
     messages_storage::{MessagesStorage, StoreError},
@@ -300,13 +302,7 @@ impl<M: SessionMessage> SessionEngine<M> {
             false
         };
 
-        let _span = info_span!(
-            "msg",
-            dir = "out",
-            msg_type = %msg.msg_type(),
-            seq_num = msg.msg_seq_num(),
-        )
-        .entered();
+        let _span = msg_span("out", msg.msg_type(), msg.msg_seq_num()).entered();
 
         match mode {
             OutboundMode::Admin => handler.on_admin_msg_out(&mut msg),

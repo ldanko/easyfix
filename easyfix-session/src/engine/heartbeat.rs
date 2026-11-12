@@ -12,9 +12,13 @@ use easyfix_core::{
 use tracing::warn;
 
 use super::{
-    FatalError, HandlerResult, LogonState, PendingLocalReset, SessionEngine, ValidationResult,
+    FatalError, HandlerResult, LogonState, PendingLocalReset, SessionEngine,
+    validation::HeaderCheck,
 };
-use crate::{application::SessionEndReason, messages_storage::MessagesStorage};
+use crate::{
+    application::{SessionEndReason, SessionHandler},
+    messages_storage::MessagesStorage,
+};
 
 impl<M: SessionMessage> SessionEngine<M> {
     /// Hold new keep-alive TestRequests throughout preparation and ACK wait.
@@ -53,26 +57,25 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.push_admin(AdminBase::TestRequest(TestRequestBase { test_req_id }));
     }
 
-    pub(super) fn on_heartbeat<S: MessagesStorage>(
+    pub(super) fn on_heartbeat<S: MessagesStorage, H: SessionHandler<M>>(
         &mut self,
+        msg: &M,
         header: &HeaderBase<'_>,
-        _heartbeat: HeartbeatBase<'_>,
         storage: &mut S,
-    ) -> Option<ValidationResult> {
+        handler: &mut H,
+    ) -> Result<Option<HandlerResult>, FatalError> {
         self.validate(
             header,
             MsgTypeBase::Heartbeat.into(),
             storage,
-            true,
-            true,
-            false,
+            Some((msg, handler)),
+            HeaderCheck::STRICT,
         )
     }
 
     pub(super) fn process_heartbeat<S: MessagesStorage>(
         &mut self,
-        _header: &HeaderBase<'_>,
-        heartbeat: HeartbeatBase<'_>,
+        test_req_id: Option<&FixStr>,
         storage: &mut S,
     ) -> Result<HandlerResult, FatalError> {
         // Session Layer §4.5.5 (and Transport §5.1 para 3) answers a
@@ -84,7 +87,7 @@ impl<M: SessionMessage> SessionEngine<M> {
         // Testcases §4.5.5 Scenario 6 notes the answer "may not be the next
         // message received", so intervening traffic proves nothing.
         if self.session_settings.verify_test_request_id {
-            if let Some(test_req_id) = heartbeat.test_req_id.as_deref() {
+            if let Some(test_req_id) = test_req_id {
                 self.state.grace_period_test_req_ids.remove(test_req_id);
             }
         } else {
@@ -93,8 +96,7 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.advance_target(storage)?;
         if matches!(
             &self.state.pending_local_reset,
-            Some(PendingLocalReset::AwaitingProbe(id))
-                if heartbeat.test_req_id.as_deref() == Some(&**id)
+            Some(PendingLocalReset::AwaitingProbe(id)) if test_req_id == Some(&**id)
         ) {
             if storage.next_target_msg_seq_num().get() == SeqNum::MAX {
                 warn!("reset probe response exhausted incoming sequence numbers");
@@ -112,7 +114,6 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// staged (entering [`LogonState::ResetSent`]).
     pub(crate) fn maybe_complete_pending_reset<S: MessagesStorage>(
         &mut self,
-        active_resend_none: bool,
         storage: &mut S,
     ) -> Result<bool, FatalError> {
         self.ensure_healthy()?;
@@ -122,8 +123,7 @@ impl<M: SessionMessage> SessionEngine<M> {
                 self.state.pending_local_reset,
                 Some(PendingLocalReset::ProbeSatisfied)
             )
-            || !active_resend_none
-            || self.has_pending_resends()
+            || self.has_resend_work()
             || self.has_accumulated_resend_gap()
             || !self.admin_output.is_empty()
             || !self.output.is_empty()
@@ -151,29 +151,28 @@ impl<M: SessionMessage> SessionEngine<M> {
         Ok(true)
     }
 
-    pub(super) fn on_test_request<S: MessagesStorage>(
+    pub(super) fn on_test_request<S: MessagesStorage, H: SessionHandler<M>>(
         &mut self,
+        msg: &M,
         header: &HeaderBase<'_>,
-        _test_request: TestRequestBase<'_>,
         storage: &mut S,
-    ) -> Option<ValidationResult> {
+        handler: &mut H,
+    ) -> Result<Option<HandlerResult>, FatalError> {
         self.validate(
             header,
             MsgTypeBase::TestRequest.into(),
             storage,
-            true,
-            true,
-            false,
+            Some((msg, handler)),
+            HeaderCheck::STRICT,
         )
     }
 
     pub(super) fn process_test_request<S: MessagesStorage>(
         &mut self,
-        _header: &HeaderBase<'_>,
-        test_request: TestRequestBase<'_>,
+        test_req_id: FixString,
         storage: &mut S,
     ) -> Result<HandlerResult, FatalError> {
-        self.send_heartbeat(Some(Cow::Owned(test_request.test_req_id.into_owned())));
+        self.send_heartbeat(Some(Cow::Owned(test_req_id)));
         self.advance_target(storage)?;
         Ok(HandlerResult::Handled)
     }

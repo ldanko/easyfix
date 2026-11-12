@@ -1,11 +1,8 @@
 //! Incoming gap recovery and outgoing retransmission.
 
-use std::{
-    borrow::Cow,
-    mem,
-    ops::{Range, RangeInclusive},
-    time::Instant,
-};
+#[cfg(test)]
+use std::ops::RangeInclusive;
+use std::{borrow::Cow, mem, ops::Range, time::Instant};
 
 use easyfix_core::{
     base_messages::{AdminBase, HeaderBase, MsgTypeBase, ResendRequestBase, SequenceResetBase},
@@ -16,9 +13,27 @@ use tracing::{debug, error, info, warn};
 
 use super::{
     FatalError, HandlerResult, InboundRecovery, InputResult, PendingOutput, SessionEngine,
-    ValidationResult,
 };
-use crate::{application::TimeoutKind, messages_storage::MessagesStorage, session_id::SessionId};
+use crate::{
+    application::{SessionHandler, TimeoutKind},
+    messages_storage::MessagesStorage,
+    session_id::SessionId,
+};
+
+/// Next action for driving outgoing replay in [`SessionEngine`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResendStep {
+    /// No active or pending resend work remains.
+    Done,
+    /// One resend slot was processed synchronously without a storage read.
+    Advanced,
+    /// Fetch stored message `seq` (with prefetch hint `end`) and pass its
+    /// bytes to [`SessionEngine::process_resend_bytes`].
+    Fetch {
+        seq: NonZeroSeqNum,
+        end: NonZeroSeqNum,
+    },
+}
 
 /// Build the `SequenceReset`-GapFill message serialized by both the
 /// runtime transient path and the registration-time size probe
@@ -164,7 +179,7 @@ impl<M: SessionMessage> SessionEngine<M> {
 
     // Completing one range may expose another gap among messages already
     // parked. Request it now: the peer need not send any further fresh input.
-    pub(crate) fn request_next_queued_gap(&mut self, storage: &impl MessagesStorage) {
+    pub(super) fn request_next_queued_gap(&mut self, storage: &impl MessagesStorage) {
         if !self.should_leave_loop()
             && self.inbound_recovery_finished(storage)
             && let Some(seq) = self.lowest_queued_seq_num()
@@ -174,8 +189,26 @@ impl<M: SessionMessage> SessionEngine<M> {
         }
     }
 
-    pub(crate) fn has_pending_resends(&self) -> bool {
-        !self.pending_resends.is_empty()
+    /// Whether an outgoing replay range is currently active.
+    pub(crate) fn has_active_resend(&self) -> bool {
+        self.state.active_resend.is_some()
+    }
+
+    /// Whether an outgoing replay range is active or queued.
+    pub(crate) fn has_resend_work(&self) -> bool {
+        self.state.active_resend.is_some() || !self.pending_resends.is_empty()
+    }
+
+    /// Promote the next non-empty queued resend range into `active_resend` if
+    /// no range is currently active.
+    pub(crate) fn activate_pending_resend(&mut self) {
+        let _ = self.current_resend_slot();
+    }
+
+    /// Enqueue a resend range directly for IO-layer replay unit tests.
+    #[cfg(test)]
+    pub(crate) fn queue_resend(&mut self, range: RangeInclusive<SeqNum>) {
+        self.pending_resends.push_back(range);
     }
 
     /// Whether `seq_num` is parked in the out-of-order queue.
@@ -189,10 +222,6 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// treating them as work would spin the loop.
     pub(crate) fn has_queued_message(&self, seq_num: SeqNum) -> bool {
         self.state.queue.contains_key(&seq_num)
-    }
-
-    pub(crate) fn take_pending_resend(&mut self) -> Option<RangeInclusive<SeqNum>> {
-        self.pending_resends.pop_front()
     }
 
     /// Push a ResendRequest<2> to admin_output.
@@ -244,22 +273,14 @@ impl<M: SessionMessage> SessionEngine<M> {
     pub(super) fn discard_recovery_state(&mut self) {
         // A reset starts "a new set of sequence numbers" on both sides
         // (Session Layer 4.4.2), so anything naming the old numbering is
-        // meaningless afterwards: the ranges the peer asked us to resend
-        // (the store they came from is cleared together with the counters -
-        // draining them would put gap-fills stamped with discarded numbers
-        // on the wire), the gap-fill accumulating over such a range, the
-        // range we asked the peer for (kept, it would only suppress requests
-        // for new-numbering gaps that happen to fall inside it), and the
-        // messages parked behind a gap the reset closed by fiat.
-        //
-        // The IO loop's own `active_resend` needs no clearing here. At
-        // connection start the loop has not begun. Live resets run either on
-        // an accepted peer Logon (the loop holds fresh input and queued drain
-        // until active and pending replays finish) or via
-        // `maybe_complete_pending_reset`, which waits until `active_resend`,
-        // `pending_resends`, `admin_output`, `output`, `queue`, and inbound
-        // recovery are all clear. Keep those gates: renumbering during a
-        // replay could invalidate remaining output naming the old numbering.
+        // meaningless afterwards: any active or pending resend ranges (the
+        // store they came from is cleared together with the counters -
+        // draining them would put gap-fills stamped with discarded numbers on
+        // the wire), the gap-fill accumulating over such a range, the range we
+        // asked the peer for (kept, it would only suppress requests for
+        // new-numbering gaps that happen to fall inside it), and the messages
+        // parked behind a gap the reset closed by fiat.
+        self.state.active_resend = None;
         self.pending_resends.clear();
         self.gap_fill_range = None;
         self.state.resend_range = None;
@@ -372,22 +393,23 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.track_inbound_recovery(begin_seq_no);
     }
 
-    pub(super) fn on_resend_request<S: MessagesStorage>(
+    pub(super) fn on_resend_request<S: MessagesStorage, H: SessionHandler<M>>(
         &mut self,
+        msg: &M,
         header: &HeaderBase<'_>,
         resend_request: ResendRequestBase,
         storage: &mut S,
-    ) -> Option<ValidationResult> {
-        self.validate_resend_request(header, resend_request, storage)
+        handler: &mut H,
+    ) -> Result<Option<HandlerResult>, FatalError> {
+        self.validate_resend_request(msg, header, resend_request, storage, handler)
     }
 
     pub(super) fn process_resend_request<S: MessagesStorage>(
         &mut self,
-        header: &HeaderBase<'_>,
+        msg_seq_num: SeqNum,
         resend_request: ResendRequestBase,
         storage: &mut S,
     ) -> Result<HandlerResult, FatalError> {
-        let msg_seq_num = header.msg_seq_num;
         let begin_seq_no = resend_request.begin_seq_no;
         let end_seq_no = resend_request.end_seq_no;
 
@@ -414,7 +436,9 @@ impl<M: SessionMessage> SessionEngine<M> {
         }
 
         info!("Received ResendRequest FROM: {begin_seq_no} TO: {adjusted_end}");
-        self.pending_resends.push_back(begin_seq_no..=adjusted_end);
+        if begin_seq_no <= adjusted_end {
+            self.pending_resends.push_back(begin_seq_no..=adjusted_end);
+        }
 
         // Manual too-high check - `validate_resend_request` skipped it during
         // the validation phase. `apply_processing_outcome` handles enqueue
@@ -432,18 +456,19 @@ impl<M: SessionMessage> SessionEngine<M> {
         Ok(HandlerResult::Handled)
     }
 
-    pub(super) fn on_sequence_reset<S: MessagesStorage>(
+    pub(super) fn on_sequence_reset<S: MessagesStorage, H: SessionHandler<M>>(
         &mut self,
+        msg: &M,
         header: &HeaderBase<'_>,
         sequence_reset: SequenceResetBase,
         storage: &mut S,
-    ) -> Option<ValidationResult> {
-        self.validate_sequence_reset(header, sequence_reset, storage)
+        handler: &mut H,
+    ) -> Result<Option<HandlerResult>, FatalError> {
+        self.validate_sequence_reset(msg, header, sequence_reset, storage, handler)
     }
 
     pub(super) fn process_sequence_reset<S: MessagesStorage>(
         &mut self,
-        _header: &HeaderBase<'_>,
         sequence_reset: SequenceResetBase,
         storage: &mut S,
     ) -> Result<HandlerResult, FatalError> {
@@ -472,14 +497,12 @@ impl<M: SessionMessage> SessionEngine<M> {
 
     /// Should this message be gap-filled during resend? Returns true
     /// for admin messages except Reject.
-    pub(crate) fn resend_as_gap_fill(&self, msg: &M) -> bool {
+    fn resend_as_gap_fill(&self, msg: &M) -> bool {
         msg.msg_cat() == MsgCat::Admin && msg.msg_type() != MsgTypeBase::Reject
     }
 
     /// Accumulate a seq num into the current gap-fill range.
-    /// Called by the resend IO loop when [`Self::resend_as_gap_fill`] or the
-    /// application's `should_gap_fill` elects gap-fill, or history is disabled.
-    pub(crate) fn accumulate_resend_gap(&mut self, seq_num: SeqNum) {
+    fn accumulate_resend_gap(&mut self, seq_num: SeqNum) {
         match &mut self.gap_fill_range {
             Some((_begin, end)) => *end = seq_num,
             None => self.gap_fill_range = Some((seq_num, seq_num)),
@@ -487,7 +510,7 @@ impl<M: SessionMessage> SessionEngine<M> {
     }
 
     /// Whether skipped messages await a gap-fill response.
-    pub(crate) fn has_accumulated_resend_gap(&self) -> bool {
+    pub(super) fn has_accumulated_resend_gap(&self) -> bool {
         self.gap_fill_range.is_some()
     }
 
@@ -518,7 +541,7 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// Flush any accumulated gap-fill range as a SequenceReset-GapFill
     /// written to the transient arena and pushed as `PendingOutput::Transient`.
     /// No-op if no gap is accumulating. Serialization failure is fatal.
-    pub(crate) fn flush_resend_gap(&mut self) -> Result<(), FatalError> {
+    fn flush_resend_gap(&mut self) -> Result<(), FatalError> {
         self.ensure_healthy()?;
         let Some((begin, end)) = self.gap_fill_range.take() else {
             return Ok(());
@@ -535,45 +558,122 @@ impl<M: SessionMessage> SessionEngine<M> {
         Ok(())
     }
 
-    /// Resend one stored message. Deserializes the stored bytes, sets
-    /// PossDupFlag=Y and OrigSendingTime, re-serializes into the transient
-    /// arena, and pushes `PendingOutput::Transient`.
-    ///
-    /// Decoding or serialization failure is fatal. The stored bytes remain
-    /// unchanged.
-    pub(crate) fn process_resend_message(
+    /// Ensure `active_resend` holds a non-empty range, promoting from
+    /// `pending_resends` as needed, and return its current `(seq_num, end)`.
+    fn current_resend_slot(&mut self) -> Option<(SeqNum, SeqNum)> {
+        loop {
+            if let Some(range) = &self.state.active_resend {
+                let start = *range.start();
+                let end = *range.end();
+                if start <= end {
+                    return Some((start, end));
+                }
+                self.state.active_resend = None;
+            }
+            self.state.active_resend = Some(self.pending_resends.pop_front()?);
+        }
+    }
+
+    /// Advance `active_resend` past `seq_num`, flushing any trailing
+    /// accumulated gap-fill when the active range finishes.
+    fn advance_resend_cursor(
         &mut self,
         seq_num: SeqNum,
+        range_end: SeqNum,
+    ) -> Result<(), FatalError> {
+        if seq_num < range_end {
+            self.state.active_resend = Some((seq_num + 1)..=range_end);
+        } else {
+            self.state.active_resend = None;
+            if self.gap_fill_range.is_some() {
+                self.flush_resend_gap()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Prepare the next outgoing resend slot.
+    ///
+    /// Automatically promotes queued ranges from `pending_resends`. When
+    /// history is disabled (`!persist_messages`), accumulates the gap, advances
+    /// the cursor, flushes any trailing gap-fill at range end, and returns
+    /// [`ResendStep::Advanced`] without touching storage.
+    pub(crate) fn next_resend_step(&mut self) -> Result<ResendStep, FatalError> {
+        self.ensure_healthy()?;
+        let Some((seq_num, range_end)) = self.current_resend_slot() else {
+            return Ok(ResendStep::Done);
+        };
+
+        if !self.session_settings.persist_messages {
+            self.accumulate_resend_gap(seq_num);
+            self.advance_resend_cursor(seq_num, range_end)?;
+            return Ok(ResendStep::Advanced);
+        }
+
+        let (Some(seq), Some(end)) = (NonZeroSeqNum::new(seq_num), NonZeroSeqNum::new(range_end))
+        else {
+            return Err(self.fail_storage("replay range", &"zero sequence number"));
+        };
+        Ok(ResendStep::Fetch { seq, end })
+    }
+
+    /// Complete a [`ResendStep::Fetch`] with the stored message bytes.
+    ///
+    /// Decodes the stored message once, applies gap-fill policy, flushes any
+    /// preceding accumulated gap-fill and serializes the PossDup retransmission
+    /// into the transient arena in the same step when resending, advances the
+    /// resend cursor, and flushes any trailing gap-fill if the active range
+    /// just completed. Decoding or serialization failure is fatal; the stored
+    /// bytes remain unchanged.
+    pub(crate) fn process_resend_bytes<H: SessionHandler<M>>(
+        &mut self,
         msg_bytes: &[u8],
+        handler: &mut H,
     ) -> Result<(), FatalError> {
         self.ensure_healthy()?;
+        let Some(range) = &self.state.active_resend else {
+            return Ok(());
+        };
+        let seq_num = *range.start();
+        let range_end = *range.end();
+
         let mut msg = M::from_bytes(msg_bytes).map_err(|error| {
-            error!(seq_num, "Failed to decode stored message for resend");
-            self.fail_storage("replay_decode", &error)
+            error!(%error, seq_num, operation = "decode replay", "failed to decode stored message");
+            self.fail_storage("decode replay", &error)
         })?;
-        msg.set_orig_sending_time(Some(msg.sending_time()));
-        msg.set_sending_time(UtcTimestamp::now(self.session_settings.time_precision));
-        msg.set_poss_dup_flag(Some(true));
-        let range = self
-            .write_transient(|buf| msg.serialize(buf))
-            .map_err(|error| {
-                error!(
-                    seq_num,
-                    %error,
-                    "Failed to serialize stored message for resend"
-                );
-                self.fail_storage("replay_serialize", &error)
-            })?;
-        self.output.push_back(PendingOutput::Transient(range));
-        Ok(())
+
+        if self.resend_as_gap_fill(&msg) || handler.should_gap_fill(&msg) {
+            self.accumulate_resend_gap(seq_num);
+        } else {
+            if self.gap_fill_range.is_some() {
+                self.flush_resend_gap()?;
+            }
+            msg.set_orig_sending_time(Some(msg.sending_time()));
+            msg.set_sending_time(UtcTimestamp::now(self.session_settings.time_precision));
+            msg.set_poss_dup_flag(Some(true));
+            let range = self
+                .write_transient(|buf| msg.serialize(buf))
+                .map_err(|error| {
+                    error!(
+                        seq_num,
+                        %error,
+                        "Failed to serialize stored message for resend"
+                    );
+                    self.fail_storage("replay_serialize", &error)
+                })?;
+            self.output.push_back(PendingOutput::Transient(range));
+        }
+
+        self.advance_resend_cursor(seq_num, range_end)
     }
 
     /// Take the next queued out-of-order message after gap recovery.
     /// Returns None when the queue is empty or the next message's
     /// seq num hasn't been reached yet.
-    pub(crate) fn next_queued_message<S: MessagesStorage>(
+    pub(crate) fn next_queued_message<S: MessagesStorage, H: SessionHandler<M>>(
         &mut self,
         storage: &mut S,
+        handler: &mut H,
     ) -> Result<Option<InputResult<M>>, FatalError> {
         self.ensure_healthy()?;
 
@@ -587,10 +687,11 @@ impl<M: SessionMessage> SessionEngine<M> {
         let msg_type = msg.msg_type();
         if msg_type == MsgTypeBase::Logon || msg_type == MsgTypeBase::ResendRequest {
             self.advance_target(storage)?;
+            self.finish_input_step(storage);
             return Ok(Some(InputResult::Handled));
         }
 
         // All other messages: re-dispatch through on_input.
-        Ok(Some(self.on_input(msg, storage)?))
+        Ok(Some(self.on_input(msg, storage, handler)?))
     }
 }

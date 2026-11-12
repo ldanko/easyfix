@@ -253,9 +253,9 @@ async fn no_history_resend_ignores_even_existing_records_and_app_policy() {
     );
     storage.fail_on(StorageOp::Fetch, 1, FailureTiming::Before);
     let mut handler = TestHandler::standalone();
-    let mut range = Some(1..=3);
+    engine.queue_resend(1..=3);
     let (mut writer, reader) = io::duplex(65536);
-    while process_one_resend(&mut range, &mut storage, &mut engine, &mut handler)
+    while process_one_resend(&mut storage, &mut engine, &mut handler)
         .await
         .unwrap()
     {
@@ -263,10 +263,6 @@ async fn no_history_resend_ignores_even_existing_records_and_app_policy() {
             .await
             .unwrap();
     }
-    engine.flush_resend_gap().unwrap();
-    flush_output(&mut writer, &mut storage, &mut engine)
-        .await
-        .unwrap();
     let bytes = wire_bytes(writer, reader).await;
     let text = String::from_utf8(bytes).unwrap();
     assert!(text.contains("\x0134=1\x01"));
@@ -439,14 +435,13 @@ async fn gap_fill_policy_and_retransmission_preserve_original_record() {
     let mut handler = TestHandler::standalone();
     for gap_fill in [true, false] {
         handler.should_gap_fill(move |_| gap_fill);
-        let mut range = Some(1..=1);
+        engine.queue_resend(1..=1);
         let (mut writer, reader) = io::duplex(65536);
         assert!(
-            process_one_resend(&mut range, &mut storage, &mut engine, &mut handler)
+            process_one_resend(&mut storage, &mut engine, &mut handler)
                 .await
                 .unwrap()
         );
-        engine.flush_resend_gap().unwrap();
         flush_output(&mut writer, &mut storage, &mut engine)
             .await
             .unwrap();
