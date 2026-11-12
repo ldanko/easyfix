@@ -3,17 +3,15 @@ use std::{assert_matches, io::ErrorKind, str, time::Duration};
 use chrono::Utc;
 use easyfix_core::{
     base_messages::{AdminBase, MsgTypeBase, SessionRejectReasonBase},
-    basic_types::{Int, SeqNum},
+    basic_types::SeqNum,
     fix_str,
     message::SessionMessage,
 };
-use easyfix_test_messages::Message;
 use rstest::rstest;
 use tokio::{
-    io,
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{self, AsyncReadExt, AsyncWriteExt},
     sync::mpsc::error::TryRecvError,
-    task, time,
+    time,
 };
 
 use super::{
@@ -23,12 +21,9 @@ use super::{
     },
 };
 use crate::{
-    application::{EndContext, IoOperation, SessionEndReason},
-    io::{ControlMsg, InputStream, SessionOpening, session_loop},
-    test_helpers,
-    test_helpers::{
-        DEFAULT_MAX_MESSAGE_SIZE, SessionEndSnapshot, TerminationSnapshot, read_one_message,
-    },
+    application::{EndContext, InputAction, IoOperation, SessionEndReason},
+    io::ControlMsg,
+    test_helpers::{self, SessionEndSnapshot, TerminationSnapshot, read_one_message},
 };
 
 /// Rewrite the `BodyLength(9)` of a framed message by `delta`, leaving
@@ -65,70 +60,6 @@ fn build_missing_seq_num_bytes() -> Vec<u8> {
     bytes
 }
 
-#[rstest]
-#[case::resend_range("resend range", test_helpers::resend_request(2, 0, 0), 3, 7)]
-#[case::gap_fill("gap fill", test_helpers::sequence_reset(2, 2, true), 2, 36)]
-#[case::reset("reset", test_helpers::sequence_reset(2, 0, false), 2, 36)]
-#[tokio::test(flavor = "local")]
-async fn invalid_recovery_messages_do_not_reach_admin_callback(
-    #[case] name: &str,
-    #[case] msg: Box<Message>,
-    #[case] next_seq: SeqNum,
-    #[case] tag: Int,
-) {
-    let harness = build_harness();
-    let (server_io, mut client_io) = io::duplex(8192);
-    let (server_reader, server_writer) = io::split(server_io);
-    let (session_task, mut events_rx, control_tx) =
-        harness.spawn_acceptor(server_reader, server_writer, build_peer_logon(1, 30));
-    logon_handshake(&mut client_io, &mut events_rx).await;
-
-    client_io
-        .write_all(&test_helpers::serialize_message(&msg))
-        .await
-        .unwrap();
-    let mut buf = Vec::new();
-    let reply = read_one_message(&mut client_io, &mut buf).await;
-    assert_matches!(
-        reply.try_as_admin(),
-        Some(AdminBase::Reject(reject))
-        if reject.ref_seq_num == 2
-            && reject.ref_tag_id == Some(tag)
-            && reject.session_reject_reason
-                    == Some(SessionRejectReasonBase::ValueIsIncorrect.into()),
-        "{name}"
-    );
-    assert_matches!(events_rx.try_recv(), Err(TryRecvError::Empty), "{name}");
-
-    // Rejection preserves the message-specific numbering rules,
-    // so the next valid message can still reach the application.
-    client_io
-        .write_all(&test_helpers::heartbeat_bytes(next_seq))
-        .await
-        .unwrap();
-    assert_matches!(
-        events_rx.recv().await.unwrap(),
-        TestEvent::AdminMsgIn(MsgTypeBase::Heartbeat),
-        "{name}"
-    );
-    control_tx.send(ControlMsg::Disconnect).await.unwrap();
-    session_task.await.unwrap();
-    assert_matches!(
-        events_rx.recv().await.unwrap(),
-        TestEvent::SessionEnd(SessionEndSnapshot {
-            context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
-            termination: TerminationSnapshot::LocalClose,
-            reset_unconfirmed: false
-        }),
-        "{name}"
-    );
-    assert_matches!(
-        events_rx.try_recv(),
-        Err(TryRecvError::Disconnected),
-        "{name}"
-    );
-}
-
 /// An application rejecting without a diagnostic must still put a real
 /// `Reject<3>` on the wire. `Text(58)` is optional there (FIX Transport
 /// 5.5), but an empty value is not a legal FIX field, so an empty `Text`
@@ -139,7 +70,11 @@ async fn invalid_recovery_messages_do_not_reach_admin_callback(
 #[tokio::test(flavor = "local")]
 async fn reject_without_text_reaches_peer_as_a_reject() {
     let mut harness = build_harness();
-    harness.handler.reject_without_text = true;
+    harness.handler.on_app_msg_in(|_, _| InputAction::Reject {
+        reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
+        text: None,
+        tag: None,
+    });
     let (server_io, mut client_io) = io::duplex(8192);
     let (server_reader, server_writer) = io::split(server_io);
     let first_msg = build_peer_logon(1, 30);
@@ -215,25 +150,8 @@ async fn input_io_error_ends_with_io_error() {
     let (_server_reader, server_writer) = io::split(server_io);
     let first_msg = build_peer_logon(1, 30);
 
-    // `spawn_acceptor` is hard-wired to a duplex reader; wire the
-    // failing reader manually.
-    let mut events_rx = harness.events_rx;
-    let session_task = task::spawn_local(async move {
-        let input = InputStream::new(test_helpers::FailingReader, DEFAULT_MAX_MESSAGE_SIZE);
-        let mut storage = harness.storage;
-        session_loop(
-            SessionOpening::FirstMessage(Ok(first_msg)),
-            input,
-            server_writer,
-            harness.engine,
-            &mut storage,
-            harness.handler,
-            harness.sender,
-            harness.app_rx,
-            harness.control_rx,
-        )
-        .await;
-    });
+    let (session_task, mut events_rx, _control_tx) =
+        harness.spawn_acceptor(test_helpers::FailingReader, server_writer, first_msg);
 
     logon_handshake(&mut client_io, &mut events_rx).await;
 

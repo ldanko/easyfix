@@ -23,7 +23,9 @@ use super::{
     wire::build_peer_logon,
 };
 use crate::{
-    application::{EndContext, InputAction, IoOperation, SessionEnd, SessionEndReason, SessionHandler},
+    application::{
+        EndContext, InputAction, IoOperation, SessionEnd, SessionEndReason, SessionHandler,
+    },
     initiator::SessionStart,
     io::{ControlMsg, InputStream, SessionOpening, sender::Sender, session_loop},
     messages_storage::MessagesStorage,
@@ -461,17 +463,8 @@ async fn eof_and_read_failure_after_reset_logon_preserve_unconfirmed_history(
     let harness = build_harness_with_settings(settings);
     let (server, wire) = io::duplex(65536);
     let (reader, writer) = io::split(server);
-    let (fault, error) = mpsc::unbounded_channel();
-    let mut peer = running_reset_transport(
-        harness,
-        wire,
-        FaultReader {
-            inner: reader,
-            error,
-        },
-        writer,
-    )
-    .await;
+    let (fault_reader, fault) = FaultReader::new(reader);
+    let mut peer = running_reset_transport(harness, wire, fault_reader, writer).await;
     peer.sender
         .send(test_helpers::new_order_single_with_empty_header())
         .unwrap();

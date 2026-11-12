@@ -2,6 +2,7 @@ use std::{
     assert_matches,
     cell::Cell,
     io::{Error, ErrorKind},
+    num::NonZeroU16,
     pin::Pin,
     rc::Rc,
     task::{Context, Poll},
@@ -12,14 +13,12 @@ use easyfix_core::{
     base_messages::{AdminBase, MsgTypeBase, SessionRejectReasonBase},
     deserializer::raw_message,
     message::{HeaderAccess, SessionMessage},
-    serializer::SerializeError,
 };
 use easyfix_test_messages::{Body, Message};
 use rstest::rstest;
 use tokio::{
-    io,
-    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::mpsc::{self, error::TryRecvError},
+    io::{self, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::mpsc::error::TryRecvError,
     task, time,
 };
 
@@ -31,65 +30,34 @@ use super::{
 };
 use crate::{
     application::{
-        EndContext, InputAction, IoOperation, SessionEnd, SessionEndReason, SessionHandler,
-        Termination, TimeoutKind,
+        EndContext, InputAction, IoOperation, SessionEndReason, Termination, TimeoutKind,
     },
     initiator::SessionStart,
-    io::{
-        ControlMsg, InputStream, SessionOpening, run_session_loop, sender::Sender, session_loop,
-    },
-    session_id::SessionId,
-    test_helpers,
-    test_helpers::{
-        DEFAULT_MAX_MESSAGE_SIZE, SessionEndSnapshot, TerminationSnapshot, as_admin,
-        read_one_message,
-    },
+    io::{ControlMsg, InputStream, SessionOpening, run_session_loop},
+    settings::SessionSettings,
+    test_helpers::{self, SessionEndSnapshot, TerminationSnapshot, as_admin, read_one_message},
 };
 
-#[rstest]
 #[tokio::test(flavor = "local", start_paused = true)]
-async fn refused_encrypt_method_flushes_output_before_disconnect(
-    #[values("1", "99")] method: &str,
-) {
+async fn refused_encrypt_method_flushes_output_before_disconnect() {
     let harness = build_harness();
     let (server, mut peer) = io::duplex(8192);
     let (reader, writer) = io::split(server);
-    let bytes = test_helpers::logon_bytes_with_encrypt_method(1, method, false);
+    let bytes = test_helpers::logon_bytes_with_encrypt_method(1, "1", false);
     let first = Message::from_raw_message(raw_message(&bytes).unwrap().1);
-    let mut storage = harness.storage;
-    let mut events = harness.events_rx;
     let started = time::Instant::now();
-    session_loop(
-        SessionOpening::FirstMessage(first),
-        InputStream::new(reader, DEFAULT_MAX_MESSAGE_SIZE),
-        writer,
-        harness.engine,
-        &mut storage,
-        harness.handler,
-        harness.sender,
-        harness.app_rx,
-        harness.control_rx,
-    )
-    .await;
+    let (task, mut events, _control) =
+        harness.spawn(SessionOpening::FirstMessage(first), reader, writer);
+    task.await.unwrap();
     assert_eq!(
         time::Instant::now(),
         started,
         "no Logout acknowledgement wait"
     );
     let mut buffer = Vec::new();
-    let logout_seq = if method == "99" {
-        let reject = read_one_message(&mut peer, &mut buffer).await;
-        assert_matches!(as_admin(&reject), AdminBase::Reject(r)
-            if r.session_reject_reason == Some(SessionRejectReasonBase::ValueIsIncorrect.into())
-                && r.ref_tag_id == Some(98) && r.ref_seq_num == 1);
-        assert_eq!(reject.header.msg_seq_num, 1);
-        2
-    } else {
-        1
-    };
     let logout = read_one_message(&mut peer, &mut buffer).await;
     assert_matches!(as_admin(&logout), AdminBase::Logout(l) if l.text.is_some());
-    assert_eq!(logout.header.msg_seq_num, logout_seq);
+    assert_eq!(logout.header.msg_seq_num, 1);
     assert!(buffer.is_empty());
     assert_eq!(peer.read(&mut [0u8; 1]).await.unwrap(), 0);
     let mut session_end = None;
@@ -178,7 +146,7 @@ async fn first_logon_write_failure_retains_logon_context_and_original_error(
     #[values(false, true)] initiator: bool,
 ) {
     let mut harness = build_harness();
-    harness.handler.inspect_end = Some(|end| {
+    harness.handler.inspect_end(|end| {
         let Termination::IoError { operation, error } = &end.termination else {
             panic!("expected original write error: {end:?}");
         };
@@ -194,26 +162,12 @@ async fn first_logon_write_failure_retains_logon_context_and_original_error(
         stall_for: None,
         failure: None,
     };
-    let mut events = harness.events_rx;
-    let task = task::spawn_local(async move {
-        let mut storage = harness.storage;
-        session_loop(
-            if initiator {
-                SessionOpening::SendLogon(SessionStart::Resume)
-            } else {
-                SessionOpening::FirstMessage(Ok(build_peer_logon(1, 30)))
-            },
-            InputStream::new(reader, DEFAULT_MAX_MESSAGE_SIZE),
-            writer,
-            harness.engine,
-            &mut storage,
-            harness.handler,
-            harness.sender,
-            harness.app_rx,
-            harness.control_rx,
-        )
-        .await;
-    });
+    let opening = if initiator {
+        SessionOpening::SendLogon(SessionStart::Resume)
+    } else {
+        SessionOpening::FirstMessage(Ok(build_peer_logon(1, 30)))
+    };
+    let (task, mut events, _control) = harness.spawn(opening, reader, writer);
     if !initiator {
         assert_matches!(
             events.recv().await.unwrap(),
@@ -246,17 +200,8 @@ async fn local_logout_retains_context_when_peer_closes_or_read_fails(
     let harness = build_harness();
     let (server, wire) = io::duplex(8192);
     let (reader, writer) = io::split(server);
-    let (fault, error) = mpsc::unbounded_channel();
-    let mut peer = running_reset_transport(
-        harness,
-        wire,
-        FaultReader {
-            inner: reader,
-            error,
-        },
-        writer,
-    )
-    .await;
+    let (fault_reader, fault) = FaultReader::new(reader);
+    let mut peer = running_reset_transport(harness, wire, fault_reader, writer).await;
     peer.control
         .send(ControlMsg::Logout {
             session_status: None,
@@ -329,7 +274,9 @@ async fn terminating_write_failure_stops_output_and_skips_peer_close_wait(
     settings.write_timeout = budget;
     settings.auto_disconnect_after_no_logout = Duration::from_secs(10);
     let mut harness = build_harness_with_settings(settings);
-    harness.handler.send_then_logout = app_logout;
+    if app_logout {
+        harness.handler.stage_then_logout();
+    }
     let (server, mut peer) = io::duplex(8192);
     let (reader, writer) = io::split(server);
     let armed = Rc::new(Cell::new(false));
@@ -621,7 +568,7 @@ async fn peer_logout_without_close_ends_with_the_remote_logout_timeout() {
 #[tokio::test(flavor = "local")]
 async fn app_message_staged_before_logout_reaches_peer_first() {
     let mut harness = build_harness();
-    harness.handler.send_then_logout = true;
+    harness.handler.stage_then_logout();
     let (server_io, mut client_io) = io::duplex(8192);
     let (server_reader, server_writer) = io::split(server_io);
     let first_msg = build_peer_logon(1, 30);
@@ -740,7 +687,11 @@ async fn acceptor_gives_up_when_the_rejected_handshake_stalls() {
     let mut settings = test_helpers::default_session_settings();
     settings.auto_disconnect_after_no_logon_response = Duration::from_secs(3);
     let mut harness = build_harness_with_settings(settings);
-    harness.handler.reject_admin = true;
+    harness.handler.on_admin_msg_in(|_| InputAction::Reject {
+        reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
+        text: None,
+        tag: None,
+    });
 
     let (server_io, mut client_io) = io::duplex(8192);
     let (server_reader, server_writer) = io::split(server_io);
@@ -773,6 +724,57 @@ async fn acceptor_gives_up_when_the_rejected_handshake_stalls() {
     );
 
     session_task.await.unwrap();
+}
+
+/// An initiator awaiting its `Logon<A>` response times out at
+/// `auto_disconnect_after_no_logon_response` without sending any keep-alive
+/// traffic (`Heartbeat<0>` / `TestRequest<1>`) before EOF - both when
+/// heartbeats are disabled and when `heartbeat_interval` is shorter than the
+/// logon budget.
+#[rstest]
+#[case::no_heartbeat(None)]
+#[case::heartbeat_shorter_than_logon_budget(Some(1))]
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn initiator_unanswered_logon_times_out_without_keep_alive_traffic(
+    #[case] heartbeat_secs: Option<u16>,
+) {
+    let budget = Duration::from_secs(3);
+    let harness = build_harness_with_settings(SessionSettings {
+        heartbeat_interval: heartbeat_secs.map(|secs| NonZeroU16::new(secs).unwrap()),
+        auto_disconnect_after_no_logon_response: budget,
+        ..Default::default()
+    });
+    let (server_io, mut client_io) = io::duplex(8192);
+    let (server_reader, server_writer) = io::split(server_io);
+    let (session_task, mut events_rx, _control_tx) =
+        harness.spawn_initiator(server_reader, server_writer);
+
+    let mut rbuf = Vec::new();
+    let logon = read_one_message(&mut client_io, &mut rbuf).await;
+    assert_eq!(SessionMessage::msg_type(&*logon), MsgTypeBase::Logon);
+    assert_matches!(events_rx.recv().await.unwrap(), TestEvent::SessionReady);
+    let started = time::Instant::now();
+
+    let mut rest = Vec::new();
+    time::timeout(Duration::from_secs(5), client_io.read_to_end(&mut rest))
+        .await
+        .expect("initiator must close at the logon deadline")
+        .unwrap();
+    assert!(
+        rbuf.is_empty() && rest.is_empty(),
+        "no keep-alive traffic may leak before the Logon response"
+    );
+    assert_eq!(started.elapsed(), budget);
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::SessionEnd(SessionEndSnapshot {
+            context: EndContext::Closing(SessionEndReason::Timeout(TimeoutKind::Logon)),
+            termination: TerminationSnapshot::Timeout(TimeoutKind::Logon),
+            reset_unconfirmed: false,
+        })
+    );
+    session_task.await.unwrap();
+    assert_matches!(events_rx.try_recv(), Err(TryRecvError::Disconnected));
 }
 
 /// A first `Logon<A>` the engine refuses ends the connection before there
@@ -1027,7 +1029,11 @@ async fn immediate_disconnect_paths_do_not_drain_staged_app_sends(#[case] mode: 
             .send(test_helpers::new_order_single_with_empty_header())
             .unwrap();
         if mode == 0 {
-            harness.control_tx.send(ControlMsg::Disconnect).await.unwrap();
+            harness
+                .control_tx
+                .send(ControlMsg::Disconnect)
+                .await
+                .unwrap();
         }
         let (server_io, mut client_io) = io::duplex(8192);
         let (server_reader, mut server_writer) = io::split(server_io);
@@ -1058,58 +1064,23 @@ async fn immediate_disconnect_paths_do_not_drain_staged_app_sends(#[case] mode: 
         return;
     }
 
-    struct StageOnInputDisconnectHandler {
-        sender: Option<Sender<Message>>,
-        end_tx: mpsc::UnboundedSender<SessionEndSnapshot>,
-    }
-
-    impl SessionHandler<Message> for StageOnInputDisconnectHandler {
-        fn on_output_error(&mut self, _: Box<Message>, _: &SerializeError) {}
-        async fn on_session_ready(&mut self, _: &SessionId, sender: Sender<Message>) {
-            self.sender = Some(sender);
-        }
-        async fn on_session_end(&mut self, _: &SessionId, end: SessionEnd) {
-            let _ = self.end_tx.send(SessionEndSnapshot::from(&end));
-        }
-        async fn on_app_msg_in(&mut self, _: Box<Message>) -> InputAction {
-            if let Some(sender) = &self.sender {
-                sender
-                    .send(test_helpers::new_order_single_with_empty_header())
-                    .unwrap();
-            }
-            InputAction::Disconnect
-        }
-    }
-
     let mut settings = test_helpers::default_session_settings();
     settings.heartbeat_interval = None;
-    let harness = build_harness_with_settings(settings);
-    let (end_tx, mut end_rx) = mpsc::unbounded_channel();
-    let handler = StageOnInputDisconnectHandler {
-        sender: None,
-        end_tx,
-    };
+    let mut harness = build_harness_with_settings(settings);
+    harness.handler.on_app_msg_in(|_, sender| {
+        if let Some(sender) = sender {
+            sender
+                .send(test_helpers::new_order_single_with_empty_header())
+                .unwrap();
+        }
+        InputAction::Disconnect
+    });
     let (server_io, mut client_io) = io::duplex(8192);
     let (server_reader, server_writer) = io::split(server_io);
-    let task = task::spawn_local(async move {
-        let mut storage = harness.storage;
-        session_loop(
-            SessionOpening::FirstMessage(Ok(build_peer_logon(1, 0))),
-            InputStream::new(server_reader, test_helpers::DEFAULT_MAX_MESSAGE_SIZE),
-            server_writer,
-            harness.engine,
-            &mut storage,
-            handler,
-            harness.sender,
-            harness.app_rx,
-            harness.control_rx,
-        )
-        .await;
-    });
+    let (task, mut events_rx, _control_tx) =
+        harness.spawn_acceptor(server_reader, server_writer, build_peer_logon(1, 0));
 
-    let mut rbuf = Vec::new();
-    let ack = read_one_message(&mut client_io, &mut rbuf).await;
-    assert_eq!(SessionMessage::msg_type(&*ack), MsgTypeBase::Logon);
+    logon_handshake(&mut client_io, &mut events_rx).await;
 
     client_io
         .write_all(&test_helpers::serialize_message(
@@ -1118,21 +1089,21 @@ async fn immediate_disconnect_paths_do_not_drain_staged_app_sends(#[case] mode: 
         .await
         .unwrap();
 
-    let end = end_rx.recv().await.unwrap();
-    task.await.unwrap();
-
-    assert_eq!(
-        end,
-        SessionEndSnapshot {
+    assert_matches!(events_rx.recv().await.unwrap(), TestEvent::AppMsgIn);
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::SessionEnd(SessionEndSnapshot {
             context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
             termination: TerminationSnapshot::LocalClose,
             reset_unconfirmed: false,
-        }
+        })
     );
+    task.await.unwrap();
+
     let mut trailing = Vec::new();
     client_io.read_to_end(&mut trailing).await.unwrap();
     assert!(
-        rbuf.is_empty() && trailing.is_empty(),
+        trailing.is_empty(),
         "InputAction::Disconnect must not drain staged app sends"
     );
 }

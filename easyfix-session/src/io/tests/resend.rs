@@ -1,4 +1,4 @@
-use std::{assert_matches, ops::RangeInclusive, time::Duration};
+use std::{assert_matches, num::NonZeroUsize, ops::RangeInclusive, time::Duration};
 
 use easyfix_core::{
     base_messages::{AdminBase, MsgTypeBase},
@@ -10,21 +10,24 @@ use easyfix_core::{
 use easyfix_test_messages::Message;
 use rstest::rstest;
 use tokio::{
-    io,
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{self, AsyncReadExt, AsyncWriteExt},
     time,
 };
 
 use super::{
-    harness::TestEvent, reset_peer::running_reset_peer, reset_transport::gated_reset_peer,
-    wire::wire_bytes,
+    harness::{TestEvent, build_harness_with_settings},
+    reset_peer::running_reset_peer,
+    reset_transport::gated_reset_peer,
+    wire::{build_peer_logon, logon_handshake, wire_bytes},
 };
 use crate::{
     application::{EndContext, SessionEndReason, TimeoutKind},
-    io::{flush_output, process_one_resend},
+    io::{ControlMsg, flush_output, process_one_resend},
     messages_storage::MessagesStorage,
-    test_helpers,
-    test_helpers::{EngineBuilder, SessionEndSnapshot, TerminationSnapshot, nz_seq},
+    settings::SessionSettings,
+    test_helpers::{
+        self, EngineBuilder, SessionEndSnapshot, TerminationSnapshot, nz_seq, read_one_message,
+    },
 };
 
 #[rstest]
@@ -355,4 +358,83 @@ async fn process_one_resend_defers_real_resend_with_pending_gap() {
     assert_eq!(HeaderAccess::poss_dup_flag(&*parsed2), Some(true));
 
     assert!(rest.is_empty(), "no leftover bytes on wire");
+}
+
+/// A resend range ending on an admin (gap-fill) slot must flush its trailing
+/// `SequenceReset`-GapFill regardless of whether the batch loop exits via the
+/// batch-size limit (`resend_batch_size == 1`) or via range exhaustion
+/// (`resend_batch_size > range`).
+#[rstest]
+#[case::batch_exhausted(1)]
+#[case::range_exhausted(3)]
+#[tokio::test(flavor = "local")]
+async fn resend_range_ending_on_gap_fill_flushes_trailing_gap(#[case] resend_batch_size: usize) {
+    let harness = build_harness_with_settings(SessionSettings {
+        resend_batch_size: NonZeroUsize::new(resend_batch_size).unwrap(),
+        ..Default::default()
+    });
+    let sender = harness.sender.clone();
+    let (server_io, mut client_io) = io::duplex(16384);
+    let (server_reader, server_writer) = io::split(server_io);
+    let (session_task, mut events_rx, control_tx) =
+        harness.spawn_acceptor(server_reader, server_writer, build_peer_logon(1, 30));
+
+    logon_handshake(&mut client_io, &mut events_rx).await;
+
+    // Seq 2: app message (real resend).
+    sender
+        .send(test_helpers::new_order_single_with_empty_header())
+        .unwrap();
+    let mut buf = Vec::new();
+    let order = read_one_message(&mut client_io, &mut buf).await;
+    assert_eq!(order.msg_cat(), MsgCat::App);
+    assert_eq!(order.msg_seq_num(), 2);
+
+    // Seq 3: admin Heartbeat replying to peer TestRequest (trailing gap-fill slot).
+    client_io
+        .write_all(&test_helpers::serialize_message(
+            &test_helpers::test_request(2, fix_str!("TR1")),
+        ))
+        .await
+        .unwrap();
+    let hb = read_one_message(&mut client_io, &mut buf).await;
+    assert_eq!(SessionMessage::msg_type(&*hb), MsgTypeBase::Heartbeat);
+    assert_eq!(hb.msg_seq_num(), 3);
+
+    // Request 2..=3: app resend followed by trailing admin gap-fill.
+    client_io
+        .write_all(&test_helpers::serialize_message(
+            &test_helpers::resend_request(3, 2, 3),
+        ))
+        .await
+        .unwrap();
+
+    let resent = time::timeout(
+        Duration::from_secs(5),
+        read_one_message(&mut client_io, &mut buf),
+    )
+    .await
+    .expect("resent app message must arrive");
+    assert_eq!(resent.msg_cat(), MsgCat::App);
+    assert_eq!(resent.msg_seq_num(), 2);
+    assert_eq!(resent.poss_dup_flag(), Some(true));
+
+    let gap = time::timeout(
+        Duration::from_secs(5),
+        read_one_message(&mut client_io, &mut buf),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("trailing SequenceReset-GapFill must be flushed (batch {resend_batch_size})")
+    });
+    assert_eq!(gap.msg_seq_num(), 3);
+    assert_eq!(gap.poss_dup_flag(), Some(true));
+    assert_matches!(
+        gap.try_as_admin(),
+        Some(AdminBase::SequenceReset(sr))
+            if sr.gap_fill_flag == Some(true) && sr.new_seq_no == 4
+    );
+
+    control_tx.send(ControlMsg::Disconnect).await.unwrap();
+    session_task.await.unwrap();
 }

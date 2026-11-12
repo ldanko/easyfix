@@ -21,20 +21,20 @@ use super::{
 use crate::{
     application::{EndContext, SessionEndReason},
     io::ControlMsg,
-    messages_storage::MessagesStorage,
-    test_helpers,
-    test_helpers::{SessionEndSnapshot, TerminationSnapshot, nz_seq, read_one_message},
+    messages_storage::{InMemoryStorage, MessagesStorage},
+    test_helpers::{self, SessionEndSnapshot, TerminationSnapshot, nz_seq, read_one_message},
 };
 
 /// Spawn an acceptor with its counters seeded at `sender_seq` /
 /// `target_seq`, fed a peer Logon numbered `logon_seq`. Returns the
 /// client end of the wire along with the usual handles.
+#[track_caller]
 fn spawn_acceptor_at(
     sender_seq: SeqNum,
     target_seq: SeqNum,
     logon_seq: SeqNum,
 ) -> (
-    JoinHandle<()>,
+    JoinHandle<InMemoryStorage>,
     mpsc::UnboundedReceiver<TestEvent>,
     mpsc::Sender<ControlMsg>,
     DuplexStream,
@@ -201,13 +201,10 @@ async fn queued_message_closing_incoming_numbering_ends_the_session() {
 }
 
 /// Applying NewSeqNo=MAX ends the session before the newly reachable queued
-/// input can reach the application. Both forms advance NextNumIn (FIX Session
-/// Test Cases Scenarios 10(b) and 11(a)); ending at MAX is our limit policy.
-#[rstest]
+/// input can reach the application (engine tests cover both GapFill and Reset
+/// modes).
 #[tokio::test(flavor = "local")]
-async fn sequence_reset_to_max_logs_out_without_dispatching_queued_input(
-    #[values(true, false)] gap_fill: bool,
-) {
+async fn sequence_reset_to_max_logs_out_without_dispatching_queued_input() {
     let (session_task, mut events_rx, _control_tx, mut client_io) = spawn_acceptor_at(1, 1, 1);
     logon_handshake(&mut client_io, &mut events_rx).await;
 
@@ -225,14 +222,8 @@ async fn sequence_reset_to_max_logs_out_without_dispatching_queued_input(
     );
     assert_matches!(events_rx.try_recv(), Err(TryRecvError::Empty));
 
-    // GapFill must be in sequence; Reset ignores its own number.
-    let seq = if gap_fill { 2 } else { 7 };
     client_io
-        .write_all(&test_helpers::sequence_reset_bytes(
-            seq,
-            SeqNum::MAX,
-            gap_fill,
-        ))
+        .write_all(&test_helpers::sequence_reset_bytes(2, SeqNum::MAX, true))
         .await
         .unwrap();
     assert_matches!(

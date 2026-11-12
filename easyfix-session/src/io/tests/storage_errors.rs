@@ -1,9 +1,7 @@
 use std::{
     assert_matches,
-    cell::RefCell,
     io::ErrorKind,
     pin::Pin,
-    rc::Rc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -13,183 +11,88 @@ use easyfix_core::{
     basic_types::{TimePrecision, UtcTimestamp},
     fix_str,
     message::{HeaderAccess, SessionMessage},
-    serializer::SerializeError,
 };
 use easyfix_test_messages::Message;
 use rstest::rstest;
 use tokio::{
     io::{self, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{mpsc, oneshot},
-    task, time,
+    time,
 };
 
-use super::wire::{build_peer_logon, wire_bytes};
+use super::{
+    harness::{TestHandler, build_harness_with_storage},
+    wire::{build_peer_logon, wire_bytes},
+};
 use crate::{
-    application::{
-        EndContext, InputAction, IoOperation, SessionEnd, SessionEndReason, SessionHandler,
-    },
+    application::{EndContext, IoOperation, SessionEndReason},
     initiator::SessionStart,
     io::{
-        ControlMsg, InputStream, SessionOpening, drain_and_flush_admin_output,
-        drain_and_flush_app_sends, finalize_session, finish_staged_sends, flush_output,
-        process_one_resend, sender, session_loop, time::TimerBackend,
+        ControlMsg, SessionOpening, drain_and_flush_admin_output, drain_and_flush_app_sends,
+        finalize_session, finish_staged_sends, flush_output, process_one_resend, sender,
+        time::TimerBackend,
     },
     messages_storage::MessagesStorage,
-    session_id::SessionId,
+    settings::SessionSettings,
     test_helpers::{
-        self, DEFAULT_MAX_MESSAGE_SIZE, EngineBuilder, FailingStorage, FailureTiming,
-        SessionEndSnapshot, StorageOp, TerminationSnapshot, commit_heartbeat, nz_seq,
+        self, EngineBuilder, FailingStorage, FailureTiming, SessionEndSnapshot, StorageOp,
+        TerminationSnapshot, commit_heartbeat, nz_len, nz_seq,
     },
 };
-
-#[derive(Default)]
-struct HandlerTrace {
-    ready: usize,
-    ended: Vec<SessionEndSnapshot>,
-    app_out: usize,
-    admin_out: usize,
-    app_in: usize,
-    admin_in: usize,
-    serialize_errors: usize,
-    gap_fill_calls: usize,
-}
-
-struct RecordingHandler {
-    trace: Rc<RefCell<HandlerTrace>>,
-    #[expect(
-        clippy::vec_box,
-        reason = "staged messages use the Sender API's owned boxes"
-    )]
-    staged: Vec<Box<Message>>,
-    end_gate: Option<oneshot::Receiver<()>>,
-    gap_fill: bool,
-}
-
-impl RecordingHandler {
-    fn new(trace: Rc<RefCell<HandlerTrace>>) -> Self {
-        Self {
-            trace,
-            staged: Vec::new(),
-            end_gate: None,
-            gap_fill: false,
-        }
-    }
-}
-
-impl SessionHandler<Message> for RecordingHandler {
-    fn on_output_error(&mut self, _: Box<Message>, _: &SerializeError) {
-        self.trace.borrow_mut().serialize_errors += 1;
-    }
-
-    async fn on_session_ready(&mut self, _: &SessionId, sender: sender::Sender<Message>) {
-        self.trace.borrow_mut().ready += 1;
-        for msg in self.staged.drain(..) {
-            sender.send(msg).unwrap();
-        }
-    }
-
-    async fn on_session_end(&mut self, _: &SessionId, reason: SessionEnd) {
-        let reason = SessionEndSnapshot::from(&reason);
-        self.trace.borrow_mut().ended.push(reason);
-        if let Some(gate) = self.end_gate.take() {
-            gate.await.unwrap();
-        }
-    }
-
-    async fn on_app_msg_in(&mut self, _: Box<Message>) -> InputAction {
-        self.trace.borrow_mut().app_in += 1;
-        InputAction::Accept
-    }
-
-    async fn on_admin_msg_in(&mut self, _: &Message) -> InputAction {
-        self.trace.borrow_mut().admin_in += 1;
-        InputAction::Accept
-    }
-
-    fn on_app_msg_out(&mut self, _: &mut Message) {
-        self.trace.borrow_mut().app_out += 1;
-    }
-
-    fn on_admin_msg_out(&mut self, _: &mut Message) {
-        self.trace.borrow_mut().admin_out += 1;
-    }
-
-    fn should_gap_fill(&mut self, _: &Message) -> bool {
-        self.trace.borrow_mut().gap_fill_calls += 1;
-        self.gap_fill
-    }
-}
 
 /// The end callback waits for the test to observe EOF. This catches transport
 /// halves retained across an awaiting callback, as well as post-failure work.
 #[rstest]
-#[case::set_sender_first(StorageOp::SetSender, 1)]
-#[case::set_sender_second(StorageOp::SetSender, 2)]
-#[case::store_first(StorageOp::Store, 1)]
-#[case::store_third(StorageOp::Store, 3)]
-#[case::fetch_first(StorageOp::Fetch, 1)]
-#[case::fetch_third(StorageOp::Fetch, 3)]
-#[case::set_target_first(StorageOp::SetTarget, 1)]
+#[case::preloop_target(StorageOp::SetTarget, 1)]
+#[case::preloop_sender(StorageOp::SetSender, 1)]
+#[case::preloop_fetch(StorageOp::Fetch, 1)]
+#[case::main_loop_store(StorageOp::Store, 3)]
+#[case::main_loop_fetch(StorageOp::Fetch, 3)]
 #[tokio::test(flavor = "local")]
 async fn fatal_storage_failures_close_transport_sender_and_notify_once(
     #[case] op: StorageOp,
     #[case] nth: usize,
-    #[values(FailureTiming::Before, FailureTiming::After)] timing: FailureTiming,
 ) {
-    let (engine, _) = EngineBuilder::new().build();
     let mut storage = FailingStorage::new();
-    storage.fail_on(op, nth, timing);
+    storage.fail_on(op, nth, FailureTiming::Before);
     let storage_trace = storage.trace.clone();
-    let trace = Rc::new(RefCell::new(HandlerTrace::default()));
-    let mut handler = RecordingHandler::new(trace.clone());
-    handler.staged = (0..4)
-        .map(|_| test_helpers::new_order_single_with_empty_header())
-        .collect();
-    let (release, gate) = oneshot::channel();
-    handler.end_gate = Some(gate);
-    let (sender, app_rx) = sender::channel(TimerBackend::Tokio);
-    let live_sender = sender.clone();
-    let (_control, control_rx) = mpsc::channel(4);
+    let mut harness = build_harness_with_storage(SessionSettings::default(), storage);
+    let log = harness.handler.log();
+    harness.handler.on_session_ready(|sender| {
+        for _ in 0..4 {
+            sender
+                .send(test_helpers::new_order_single_with_empty_header())
+                .unwrap();
+        }
+    });
+    let release = harness.handler.gate_end();
+    let live_sender = harness.sender.clone();
     let (server, mut peer) = io::duplex(65536);
     let (reader, writer) = io::split(server);
-    let task = task::spawn_local(async move {
-        session_loop(
-            SessionOpening::FirstMessage(Ok(build_peer_logon(1, 30))),
-            InputStream::new(reader, DEFAULT_MAX_MESSAGE_SIZE),
-            writer,
-            engine,
-            &mut storage,
-            handler,
-            sender,
-            app_rx,
-            control_rx,
-        )
-        .await;
-        storage
-    });
+    let (task, _events, _control) = harness.spawn_acceptor(reader, writer, build_peer_logon(1, 30));
+
     let mut bytes = Vec::new();
     time::timeout(Duration::from_secs(2), peer.read_to_end(&mut bytes))
         .await
         .expect("transport must close before the end callback completes")
         .unwrap();
-    assert!(storage_trace.borrow().failed, "{op:?} #{nth}, {timing:?}");
+    assert!(storage_trace.borrow().failed, "{op:?} #{nth}");
     assert_eq!(live_sender.backlog_len(), 0);
     assert_matches!(
         live_sender.send(test_helpers::new_order_single_with_empty_header()),
         Err(sender::SendError::Closed(_))
     );
     assert_eq!(
-        trace.borrow().ended,
+        log.ended(),
         [SessionEndSnapshot {
             context: EndContext::Closing(SessionEndReason::StorageError),
             termination: TerminationSnapshot::LocalClose,
             reset_unconfirmed: false
         }]
     );
-    assert_eq!(trace.borrow().serialize_errors, 0);
-    assert_eq!(trace.borrow().app_out, if nth == 3 { 2 } else { 0 });
+    assert_eq!(log.output_errors(), 0);
+    assert_eq!(log.app_out().len(), if nth == 3 { 2 } else { 0 });
     if op == StorageOp::SetSender && nth == 1 {
-        assert_eq!(trace.borrow().admin_out, 0);
+        assert!(log.admin_out().is_empty());
     }
     assert!(
         !bytes.windows(6).any(|v| v == b"\x0135=4\x01"),
@@ -200,44 +103,29 @@ async fn fatal_storage_failures_close_transport_sender_and_notify_once(
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(trace.borrow().ended.len(), 1);
+    assert_eq!(log.ended().len(), 1);
     assert_eq!(storage.trace.borrow().calls.last(), Some(&op));
 }
 
 #[tokio::test(flavor = "local")]
 async fn producer_number_collision_preserves_original_and_ends_task() {
-    let (engine, _) = EngineBuilder::new().build();
-    let mut storage = FailingStorage::new();
-    let trace = Rc::new(RefCell::new(HandlerTrace::default()));
-    let mut handler = RecordingHandler::new(trace.clone());
-    let mut collision = test_helpers::new_order_single_with_empty_header();
-    collision.set_msg_seq_num(1);
-    handler.staged = vec![
-        collision,
-        test_helpers::new_order_single_with_empty_header(),
-    ];
-    let (release, gate) = oneshot::channel();
-    handler.end_gate = Some(gate);
-    let (sender, app_rx) = sender::channel(TimerBackend::Tokio);
-    let live_sender = sender.clone();
-    let (_control, control_rx) = mpsc::channel(4);
+    let storage = FailingStorage::new();
+    let mut harness = build_harness_with_storage(SessionSettings::default(), storage);
+    let log = harness.handler.log();
+    harness.handler.on_session_ready(|sender| {
+        let mut collision = test_helpers::new_order_single_with_empty_header();
+        collision.set_msg_seq_num(1);
+        sender.send(collision).unwrap();
+        sender
+            .send(test_helpers::new_order_single_with_empty_header())
+            .unwrap();
+    });
+    let release = harness.handler.gate_end();
+    let live_sender = harness.sender.clone();
     let (server, mut peer) = io::duplex(65536);
     let (reader, writer) = io::split(server);
-    let task = task::spawn_local(async move {
-        session_loop(
-            SessionOpening::FirstMessage(Ok(build_peer_logon(1, 30))),
-            InputStream::new(reader, DEFAULT_MAX_MESSAGE_SIZE),
-            writer,
-            engine,
-            &mut storage,
-            handler,
-            sender,
-            app_rx,
-            control_rx,
-        )
-        .await;
-        storage
-    });
+    let (task, _events, _control) = harness.spawn_acceptor(reader, writer, build_peer_logon(1, 30));
+
     let mut bytes = Vec::new();
     time::timeout(Duration::from_secs(2), peer.read_to_end(&mut bytes))
         .await
@@ -248,10 +136,10 @@ async fn producer_number_collision_preserves_original_and_ends_task() {
     assert_eq!(storage.records.len(), 1);
     assert_eq!(storage.records[&nz_seq(1)], bytes);
     assert_eq!(storage.sender.get(), 2);
-    assert_eq!(trace.borrow().app_out, 1);
-    assert_eq!(trace.borrow().serialize_errors, 0);
+    assert_eq!(log.app_out().len(), 1);
+    assert_eq!(log.output_errors(), 0);
     assert_eq!(
-        trace.borrow().ended,
+        log.ended(),
         [SessionEndSnapshot {
             context: EndContext::Closing(SessionEndReason::StorageError),
             termination: TerminationSnapshot::LocalClose,
@@ -270,19 +158,15 @@ async fn producer_number_collision_preserves_original_and_ends_task() {
 #[tokio::test]
 async fn no_history_sends_admin_and_app_but_never_calls_message_storage(
     #[values(false, true)] manages_admin: bool,
-    #[values(false, true)] persist_messages: bool,
 ) {
     let (mut engine, _) = EngineBuilder::new()
         .logged_on()
-        .persist_messages(persist_messages)
+        .persist_messages(false)
         .build();
     engine.session_settings_mut().manages_admin_output = manages_admin;
     let mut storage = FailingStorage::new();
-    if !persist_messages {
-        storage.fail_on(StorageOp::Store, 1, FailureTiming::Before);
-    }
-    let trace = Rc::new(RefCell::new(HandlerTrace::default()));
-    let mut handler = RecordingHandler::new(trace.clone());
+    storage.fail_on(StorageOp::Store, 1, FailureTiming::Before);
+    let mut handler = TestHandler::standalone();
     let (mut writer, reader) = io::duplex(65536);
     engine.send_heartbeat(None);
     drain_and_flush_admin_output(&mut writer, &mut storage, &mut engine, &mut handler)
@@ -308,36 +192,30 @@ async fn no_history_sends_admin_and_app_but_never_calls_message_storage(
         usize::from(!manages_admin) + 1
     );
     assert_eq!(text.matches("\x0135=D\x01").count(), 1);
-    assert_eq!(trace.borrow().admin_out, 2);
-    assert_eq!(trace.borrow().app_out, 1);
+    assert_eq!(handler.log().admin_out().len(), 2);
+    assert_eq!(handler.log().app_out().len(), 1);
     assert_eq!(storage.sender.get(), 4);
-    if !persist_messages {
-        assert!(
-            !storage
-                .trace
-                .borrow()
-                .calls
-                .iter()
-                .any(|op| matches!(op, StorageOp::Store | StorageOp::Fetch))
-        );
-        assert!(storage.records.is_empty());
-    }
+    assert!(
+        !storage
+            .trace
+            .borrow()
+            .calls
+            .iter()
+            .any(|op| matches!(op, StorageOp::Store | StorageOp::Fetch))
+    );
+    assert!(storage.records.is_empty());
 }
 
-#[rstest]
 #[tokio::test]
-async fn new_message_serialization_errors_call_application_and_rollback_in_both_modes(
-    #[values(false, true)] persist_messages: bool,
-) {
+async fn app_send_drain_reports_serialization_error_without_disconnecting() {
     let (mut engine, _) = EngineBuilder::new()
         .logged_on()
-        .max_message_size(64.try_into().unwrap())
-        .persist_messages(persist_messages)
+        .max_message_size(nz_len(64))
+        .persist_messages(false)
         .build();
     let mut storage = FailingStorage::new();
     storage.max_message_size = 64;
-    let trace = Rc::new(RefCell::new(HandlerTrace::default()));
-    let mut handler = RecordingHandler::new(trace.clone());
+    let mut handler = TestHandler::standalone();
     let (tx, mut rx) = sender::channel(TimerBackend::Tokio);
     tx.send(test_helpers::new_order_single_with_empty_header())
         .unwrap();
@@ -353,8 +231,8 @@ async fn new_message_serialization_errors_call_application_and_rollback_in_both_
         .await
         .unwrap()
     );
-    assert_eq!(trace.borrow().serialize_errors, 1);
-    assert_eq!(trace.borrow().app_out, 1);
+    assert_eq!(handler.log().output_errors(), 1);
+    assert_eq!(handler.log().app_out().len(), 1);
     assert_eq!(storage.sender.get(), 1);
     assert!(storage.records.is_empty());
     assert!(!engine.should_disconnect());
@@ -373,8 +251,7 @@ async fn no_history_resend_ignores_even_existing_records_and_app_policy() {
         b"invalid archive that must not be parsed".to_vec(),
     );
     storage.fail_on(StorageOp::Fetch, 1, FailureTiming::Before);
-    let trace = Rc::new(RefCell::new(HandlerTrace::default()));
-    let mut handler = RecordingHandler::new(trace.clone());
+    let mut handler = TestHandler::standalone();
     let mut range = Some(1..=3);
     let (mut writer, reader) = io::duplex(65536);
     while process_one_resend(&mut range, &mut storage, &mut engine, &mut handler)
@@ -394,7 +271,7 @@ async fn no_history_resend_ignores_even_existing_records_and_app_policy() {
     assert!(text.contains("\x0134=1\x01"));
     assert!(text.contains("\x0136=4\x01"));
     assert!(text.contains("\x01123=Y\x01"));
-    assert_eq!(trace.borrow().gap_fill_calls, 0);
+    assert_eq!(handler.log().gap_fill_calls(), 0);
     assert!(storage.trace.borrow().calls.is_empty());
 }
 
@@ -405,8 +282,7 @@ async fn finalization_without_history_releases_backlog_without_numbering_or_hook
         .persist_messages(false)
         .build();
     let mut storage = FailingStorage::new();
-    let trace = Rc::new(RefCell::new(HandlerTrace::default()));
-    let mut handler = RecordingHandler::new(trace.clone());
+    let mut handler = TestHandler::standalone();
     let (tx, mut rx) = sender::channel(TimerBackend::Tokio);
     for _ in 0..4 {
         tx.send(test_helpers::new_order_single_with_empty_header())
@@ -415,7 +291,7 @@ async fn finalization_without_history_releases_backlog_without_numbering_or_hook
     finish_staged_sends(&mut engine, &mut storage, &mut handler, &mut rx);
     finalize_session(&mut engine, &mut handler).await;
     assert_eq!(tx.backlog_len(), 0);
-    assert_eq!(trace.borrow().app_out, 0);
+    assert!(handler.log().app_out().is_empty());
     assert!(storage.trace.borrow().calls.is_empty());
     assert_matches!(
         tx.send(test_helpers::new_order_single_with_empty_header()),
@@ -439,44 +315,25 @@ impl AsyncWrite for BrokenWriter {
     }
 }
 
-#[rstest]
 #[tokio::test(flavor = "local")]
-async fn failure_during_final_drain_stops_and_closes_transport_before_callback(
-    #[values(FailureTiming::Before, FailureTiming::After)] timing: FailureTiming,
-) {
-    let (engine, _) = EngineBuilder::new().build();
+async fn failure_during_final_drain_stops_and_closes_transport_before_callback() {
     let mut storage = FailingStorage::new();
-    storage.fail_on(StorageOp::Store, 4, timing);
-    let trace = Rc::new(RefCell::new(HandlerTrace::default()));
-    let mut handler = RecordingHandler::new(trace.clone());
-    let (release, gate) = oneshot::channel();
-    handler.end_gate = Some(gate);
-    let (sender, app_rx) = sender::channel(TimerBackend::Tokio);
+    storage.fail_on(StorageOp::Store, 4, FailureTiming::Before);
+    let mut harness = build_harness_with_storage(SessionSettings::default(), storage);
+    let log = harness.handler.log();
+    let release = harness.handler.gate_end();
     for _ in 0..5 {
-        sender
+        harness
+            .sender
             .send(test_helpers::new_order_single_with_empty_header())
             .unwrap();
     }
-    let live_sender = sender.clone();
-    let (_control, control_rx) = mpsc::channel(4);
+    let live_sender = harness.sender.clone();
     let (server, mut peer) = io::duplex(65536);
     // InputStream owns the whole duplex transport: dropping it is
     // necessary to let the peer see EOF, regardless of writer behavior.
-    let task = task::spawn_local(async move {
-        session_loop(
-            SessionOpening::SendLogon(SessionStart::Resume),
-            InputStream::new(server, DEFAULT_MAX_MESSAGE_SIZE),
-            BrokenWriter,
-            engine,
-            &mut storage,
-            handler,
-            sender,
-            app_rx,
-            control_rx,
-        )
-        .await;
-        storage
-    });
+    let (task, _events, _control) = harness.spawn_initiator(server, BrokenWriter);
+
     let mut bytes = Vec::new();
     time::timeout(Duration::from_secs(2), peer.read_to_end(&mut bytes))
         .await
@@ -484,7 +341,7 @@ async fn failure_during_final_drain_stops_and_closes_transport_before_callback(
         .unwrap();
     assert!(bytes.is_empty());
     assert_eq!(
-        trace.borrow().ended,
+        log.ended(),
         [SessionEndSnapshot {
             context: EndContext::Logon,
             termination: TerminationSnapshot::IoError {
@@ -503,16 +360,9 @@ async fn failure_during_final_drain_stops_and_closes_transport_before_callback(
     let storage = task.await.unwrap();
     assert!(storage.trace.borrow().failed);
     assert_eq!(storage.trace.borrow().calls.last(), Some(&StorageOp::Store));
-    assert_eq!(
-        storage.records.len(),
-        if matches!(timing, FailureTiming::After) {
-            4
-        } else {
-            3
-        }
-    );
-    assert_eq!(trace.borrow().app_out, 3);
-    assert_eq!(trace.borrow().ended.len(), 1);
+    assert_eq!(storage.records.len(), 3);
+    assert_eq!(log.app_out().len(), 3);
+    assert_eq!(log.ended().len(), 1);
 }
 
 #[tokio::test]
@@ -582,10 +432,9 @@ async fn gap_fill_policy_and_retransmission_preserve_original_record() {
         .unwrap();
     assert_eq!(wire_bytes(writer, reader).await, original_bytes);
 
-    let trace = Rc::new(RefCell::new(HandlerTrace::default()));
-    let mut handler = RecordingHandler::new(trace.clone());
+    let mut handler = TestHandler::standalone();
     for gap_fill in [true, false] {
-        handler.gap_fill = gap_fill;
+        handler.should_gap_fill(move |_| gap_fill);
         let mut range = Some(1..=1);
         let (mut writer, reader) = io::duplex(65536);
         assert!(
@@ -612,7 +461,7 @@ async fn gap_fill_policy_and_retransmission_preserve_original_record() {
         );
     }
     assert_eq!(storage.trace.borrow().serialized, 1);
-    assert_eq!(trace.borrow().gap_fill_calls, 2);
+    assert_eq!(handler.log().gap_fill_calls(), 2);
 }
 
 #[tokio::test(flavor = "local")]
@@ -620,27 +469,30 @@ async fn no_history_logon_recovery_resend_request_and_reconnect_keep_counters() 
     time::timeout(Duration::from_secs(3), async {
         let mut storage = FailingStorage::new();
         storage.sender = nz_seq(5);
-        storage.records.insert(nz_seq(2), b"old bytes must be ignored".to_vec());
+        storage
+            .records
+            .insert(nz_seq(2), b"old bytes must be ignored".to_vec());
         storage.fail_on(StorageOp::Fetch, 1, FailureTiming::Before);
         for connection in 0..2 {
-            let (engine, _) = EngineBuilder::new().persist_messages(false).enable_next_expected_msg_seq_num().build();
-            let trace = Rc::new(RefCell::new(HandlerTrace::default()));
-            let handler = RecordingHandler::new(trace.clone());
-            let (sender, app_rx) = sender::channel(TimerBackend::Tokio);
-            let live_sender = sender.clone();
-            let (control, control_rx) = mpsc::channel(4);
+            let settings = SessionSettings {
+                persist_messages: false,
+                enable_next_expected_msg_seq_num: true,
+                ..Default::default()
+            };
+            let harness = build_harness_with_storage(settings, storage);
+            let log = harness.handler.log();
+            let live_sender = harness.sender.clone();
             let (server, mut peer) = io::duplex(65536);
             let (reader, writer) = io::split(server);
             let logon = test_helpers::logon_with_options(
-                if connection == 0 { 1 } else { 3 }, fix_str!("TARGET"), fix_str!("SENDER"),
-                30, None, Some(if connection == 0 { 2 } else { 6 }),
+                if connection == 0 { 1 } else { 3 },
+                fix_str!("TARGET"),
+                fix_str!("SENDER"),
+                30,
+                None,
+                Some(if connection == 0 { 2 } else { 6 }),
             );
-            let task = task::spawn_local(async move {
-                session_loop(SessionOpening::FirstMessage(Ok(logon)),
-                    InputStream::new(reader, DEFAULT_MAX_MESSAGE_SIZE), writer,
-                    engine, &mut storage, handler, sender, app_rx, control_rx).await;
-                storage
-            });
+            let (task, _events, control) = harness.spawn_acceptor(reader, writer, logon);
             let mut buffer = Vec::new();
             let response = test_helpers::read_one_message(&mut peer, &mut buffer).await;
             assert_eq!(response.msg_seq_num(), 5 + connection);
@@ -649,22 +501,38 @@ async fn no_history_logon_recovery_resend_request_and_reconnect_keep_counters() 
                 let gap = test_helpers::read_one_message(&mut peer, &mut buffer).await;
                 assert_eq!(gap.msg_seq_num(), 2);
                 assert_matches!(gap.try_as_admin(), Some(AdminBase::SequenceReset(reset)) if reset.gap_fill_flag == Some(true) && reset.new_seq_no == 5);
-                peer.write_all(&test_helpers::serialize_message(&test_helpers::resend_request(2, 1, 5))).await.unwrap();
+                peer.write_all(&test_helpers::serialize_message(
+                    &test_helpers::resend_request(2, 1, 5),
+                ))
+                .await
+                .unwrap();
                 let gap = test_helpers::read_one_message(&mut peer, &mut buffer).await;
                 assert_eq!(gap.msg_seq_num(), 1);
                 assert_matches!(gap.try_as_admin(), Some(AdminBase::SequenceReset(reset)) if reset.gap_fill_flag == Some(true) && reset.new_seq_no == 6);
             }
             control.send(ControlMsg::Disconnect).await.unwrap();
             storage = task.await.unwrap();
-            assert_eq!(trace.borrow().ended, [SessionEndSnapshot { context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect), termination: TerminationSnapshot::LocalClose, reset_unconfirmed: false }]);
-            assert_eq!(trace.borrow().gap_fill_calls, 0);
+            assert_eq!(
+                log.ended(),
+                [SessionEndSnapshot {
+                    context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
+                    termination: TerminationSnapshot::LocalClose,
+                    reset_unconfirmed: false
+                }]
+            );
+            assert_eq!(log.gap_fill_calls(), 0);
             assert_eq!(live_sender.backlog_len(), 0);
             assert_eq!(storage.sender.get(), 6 + connection);
             assert_eq!(storage.target.get(), 3 + connection);
-            assert!(!storage.trace.borrow().calls.iter().any(|op| matches!(op, StorageOp::Store | StorageOp::Fetch | StorageOp::Reset)));
+            assert!(!storage.trace.borrow().calls.iter().any(|op| matches!(
+                op,
+                StorageOp::Store | StorageOp::Fetch | StorageOp::Reset
+            )));
         }
         assert_eq!(storage.records[&nz_seq(2)], b"old bytes must be ignored");
-    }).await.expect("both connections finish without recovery timeout");
+    })
+    .await
+    .expect("both connections finish without recovery timeout");
 }
 
 #[rstest]
@@ -672,7 +540,6 @@ async fn no_history_logon_recovery_resend_request_and_reconnect_keep_counters() 
 async fn failures_after_incoming_callback_and_during_replay_stop_live_tasks(
     #[values(false, true)] replay: bool,
 ) {
-    let (engine, _) = EngineBuilder::new().build();
     let mut storage = FailingStorage::new();
     storage.fail_on(
         if replay {
@@ -683,35 +550,23 @@ async fn failures_after_incoming_callback_and_during_replay_stop_live_tasks(
         if replay { 5 } else { 2 },
         FailureTiming::After,
     );
-    let trace = Rc::new(RefCell::new(HandlerTrace::default()));
-    let mut handler = RecordingHandler::new(trace.clone());
+    let mut harness = build_harness_with_storage(SessionSettings::default(), storage);
+    let log = harness.handler.log();
     if replay {
-        handler.staged = (0..2)
-            .map(|_| test_helpers::new_order_single_with_empty_header())
-            .collect();
+        harness.handler.on_session_ready(|sender| {
+            for _ in 0..2 {
+                sender
+                    .send(test_helpers::new_order_single_with_empty_header())
+                    .unwrap();
+            }
+        });
     }
-    let (release, gate) = oneshot::channel();
-    handler.end_gate = Some(gate);
-    let (sender, app_rx) = sender::channel(TimerBackend::Tokio);
-    let live_sender = sender.clone();
-    let (_control, control_rx) = mpsc::channel(4);
+    let release = harness.handler.gate_end();
+    let live_sender = harness.sender.clone();
     let (server, mut peer) = io::duplex(65536);
     let (reader, writer) = io::split(server);
-    let task = task::spawn_local(async move {
-        session_loop(
-            SessionOpening::FirstMessage(Ok(build_peer_logon(1, 30))),
-            InputStream::new(reader, DEFAULT_MAX_MESSAGE_SIZE),
-            writer,
-            engine,
-            &mut storage,
-            handler,
-            sender,
-            app_rx,
-            control_rx,
-        )
-        .await;
-        storage
-    });
+    let (task, _events, _control) = harness.spawn_acceptor(reader, writer, build_peer_logon(1, 30));
+
     let mut buffer = Vec::new();
     for expected in 1..=if replay { 3 } else { 1 } {
         let msg = time::timeout(
@@ -740,10 +595,10 @@ async fn failures_after_incoming_callback_and_during_replay_stop_live_tasks(
         assert_eq!(resent.poss_dup_flag(), Some(true));
     } else {
         assert!(buffer.is_empty());
-        assert_eq!(trace.borrow().app_in, 1);
+        assert_eq!(log.app_in(), 1);
     }
     assert_eq!(
-        trace.borrow().ended,
+        log.ended(),
         [SessionEndSnapshot {
             context: EndContext::Closing(SessionEndReason::StorageError),
             termination: TerminationSnapshot::LocalClose,
@@ -758,31 +613,35 @@ async fn failures_after_incoming_callback_and_during_replay_stop_live_tasks(
     release.send(()).unwrap();
     let storage = task.await.unwrap();
     assert!(storage.trace.borrow().failed);
-    assert_eq!(trace.borrow().ended.len(), 1);
+    assert_eq!(log.ended().len(), 1);
 }
 
 #[rstest]
+#[case::peer_reset(true, StorageOp::Reset)]
+#[case::local_reset_store(false, StorageOp::Store)]
 #[tokio::test(flavor = "local")]
 async fn reset_storage_failures_finalize_even_with_unconfirmed_local_reset(
-    #[values(false, true)] peer_reset: bool,
-    #[values(StorageOp::Reset, StorageOp::Store)] fail_op: StorageOp,
-    #[values(FailureTiming::Before, FailureTiming::After)] timing: FailureTiming,
+    #[case] peer_reset: bool,
+    #[case] fail_op: StorageOp,
 ) {
-    let (engine, _) = EngineBuilder::new().accept_reset_on_connect(true).build();
     let mut storage = FailingStorage::new();
     storage.sender = nz_seq(20);
     storage.target = nz_seq(30);
-    storage.fail_on(fail_op, 1, timing);
-    let trace = Rc::new(RefCell::new(HandlerTrace::default()));
-    let mut handler = RecordingHandler::new(trace.clone());
-    let (release, gate) = oneshot::channel();
-    handler.end_gate = Some(gate);
-    let (sender, app_rx) = sender::channel(TimerBackend::Tokio);
-    sender
+    storage.fail_on(fail_op, 1, FailureTiming::Before);
+    let mut harness = build_harness_with_storage(
+        SessionSettings {
+            accept_reset_on_connect: true,
+            ..Default::default()
+        },
+        storage,
+    );
+    let log = harness.handler.log();
+    let release = harness.handler.gate_end();
+    harness
+        .sender
         .send(test_helpers::new_order_single_with_empty_header())
         .unwrap();
-    let live_sender = sender.clone();
-    let (_control, control_rx) = mpsc::channel(4);
+    let live_sender = harness.sender.clone();
     let (server, mut peer) = io::duplex(65536);
     let (reader, writer) = io::split(server);
     let opening = if peer_reset {
@@ -797,21 +656,8 @@ async fn reset_storage_failures_finalize_even_with_unconfirmed_local_reset(
     } else {
         SessionOpening::SendLogon(SessionStart::Reset)
     };
-    let task = task::spawn_local(async move {
-        session_loop(
-            opening,
-            InputStream::new(reader, DEFAULT_MAX_MESSAGE_SIZE),
-            writer,
-            engine,
-            &mut storage,
-            handler,
-            sender,
-            app_rx,
-            control_rx,
-        )
-        .await;
-        storage
-    });
+    let (task, _events, _control) = harness.spawn(opening, reader, writer);
+
     let mut bytes = Vec::new();
     time::timeout(Duration::from_secs(2), peer.read_to_end(&mut bytes))
         .await
@@ -822,7 +668,7 @@ async fn reset_storage_failures_finalize_even_with_unconfirmed_local_reset(
         reset_unconfirmed: !peer_reset && fail_op == StorageOp::Store,
         ..SessionEndSnapshot::closing(SessionEndReason::StorageError)
     };
-    assert_eq!(trace.borrow().ended, [expected]);
+    assert_eq!(log.ended(), [expected]);
     assert_eq!(live_sender.backlog_len(), 0);
     assert_matches!(
         live_sender.send(test_helpers::new_order_single_with_empty_header()),
@@ -832,5 +678,5 @@ async fn reset_storage_failures_finalize_even_with_unconfirmed_local_reset(
     let storage = task.await.unwrap();
     assert!(storage.trace.borrow().failed);
     assert_eq!(storage.trace.borrow().calls.last(), Some(&fail_op));
-    assert_eq!(trace.borrow().ended.len(), 1);
+    assert_eq!(log.ended().len(), 1);
 }

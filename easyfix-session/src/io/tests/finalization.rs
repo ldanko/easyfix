@@ -1,61 +1,21 @@
 use std::{assert_matches, str::from_utf8};
 
-use easyfix_core::{
-    base_messages::MsgTypeBase,
-    basic_types::{MsgTypeField, SeqNum},
-    message::SessionMessage,
-    serializer::SerializeError,
-};
+use easyfix_core::{base_messages::MsgTypeBase, basic_types::SeqNum};
 use easyfix_test_messages::Message;
 use rstest::rstest;
 use tokio::io;
 
-use super::wire::wire_bytes;
+use super::{harness::TestHandler, wire::wire_bytes};
 use crate::{
-    application::{
-        EndContext, InputAction, SessionEnd, SessionEndReason, SessionHandler, Termination,
-    },
+    application::{EndContext, SessionEndReason, Termination},
     engine::PendingOutput,
     io::{
         OutputError, drain_and_flush_admin_output, drain_and_flush_app_sends, finalize_session,
         finish_staged_sends, flush_output, sender, time::TimerBackend,
     },
     messages_storage::MessagesStorage,
-    session_id::SessionId,
-    test_helpers,
-    test_helpers::{EngineBuilder, SessionEndSnapshot, TerminationSnapshot, nz_seq},
+    test_helpers::{self, EngineBuilder, SessionEndSnapshot, TerminationSnapshot, nz_seq},
 };
-
-/// Application that records the outgoing callbacks and the session-end reason.
-#[derive(Default)]
-struct RecordingHandler {
-    app_msg_out: Vec<MsgTypeField>,
-    admin_msg_out: Vec<MsgTypeField>,
-    session_end: Option<SessionEndSnapshot>,
-}
-
-impl SessionHandler<Message> for RecordingHandler {
-    fn on_output_error(&mut self, _msg: Box<Message>, _error: &SerializeError) {}
-
-    async fn on_session_ready(&mut self, _: &SessionId, _: sender::Sender<Message>) {}
-
-    async fn on_session_end(&mut self, _: &SessionId, reason: SessionEnd) {
-        let reason = SessionEndSnapshot::from(&reason);
-        self.session_end = Some(reason);
-    }
-
-    async fn on_app_msg_in(&mut self, _: Box<Message>) -> InputAction {
-        InputAction::Accept
-    }
-
-    fn on_app_msg_out(&mut self, msg: &mut Message) {
-        self.app_msg_out.push(SessionMessage::msg_type(msg));
-    }
-
-    fn on_admin_msg_out(&mut self, msg: &mut Message) {
-        self.admin_msg_out.push(SessionMessage::msg_type(msg));
-    }
-}
 
 /// Missing records fail even at the numbering ceiling, and queued output
 /// stays blocked on repeated flush attempts.
@@ -97,22 +57,23 @@ async fn finalize_drain_drops_what_it_cannot_stamp() {
         tx.send(test_helpers::new_order_single_with_empty_header())
             .expect("staging succeeds while the channel is open");
     }
-    let mut handler = RecordingHandler::default();
+    let mut handler = TestHandler::standalone();
 
     finish_staged_sends(&mut engine, &mut storage, &mut handler, &mut app_rx);
     finalize_session(&mut engine, &mut handler).await;
 
+    let log = handler.log();
     assert!(
-        handler.app_msg_out.is_empty(),
+        log.app_out().is_empty(),
         "an unstampable message must not reach the outgoing callback"
     );
     assert_eq!(
-        handler.session_end,
-        Some(SessionEndSnapshot {
+        log.ended(),
+        [SessionEndSnapshot {
             context: EndContext::Closing(SessionEndReason::SeqNumExhausted),
             termination: TerminationSnapshot::LocalClose,
             reset_unconfirmed: false
-        })
+        }]
     );
 }
 
@@ -136,7 +97,7 @@ async fn finalize_reports_the_reason_that_started_the_teardown(
         .set_next_sender_msg_seq_num(nz_seq(SeqNum::MAX - 1))
         .unwrap();
     let (mut writer, _reader) = io::duplex(4096);
-    let mut handler = RecordingHandler::default();
+    let mut handler = TestHandler::standalone();
 
     if loop_reason.is_some() {
         engine.end_transport(Termination::PeerClose);
@@ -154,12 +115,12 @@ async fn finalize_reports_the_reason_that_started_the_teardown(
     finalize_session(&mut engine, &mut handler).await;
 
     assert_eq!(
-        handler.session_end,
-        Some(loop_reason.unwrap_or(SessionEndSnapshot {
+        handler.log().ended(),
+        [loop_reason.unwrap_or(SessionEndSnapshot {
             context: EndContext::Closing(SessionEndReason::SeqNumExhausted),
             termination: TerminationSnapshot::LocalClose,
             reset_unconfirmed: false
-        })),
+        })],
         "loop_reason={loop_reason:?}"
     );
 }
@@ -173,7 +134,7 @@ async fn admin_drain_stops_at_the_message_it_cannot_stamp() {
         .set_next_sender_msg_seq_num(nz_seq(SeqNum::MAX))
         .unwrap();
     let (mut writer, reader) = io::duplex(1024);
-    let mut handler = RecordingHandler::default();
+    let mut handler = TestHandler::standalone();
 
     engine.send_heartbeat(None);
     engine.send_heartbeat(None);
@@ -184,7 +145,7 @@ async fn admin_drain_stops_at_the_message_it_cannot_stamp() {
 
     assert!(!wrote);
     assert!(
-        handler.admin_msg_out.is_empty(),
+        handler.log().admin_out().is_empty(),
         "an unstampable message must not reach the outgoing callback"
     );
     let buf = wire_bytes(writer, reader).await;
@@ -200,7 +161,7 @@ async fn admin_drain_sends_the_last_usable_message_then_stops() {
         .set_next_sender_msg_seq_num(nz_seq(SeqNum::MAX - 1))
         .unwrap();
     let (mut writer, reader) = io::duplex(4096);
-    let mut handler = RecordingHandler::default();
+    let mut handler = TestHandler::standalone();
 
     engine.send_heartbeat(None);
     engine.send_heartbeat(None);
@@ -210,7 +171,7 @@ async fn admin_drain_sends_the_last_usable_message_then_stops() {
         .expect("drain should succeed");
 
     assert!(wrote);
-    assert_eq!(handler.admin_msg_out, vec![MsgTypeBase::Heartbeat]);
+    assert_eq!(handler.log().admin_out(), [MsgTypeBase::Heartbeat]);
     assert!(engine.should_disconnect());
     assert_eq!(
         engine.session_end().map(SessionEndSnapshot::from),
@@ -242,7 +203,7 @@ async fn app_send_drain_stops_at_the_message_it_cannot_stamp() {
         .set_next_sender_msg_seq_num(nz_seq(SeqNum::MAX - 1))
         .unwrap();
     let (mut writer, reader) = io::duplex(4096);
-    let mut handler = RecordingHandler::default();
+    let mut handler = TestHandler::standalone();
 
     let (tx, mut app_rx) = sender::channel::<Message>(TimerBackend::Tokio);
     for _ in 0..3 {
@@ -261,7 +222,7 @@ async fn app_send_drain_stops_at_the_message_it_cannot_stamp() {
     .expect("drain should succeed");
 
     assert_eq!(
-        handler.app_msg_out.len(),
+        handler.log().app_out().len(),
         1,
         "only the message that could be stamped MAX - 1"
     );

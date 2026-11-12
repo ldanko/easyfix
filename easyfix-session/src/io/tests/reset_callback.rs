@@ -6,10 +6,10 @@ use easyfix_core::{
     message::{HeaderAccess, SessionMessage},
 };
 use rstest::rstest;
-use tokio::{io::AsyncReadExt, sync::mpsc, task, time};
+use tokio::{io::AsyncReadExt, task, time};
 
 use super::{
-    harness::{AdminGate, TestEvent, build_harness_with_settings},
+    harness::{TestEvent, build_harness_with_settings},
     reset_peer::running_reset_harness,
 };
 use crate::{
@@ -40,14 +40,7 @@ async fn confirmed_ack_callback_finishes_before_its_expired_budget_is_considered
         Duration::MAX
     };
     let mut harness = build_harness_with_settings(settings);
-    let (entered, mut started) = mpsc::unbounded_channel();
-    let (release, action) = mpsc::unbounded_channel();
-    harness.handler.admin_gate = Some(AdminGate {
-        kind: MsgTypeBase::Logon,
-        skip: 1,
-        entered,
-        action,
-    });
+    let (mut started, release) = harness.handler.gate_admin_in(MsgTypeBase::Logon, 1);
     let mut peer = running_reset_harness(harness).await;
     peer.control
         .send(ControlMsg::ResetRunningSession)
@@ -197,14 +190,7 @@ async fn reset_probe_callback_finishes_before_the_new_ack_budget_is_checked(
     };
     settings.auto_disconnect_after_no_logon_response = Duration::from_secs(10);
     let mut harness = build_harness_with_settings(settings);
-    let (entered, mut started_rx) = mpsc::unbounded_channel();
-    let (release, action) = mpsc::unbounded_channel();
-    harness.handler.admin_gate = Some(AdminGate {
-        kind: MsgTypeBase::Heartbeat,
-        skip: 0,
-        entered,
-        action,
-    });
+    let (mut started_rx, release) = harness.handler.gate_admin_in(MsgTypeBase::Heartbeat, 0);
     let mut peer = running_reset_harness(harness).await;
     let started = time::Instant::now();
     peer.control
@@ -295,14 +281,7 @@ async fn reset_probe_callback_outcomes_precede_the_expired_preparation_budget(
     let mut settings = test_helpers::default_session_settings();
     settings.heartbeat_interval = None;
     let mut harness = build_harness_with_settings(settings);
-    let (entered, mut entered_rx) = mpsc::unbounded_channel();
-    let (release, action) = mpsc::unbounded_channel();
-    harness.handler.admin_gate = Some(AdminGate {
-        kind: MsgTypeBase::Heartbeat,
-        skip: 0,
-        entered,
-        action,
-    });
+    let (mut entered_rx, release) = harness.handler.gate_admin_in(MsgTypeBase::Heartbeat, 0);
     let mut peer = running_reset_harness(harness).await;
     peer.control
         .send(ControlMsg::ResetRunningSession)

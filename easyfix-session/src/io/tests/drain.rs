@@ -1,35 +1,30 @@
-use std::{assert_matches, borrow::Cow, cell::Cell, rc::Rc, str::from_utf8, thread, time::Duration};
+use std::{
+    assert_matches, borrow::Cow, cell::Cell, rc::Rc, str::from_utf8, thread, time::Duration,
+};
 
 use chrono::Utc;
 use easyfix_core::{
     base_messages::MsgTypeBase,
     basic_types::FixString,
     message::{HeaderAccess, SessionMessage},
-    serializer::SerializeError,
 };
 use easyfix_test_messages::Message;
-use tokio::{
-    io::{self, AsyncReadExt, AsyncWriteExt},
-    sync::mpsc,
-    task,
-};
+use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
 
 use super::{
-    harness::{AdminGate, TestEvent, build_harness, build_harness_with_settings},
+    harness::{TestEvent, TestHandler, build_harness, build_harness_with_settings},
     wire::{build_peer_logon, logon_handshake, read_lone_message, wire_bytes},
 };
 use crate::{
-    application::{EndContext, InputAction, SessionEnd, SessionEndReason, SessionHandler},
+    application::{EndContext, InputAction, SessionEndReason},
     io::{
-        ControlMsg, InputStream, SessionOpening, drain_and_flush_admin_output,
-        drain_and_flush_app_sends, finish_staged_sends, sender, session_loop, time::TimerBackend,
+        ControlMsg, drain_and_flush_admin_output, drain_and_flush_app_sends, finish_staged_sends,
+        sender, time::TimerBackend,
     },
     messages_storage::MessagesStorage,
-    session_id::SessionId,
-    test_helpers,
     test_helpers::{
-        DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_MESSAGE_SIZE_BYTES, EngineBuilder,
-        SerializeErrorSnapshot, SessionEndSnapshot, TerminationSnapshot, nz_seq,
+        self, DEFAULT_MAX_MESSAGE_SIZE_BYTES, EngineBuilder, SerializeErrorSnapshot,
+        SessionEndSnapshot, TerminationSnapshot, nz_seq,
     },
 };
 
@@ -138,42 +133,14 @@ async fn drain_and_flush_app_sends_preserves_batch_without_history() {
     );
 }
 
-/// Application that stages one more message every time it sees one going out.
-/// Stands in for a producer task scheduled at one of the drain's `.await`
-/// points - the drain flushes per commit, so on the single-threaded runtime a
-/// producer really does get to run between iterations.
-struct RestagingHandler {
-    tx: sender::Sender<Message>,
-}
-
-#[derive(Default)]
-struct InvalidLogoutHandler {
-    errors: usize,
-}
-
-impl SessionHandler<Message> for InvalidLogoutHandler {
-    fn on_output_error(&mut self, _: Box<Message>, _: &SerializeError) {
-        self.errors += 1;
-    }
-
-    async fn on_session_ready(&mut self, _: &SessionId, _: sender::Sender<Message>) {}
-
-    async fn on_session_end(&mut self, _: &SessionId, _: SessionEnd) {}
-
-    async fn on_app_msg_in(&mut self, _: Box<Message>) -> InputAction {
-        InputAction::Accept
-    }
-
-    fn on_admin_msg_out(&mut self, msg: &mut Message) {
-        msg.header.sender_comp_id = Default::default();
-    }
-}
-
 #[tokio::test]
 async fn failed_logout_serialization_ends_without_waiting_for_an_impossible_ack() {
     let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
     engine.on_control_logout(None, None, false);
-    let mut handler = InvalidLogoutHandler::default();
+    let mut handler = TestHandler::standalone();
+    handler.on_admin_msg_out(|msg| {
+        msg.header.sender_comp_id = Default::default();
+    });
     let (mut writer, reader) = io::duplex(16384);
 
     assert!(
@@ -181,28 +148,10 @@ async fn failed_logout_serialization_ends_without_waiting_for_an_impossible_ack(
             .await
             .expect("serialization failure is reported to the application")
     );
-    assert_eq!(handler.errors, 1);
+    assert_eq!(handler.log().output_errors(), 1);
     assert!(engine.should_disconnect());
     assert!(engine.logout_deadline().is_none());
     assert!(wire_bytes(writer, reader).await.is_empty());
-}
-
-impl SessionHandler<Message> for RestagingHandler {
-    fn on_output_error(&mut self, _msg: Box<Message>, _error: &SerializeError) {}
-
-    async fn on_session_ready(&mut self, _: &SessionId, _: sender::Sender<Message>) {}
-
-    async fn on_session_end(&mut self, _: &SessionId, _: SessionEnd) {}
-
-    async fn on_app_msg_in(&mut self, _: Box<Message>) -> InputAction {
-        InputAction::Accept
-    }
-
-    fn on_app_msg_out(&mut self, _: &mut Message) {
-        self.tx
-            .send(test_helpers::new_order_single_with_empty_header())
-            .expect("restage should succeed");
-    }
 }
 
 /// The drain stops at the backlog it entered with. It is used on a terminating
@@ -215,7 +164,16 @@ async fn drain_and_flush_app_sends_stops_at_the_backlog_it_entered_with() {
     let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
 
     let (tx, mut app_rx) = sender::channel::<Message>(TimerBackend::Tokio);
-    let mut handler = RestagingHandler { tx: tx.clone() };
+    let mut handler = TestHandler::standalone();
+    let restage_tx = tx.clone();
+    // Stand in for a producer task scheduled at one of the drain's `.await`
+    // points - the drain flushes per commit, so on the single-threaded runtime
+    // a producer really does get to run between iterations.
+    handler.on_app_msg_out(move |_| {
+        restage_tx
+            .send(test_helpers::new_order_single_with_empty_header())
+            .expect("restage should succeed");
+    });
 
     tx.send(test_helpers::new_order_single_with_empty_header())
         .expect("send first");
@@ -296,40 +254,25 @@ async fn sending_time_is_stamped_at_transmission_not_at_staging() {
 /// must be dropped rather than stamped under the rolled-back sequence number.
 #[tokio::test]
 async fn logout_serialize_error_drops_remaining_admin_output() {
-    struct CorruptLogoutHandler {
-        output_errors: usize,
-    }
-
-    impl SessionHandler<Message> for CorruptLogoutHandler {
-        async fn on_session_ready(&mut self, _: &SessionId, _: sender::Sender<Message>) {}
-        async fn on_session_end(&mut self, _: &SessionId, _: SessionEnd) {}
-        async fn on_app_msg_in(&mut self, _: Box<Message>) -> InputAction {
-            InputAction::Accept
-        }
-        fn on_admin_msg_out(&mut self, msg: &mut Message) {
-            if SessionMessage::msg_type(&*msg) == MsgTypeBase::Logout {
-                msg.header.sender_comp_id = Default::default();
-            }
-        }
-        fn on_output_error(&mut self, _: Box<Message>, _: &SerializeError) {
-            self.output_errors += 1;
-        }
-    }
-
     let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
     engine.on_control_logout(None, None, false);
     // Simulate a second admin message queued behind Logout (e.g. a ResendRequest
     // from request_next_queued_gap).
     engine.send_heartbeat(None);
 
-    let mut handler = CorruptLogoutHandler { output_errors: 0 };
+    let mut handler = TestHandler::standalone();
+    handler.on_admin_msg_out(|msg| {
+        if SessionMessage::msg_type(&*msg) == MsgTypeBase::Logout {
+            msg.header.sender_comp_id = Default::default();
+        }
+    });
     let (mut writer, reader) = io::duplex(8192);
     let written =
         drain_and_flush_admin_output(&mut writer, &mut storage, &mut engine, &mut handler)
             .await
             .expect("SerializeError ends the session without returning OutputError");
     assert!(!written);
-    assert_eq!(handler.output_errors, 1);
+    assert_eq!(handler.log().output_errors(), 1);
     assert!(!engine.has_admin_output());
     assert_eq!(storage.next_sender_msg_seq_num().get(), 1);
     assert!(engine.allows_final_archive());
@@ -350,38 +293,13 @@ async fn logout_serialize_error_drops_remaining_admin_output() {
 #[tokio::test(flavor = "local")]
 async fn logout_serialize_error_in_logout_sent_archives_staged_app_without_sending() {
     let mut harness = build_harness();
-    let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
-    let (action_tx, action_rx) = mpsc::unbounded_channel();
-    harness.handler.admin_gate = Some(AdminGate {
-        kind: MsgTypeBase::Heartbeat,
-        skip: 0,
-        entered: entered_tx,
-        action: action_rx,
-    });
+    let (mut entered_rx, action_tx) = harness.handler.gate_admin_in(MsgTypeBase::Heartbeat, 0);
     let sender = harness.sender.clone();
-    let mut events_rx = harness.events_rx;
-    let _control_tx = harness.control_tx;
 
     let (server_io, mut client_io) = io::duplex(16384);
     let (server_reader, server_writer) = io::split(server_io);
-    let first_msg = build_peer_logon(1, 30);
-    let session_task = task::spawn_local(async move {
-        let input = InputStream::new(server_reader, DEFAULT_MAX_MESSAGE_SIZE);
-        let mut storage = harness.storage;
-        session_loop(
-            SessionOpening::FirstMessage(Ok(first_msg)),
-            input,
-            server_writer,
-            harness.engine,
-            &mut storage,
-            harness.handler,
-            harness.sender,
-            harness.app_rx,
-            harness.control_rx,
-        )
-        .await;
-        storage
-    });
+    let (session_task, mut events_rx, _control_tx) =
+        harness.spawn_acceptor(server_reader, server_writer, build_peer_logon(1, 30));
 
     logon_handshake(&mut client_io, &mut events_rx).await;
 
@@ -439,78 +357,25 @@ async fn logout_serialize_error_in_logout_sent_archives_staged_app_without_sendi
 /// `running_session_reset_timeout` (or indefinitely under `Duration::MAX`).
 #[tokio::test(flavor = "local", start_paused = true)]
 async fn reset_probe_serialize_error_closes_immediately_even_with_unbounded_timeout() {
-    struct CorruptResetProbeHandler {
-        events_tx: mpsc::UnboundedSender<TestEvent>,
-        sender: sender::Sender<Message>,
-        output_errors: Rc<Cell<usize>>,
-    }
-
-    impl SessionHandler<Message> for CorruptResetProbeHandler {
-        async fn on_session_ready(&mut self, _: &SessionId, _: sender::Sender<Message>) {
-            self.events_tx.send(TestEvent::SessionReady).unwrap();
-        }
-        async fn on_session_end(&mut self, _: &SessionId, end: SessionEnd) {
-            self.events_tx
-                .send(TestEvent::SessionEnd(SessionEndSnapshot::from(&end)))
-                .unwrap();
-        }
-        async fn on_app_msg_in(&mut self, _: Box<Message>) -> InputAction {
-            InputAction::Accept
-        }
-        async fn on_admin_msg_in(&mut self, msg: &Message) -> InputAction {
-            if SessionMessage::msg_type(msg) == MsgTypeBase::Logon {
-                self.events_tx
-                    .send(TestEvent::AdminMsgIn(MsgTypeBase::Logon))
-                    .unwrap();
-            }
-            InputAction::Accept
-        }
-        fn on_admin_msg_out(&mut self, msg: &mut Message) {
-            if SessionMessage::msg_type(&*msg) == MsgTypeBase::TestRequest {
-                // Stage while ResetProbe is definitely active.
-                self.sender
-                    .send(test_helpers::new_order_single_with_empty_header())
-                    .unwrap();
-                msg.header.sender_comp_id = Default::default();
-            }
-        }
-        fn on_output_error(&mut self, _: Box<Message>, _: &SerializeError) {
-            self.output_errors.set(self.output_errors.get() + 1);
-        }
-    }
-
     let mut settings = test_helpers::default_session_settings();
     settings.running_session_reset_timeout = Duration::MAX;
-    let harness = build_harness_with_settings(settings);
-    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
-    let output_errors = Rc::new(Cell::new(0));
-    let handler = CorruptResetProbeHandler {
-        events_tx,
-        sender: harness.sender.clone(),
-        output_errors: Rc::clone(&output_errors),
-    };
-    let control_tx = harness.control_tx;
+    let mut harness = build_harness_with_settings(settings);
+    let log = harness.handler.log();
+    let sender = harness.sender.clone();
+    harness.handler.on_admin_msg_out(move |msg| {
+        if SessionMessage::msg_type(&*msg) == MsgTypeBase::TestRequest {
+            // Stage while ResetProbe is definitely active.
+            sender
+                .send(test_helpers::new_order_single_with_empty_header())
+                .unwrap();
+            msg.header.sender_comp_id = Default::default();
+        }
+    });
 
     let (server_io, mut client_io) = io::duplex(16384);
     let (server_reader, server_writer) = io::split(server_io);
-    let first_msg = build_peer_logon(1, 30);
-    let session_task = task::spawn_local(async move {
-        let input = InputStream::new(server_reader, DEFAULT_MAX_MESSAGE_SIZE);
-        let mut storage = harness.storage;
-        session_loop(
-            SessionOpening::FirstMessage(Ok(first_msg)),
-            input,
-            server_writer,
-            harness.engine,
-            &mut storage,
-            handler,
-            harness.sender,
-            harness.app_rx,
-            harness.control_rx,
-        )
-        .await;
-        storage
-    });
+    let (session_task, mut events_rx, control_tx) =
+        harness.spawn_acceptor(server_reader, server_writer, build_peer_logon(1, 30));
 
     logon_handshake(&mut client_io, &mut events_rx).await;
 
@@ -528,7 +393,7 @@ async fn reset_probe_serialize_error_closes_immediately_even_with_unbounded_time
         })
     );
     let mut storage = session_task.await.unwrap();
-    assert_eq!(output_errors.get(), 1);
+    assert_eq!(log.output_errors(), 1);
 
     let mut trailing = Vec::new();
     client_io.read_to_end(&mut trailing).await.unwrap();
@@ -551,41 +416,25 @@ async fn reset_probe_serialize_error_closes_immediately_even_with_unbounded_time
 /// `SendError::Closed` instead of extending the archive loop indefinitely.
 #[tokio::test]
 async fn finish_staged_sends_closes_queue_before_callbacks_can_restage() {
-    struct RestageDuringArchive {
-        tx: sender::Sender<Message>,
-        restage_closed: usize,
-    }
-
-    impl SessionHandler<Message> for RestageDuringArchive {
-        async fn on_session_ready(&mut self, _: &SessionId, _: sender::Sender<Message>) {}
-        async fn on_session_end(&mut self, _: &SessionId, _: SessionEnd) {}
-        async fn on_app_msg_in(&mut self, _: Box<Message>) -> InputAction {
-            InputAction::Accept
-        }
-        fn on_app_msg_out(&mut self, _msg: &mut Message) {
-            if matches!(
-                self.tx
-                    .send(test_helpers::new_order_single_with_empty_header()),
-                Err(sender::SendError::Closed(_))
-            ) {
-                self.restage_closed += 1;
-            }
-        }
-        fn on_output_error(&mut self, _msg: Box<Message>, _error: &SerializeError) {}
-    }
-
     let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
     let (tx, mut app_rx) = sender::channel::<Message>(TimerBackend::Tokio);
     tx.send(test_helpers::new_order_single_with_empty_header())
         .unwrap();
 
-    let mut handler = RestageDuringArchive {
-        tx,
-        restage_closed: 0,
-    };
+    let restage_closed = Rc::new(Cell::new(0usize));
+    let mut handler = TestHandler::standalone();
+    let counter = Rc::clone(&restage_closed);
+    handler.on_app_msg_out(move |_| {
+        if matches!(
+            tx.send(test_helpers::new_order_single_with_empty_header()),
+            Err(sender::SendError::Closed(_))
+        ) {
+            counter.set(counter.get() + 1);
+        }
+    });
     finish_staged_sends(&mut engine, &mut storage, &mut handler, &mut app_rx);
 
-    assert_eq!(handler.restage_closed, 1);
+    assert_eq!(restage_closed.get(), 1);
     assert_eq!(app_rx.len(), 0);
     assert_eq!(storage.next_sender_msg_seq_num().get(), 2);
 }

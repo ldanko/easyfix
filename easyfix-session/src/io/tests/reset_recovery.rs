@@ -6,10 +6,10 @@ use easyfix_core::{
     message::{HeaderAccess, SessionMessage},
 };
 use rstest::rstest;
-use tokio::{io::AsyncReadExt, sync::mpsc, time};
+use tokio::{io::AsyncReadExt, time};
 
 use super::{
-    harness::{AdminGate, TestEvent, build_harness_with_settings},
+    harness::{TestEvent, build_harness_with_settings},
     reset_peer::{running_reset_harness, running_reset_peer},
 };
 use crate::{
@@ -191,14 +191,7 @@ async fn running_reset_request_aborts_during_active_outgoing_resend() {
     let mut settings = test_helpers::default_session_settings();
     settings.heartbeat_interval = None;
     let mut harness = build_harness_with_settings(settings);
-    let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
-    let (action_tx, action_rx) = mpsc::unbounded_channel();
-    harness.handler.admin_gate = Some(AdminGate {
-        kind: MsgTypeBase::ResendRequest,
-        skip: 0,
-        entered: entered_tx,
-        action: action_rx,
-    });
+    let (mut entered_rx, action_tx) = harness.handler.gate_admin_in(MsgTypeBase::ResendRequest, 0);
     let mut peer = running_reset_harness(harness).await;
 
     for seq in 2..=3 {

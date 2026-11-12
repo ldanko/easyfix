@@ -616,7 +616,7 @@ async fn queue_drains_past_batch_size_before_blocking() {
 #[tokio::test(flavor = "local")]
 async fn app_message_staged_from_queued_drain_reaches_peer_first() {
     let mut harness = build_harness();
-    harness.handler.send_then_logout = true;
+    harness.handler.stage_then_logout();
     let (server_io, mut client_io) = io::duplex(8192);
     let (server_reader, server_writer) = io::split(server_io);
     let first_msg = build_peer_logon(1, 30);
