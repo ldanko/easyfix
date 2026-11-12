@@ -1,7 +1,14 @@
-use std::{assert_matches, num::NonZeroUsize, time::Duration};
+use std::{
+    assert_matches,
+    cell::{Cell, RefCell},
+    num::NonZeroUsize,
+    rc::Rc,
+    time::Duration,
+};
 
 use easyfix_core::{
     base_messages::{AdminBase, MsgTypeBase},
+    basic_types::SeqNum,
     fix_str,
     message::{HeaderAccess, SessionMessage},
 };
@@ -20,8 +27,9 @@ use super::{
     wire::{build_peer_logon, logon_handshake},
 };
 use crate::{
-    application::{EndContext, SessionEndReason, TimeoutKind},
+    application::{EndContext, InputAction, SessionEndReason, TimeoutKind},
     io::ControlMsg,
+    settings::SessionSettings,
     test_helpers,
     test_helpers::{SessionEndSnapshot, TerminationSnapshot, read_one_message},
 };
@@ -857,5 +865,93 @@ async fn resend_request_during_a_replay_is_served_after_it() {
             reset_unconfirmed: false
         })
     );
+    session_task.await.unwrap();
+}
+
+/// Multi-batch draining of queued out-of-order messages yields once per batch
+/// to sibling tasks on the single-threaded `LocalSet` (`EFX-15`).
+#[tokio::test(flavor = "local")]
+async fn queued_message_drain_yields_to_other_local_tasks_between_batches() {
+    let settings = SessionSettings {
+        queued_batch_size: const { NonZeroUsize::new(1).unwrap() },
+        ..Default::default()
+    };
+    let mut harness = build_harness_with_settings(settings);
+    let sibling_ticks = Rc::new(Cell::new(0usize));
+    let observed = Rc::new(RefCell::new(Vec::<(SeqNum, usize)>::new()));
+    let ticks_for_handler = Rc::clone(&sibling_ticks);
+    let observed_for_handler = Rc::clone(&observed);
+    harness.handler.on_app_msg_in(move |msg, _| {
+        observed_for_handler
+            .borrow_mut()
+            .push((msg.msg_seq_num(), ticks_for_handler.get()));
+        InputAction::Accept
+    });
+
+    let (server_io, mut client_io) = io::duplex(8192);
+    let (server_reader, server_writer) = io::split(server_io);
+    let (session_task, mut events_rx, control_tx) =
+        harness.spawn_acceptor(server_reader, server_writer, build_peer_logon(1, 30));
+
+    logon_handshake(&mut client_io, &mut events_rx).await;
+
+    // Park 4 out-of-order application messages (seqs 3..=6) behind missing seq 2.
+    for seq in 3..=6 {
+        client_io
+            .write_all(&test_helpers::serialize_message(
+                &test_helpers::new_order_single(seq),
+            ))
+            .await
+            .unwrap();
+    }
+    let mut buf = Vec::new();
+    let rr = read_one_message(&mut client_io, &mut buf).await;
+    assert_eq!(SessionMessage::msg_type(&*rr), MsgTypeBase::ResendRequest);
+    // Let the session task read and park all four out-of-order messages.
+    for _ in 0..8 {
+        task::yield_now().await;
+    }
+
+    let stop_sibling = Rc::new(Cell::new(false));
+    let ticks_for_sibling = Rc::clone(&sibling_ticks);
+    let stop_for_sibling = Rc::clone(&stop_sibling);
+    let sibling = task::spawn_local(async move {
+        while !stop_for_sibling.get() {
+            ticks_for_sibling.set(ticks_for_sibling.get() + 1);
+            task::yield_now().await;
+        }
+    });
+
+    // Close the gap so the 4 parked messages drain across 4 single-message batches.
+    client_io
+        .write_all(&test_helpers::heartbeat_bytes(2))
+        .await
+        .unwrap();
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::Heartbeat)
+    );
+    for _ in 0..4 {
+        assert_matches!(events_rx.recv().await.unwrap(), TestEvent::AppMsgIn);
+    }
+
+    stop_sibling.set(true);
+    sibling.await.unwrap();
+
+    {
+        let samples = observed.borrow();
+        assert_eq!(
+            samples.iter().map(|&(seq, _)| seq).collect::<Vec<_>>(),
+            vec![3, 4, 5, 6]
+        );
+        let first_ticks = samples.first().unwrap().1;
+        let last_ticks = samples.last().unwrap().1;
+        assert!(
+            last_ticks > first_ticks,
+            "sibling local task must make progress between queued-drain batches: {samples:?}"
+        );
+    }
+
+    control_tx.send(ControlMsg::Disconnect).await.unwrap();
     session_task.await.unwrap();
 }

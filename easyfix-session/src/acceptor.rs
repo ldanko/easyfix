@@ -14,6 +14,7 @@ use std::{
     future::Future,
     io,
     marker::PhantomData,
+    mem::DropGuard,
     net::SocketAddr,
     pin::Pin,
     rc::Rc,
@@ -36,10 +37,10 @@ use tracing::{Instrument, Span, error, info, info_span, warn};
 
 use crate::{
     application::{IoOperation, SessionContext, SessionHandler, Termination, TimeoutKind},
-    engine::{SessionEngine, supports_seq_num_reset, validate_gap_fill_fits},
+    engine::{PreflightError, SessionEngine, SessionPreflight, preflight_session},
     io::{
-        ControlMsg, FirstMessageEvent, InputStream, SessionOpening, initialize_handler, sender,
-        session_loop, time::TimerBackend,
+        ControlMsg, FirstMessageEvent, InputStream, SessionOpening, initialize_handler,
+        run_admitted_session, time::TimerBackend,
     },
     messages_storage::MessagesStorage,
     session_id::SessionId,
@@ -80,6 +81,23 @@ pub enum AcceptorError {
     /// for its CompIDs, so the session could never gap-fill during resend.
     #[error("max_message_size {configured} too small: gap fill needs about {required} bytes")]
     MaxMessageSizeTooSmall { required: usize, configured: usize },
+}
+
+impl AcceptorError {
+    fn from_preflight(error: PreflightError) -> Self {
+        match error {
+            PreflightError::MaxMessageSizeTooSmall {
+                required,
+                configured,
+            } => Self::MaxMessageSizeTooSmall {
+                required,
+                configured,
+            },
+            PreflightError::ResetSeqNumFlagNotSupportedInLogon => {
+                Self::ResetSeqNumFlagNotSupportedInLogon
+            }
+        }
+    }
 }
 
 /// How the [`Acceptor`] should terminate active sessions during shutdown.
@@ -278,8 +296,8 @@ struct RegisteredSession<S> {
     /// the "session is active" flag - no separate active set is needed for
     /// duplicate-logon detection.
     storage: Option<S>,
-    /// Per-session close signal: fired by [`StorageReturn::drop`] when the
-    /// session task fully exits and awaited by
+    /// Per-session close signal: fired when the session task's storage guard
+    /// drops on exit and awaited by
     /// [`await_session_closed`](Acceptor::await_session_closed). The same
     /// `Rc<Notify>` identity persists across reconnects.
     //
@@ -443,70 +461,6 @@ where
     }
 }
 
-/// Returns a session's storage to the registry on drop - including a panic
-/// unwind - so a panicking session task can never permanently lose the
-/// storage (and the NextNumOut/NextNumIn counters it holds) or leave the
-/// `SessionId` stuck as a phantom "active" session, locking out every
-/// reconnecting peer (FIX Session Layer §4.1, "Sequence numbers"). Clears the
-/// `active_sessions` control-channel entry in the same step.
-///
-/// The session loop borrows the storage via [`Self::storage`] for its
-/// lifetime; the guard owns it and hands it back to `reg.storage`.
-struct StorageReturn<M, S, F>
-where
-    M: SessionMessage,
-{
-    inner: Rc<AcceptorInner<M, S, F>>,
-    session_id: SessionId,
-    /// `Some` for the whole life of the guard; `Option` only so `Drop` can
-    /// move the storage back out. Borrow it through [`Self::storage`].
-    storage: Option<S>,
-    /// Clone of the registry entry's per-session close signal, owned by the
-    /// guard so [`Self::drop`] can fire it without a fresh `sessions` lookup.
-    closed: Rc<Notify>,
-}
-
-impl<M, S, F> StorageReturn<M, S, F>
-where
-    M: SessionMessage,
-{
-    /// The guarded storage.
-    fn storage(&mut self) -> &mut S {
-        // Unreachable: the field is `Some` from construction until `drop`,
-        // which is the only place that takes it, and `drop` runs after every
-        // borrow handed out here has ended.
-        self.storage
-            .as_mut()
-            .expect("storage present for the life of the guard")
-    }
-}
-
-impl<M, S, F> Drop for StorageReturn<M, S, F>
-where
-    M: SessionMessage,
-{
-    fn drop(&mut self) {
-        self.inner
-            .active_sessions
-            .borrow_mut()
-            .remove(&self.session_id);
-        if let Some(storage) = self.storage.take()
-            && let Some(reg) = self.inner.sessions.borrow_mut().get_mut(&self.session_id)
-        {
-            reg.storage = Some(storage);
-        }
-        // Fire the close signal LAST, after every `sessions` / `active_sessions`
-        // borrow above has been released and after the durable inactive flag
-        // (storage restored to `Some`) is written. Order is load-bearing: a
-        // waiter woken by this edge re-reads `storage.is_some()` and must
-        // observe the restored value. `notify_waiters` only schedules wakeups
-        // (it does not poll waiters inline), so on the single-threaded runtime
-        // no waiter resumes mid-drop and re-enters a borrow. Mirrors
-        // `TaskGuard::drop` firing `all_exited` after its own mutation.
-        self.closed.notify_waiters();
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Acceptor
 // ---------------------------------------------------------------------------
@@ -626,27 +580,14 @@ where
     where
         B: FnOnce(&SessionId, usize) -> Result<S, S::Error>,
     {
-        let max_message_size = usize::from(session_settings.max_message_size.get());
-        if let Err(required) = validate_gap_fill_fits::<M>(
-            &session_id,
+        let SessionPreflight {
             max_message_size,
-            session_settings.time_precision,
-        ) {
-            return Err(AcceptorError::MaxMessageSizeTooSmall {
-                required,
-                configured: max_message_size,
-            });
-        }
+            supports_seq_num_reset,
+        } = preflight_session::<M>(&session_id, &session_settings, true)
+            .map_err(AcceptorError::from_preflight)?;
         match self.inner.sessions.borrow_mut().entry(session_id) {
             Entry::Occupied(_) => Err(AcceptorError::AlreadyRegistered),
             Entry::Vacant(slot) => {
-                let supports_seq_num_reset = supports_seq_num_reset::<M>(&session_settings);
-                if (session_settings.accept_reset_on_connect
-                    || session_settings.accept_reset_in_session)
-                    && !supports_seq_num_reset
-                {
-                    return Err(AcceptorError::ResetSeqNumFlagNotSupportedInLogon);
-                }
                 // `build_storage` runs only on the vacant path - never built and
                 // discarded on a duplicate. It is handed only `&SessionId` and
                 // `max_message_size`, so it has no handle to re-enter the
@@ -1558,12 +1499,22 @@ async fn acceptor_session_task<M, S, F, H, R, W>(
     // a panicking session task can never permanently lose the counters or
     // leave the SessionId locked out. The guard also clears the
     // `active_sessions` entry and fires the per-session close signal.
-    let mut storage_guard = StorageReturn {
-        inner: inner.clone(),
-        session_id: session_id.clone(),
-        storage: Some(storage),
-        closed,
-    };
+    let mut storage_guard = DropGuard::new(storage, {
+        let inner = inner.clone();
+        let session_id = session_id.clone();
+        move |storage| {
+            inner.active_sessions.borrow_mut().remove(&session_id);
+            if let Some(reg) = inner.sessions.borrow_mut().get_mut(&session_id) {
+                reg.storage = Some(storage);
+            }
+            // Fire the close signal LAST, after every `sessions` /
+            // `active_sessions` borrow above has been released and after the
+            // durable inactive flag (storage restored to `Some`) is written.
+            // Order is load-bearing: a waiter woken by this edge re-reads
+            // `storage.is_some()` and must observe the restored value.
+            closed.notify_waiters();
+        }
+    });
 
     // Publish control before awaiting user initialization so close/logout can
     // cancel it and the session remains reserved against another connection.
@@ -1608,18 +1559,13 @@ async fn acceptor_session_task<M, S, F, H, R, W>(
         }
     };
 
-    // --- Build the session engine and outgoing channel ---
-
-    let engine = SessionEngine::<M>::new(session_id.clone(), session_settings, inner.timer_backend);
-
     // Rebuild the input stream with the session's configured
     // max_message_size, preserving any bytes already buffered past the
     // first message.
-    let session_max_message_size = engine.session_settings().max_message_size;
     let (reader, buffered) = input.into_parts();
-    let input = InputStream::<R, M>::from_parts(reader, buffered, session_max_message_size);
-
-    let (sender_tx, app_rx) = sender::channel::<M>(inner.timer_backend);
+    let input =
+        InputStream::<R, M>::from_parts(reader, buffered, session_settings.max_message_size);
+    let engine = SessionEngine::<M>::new(session_id.clone(), session_settings, inner.timer_backend);
 
     // --- Run the session loop (storage borrowed; `storage_guard` owns it) ---
 
@@ -1629,15 +1575,13 @@ async fn acceptor_session_task<M, S, F, H, R, W>(
     // the session id as a field while `connection` supplies the address.
     let session_span = info_span!(parent: None, "session", id = %session_id);
 
-    session_loop(
+    run_admitted_session(
         SessionOpening::FirstMessage(first_msg),
         input,
         writer,
         engine,
-        storage_guard.storage(),
+        &mut *storage_guard,
         handler,
-        sender_tx,
-        app_rx,
         control_rx,
     )
     .instrument(session_span)

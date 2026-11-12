@@ -10,6 +10,7 @@ use std::{
     error::Error as StdError,
     future::{self, Future},
     io,
+    pin::pin,
     time::Instant,
 };
 
@@ -29,7 +30,9 @@ use tracing::{Instrument, error, info, warn};
 
 use crate::{
     application::{IoOperation, SessionHandler, Termination},
-    engine::{AdminStep, FatalError, InputResult, PendingOutput, ResendStep, SessionEngine},
+    engine::{
+        AdminStep, AppSendMode, FatalError, InputResult, PendingOutput, ResendStep, SessionEngine,
+    },
     initiator::SessionStart,
     io::{
         sender::{Receiver, Sender},
@@ -351,6 +354,31 @@ pub(crate) enum SessionOpening<M> {
     FirstMessage(Result<Box<M>, DeserializeError>),
 }
 
+/// Run an admitted session after handler initialization succeeds. Creates the
+/// staging channel from `engine`'s timer backend and drives [`session_loop`];
+/// callers instrument the future with their root `"session"` tracing span.
+pub(crate) async fn run_admitted_session<M, R, W, S, H>(
+    opening: SessionOpening<M>,
+    input: InputStream<R, M>,
+    writer: W,
+    engine: SessionEngine<M>,
+    storage: &mut S,
+    handler: H,
+    control_rx: mpsc::Receiver<ControlMsg>,
+) where
+    M: SessionMessage,
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+    S: MessagesStorage,
+    H: SessionHandler<M>,
+{
+    let (sender_tx, app_rx) = sender::channel::<M>(engine.timer_backend());
+    session_loop(
+        opening, input, writer, engine, storage, handler, sender_tx, app_rx, control_rx,
+    )
+    .await;
+}
+
 /// Session loop shared by both roles.
 ///
 /// Runs the [`SessionOpening`] through the engine, drains and flushes the
@@ -369,7 +397,7 @@ pub(crate) enum SessionOpening<M> {
     clippy::too_many_arguments,
     reason = "internal session wiring, not public API"
 )]
-pub(crate) async fn session_loop<M, R, W, S, H>(
+async fn session_loop<M, R, W, S, H>(
     opening: SessionOpening<M>,
     mut input: InputStream<R, M>,
     mut writer: W,
@@ -421,41 +449,35 @@ pub(crate) async fn session_loop<M, R, W, S, H>(
     // A session can be over before it starts: the opening was refused, a
     // closed outgoing numbering restored from storage left the Logon request
     // unstamped, or the flush above failed. Either way there is no session to
-    // announce, so end here rather than hand the application a `sender` for a
-    // connection that is already over.
-    if engine.should_disconnect() {
-        finish_staged_sends(&mut engine, storage, &mut handler, &mut app_rx);
-        drop(input);
-        drop(writer);
-        return finalize_session(&mut engine, &mut handler).await;
-    }
+    // announce, so skip readiness and go straight to finalization.
+    if !engine.should_disconnect() {
+        engine.mark_opening_complete();
+        handler.on_session_ready(engine.session_id(), sender).await;
 
-    engine.mark_opening_complete();
-    handler.on_session_ready(engine.session_id(), sender).await;
+        // --- Main loop ---
 
-    // --- Main loop ---
+        run_session_loop(
+            &mut input,
+            &mut writer,
+            &mut engine,
+            storage,
+            &mut handler,
+            &mut app_rx,
+            &mut control_rx,
+        )
+        .await;
 
-    run_session_loop(
-        &mut input,
-        &mut writer,
-        &mut engine,
-        storage,
-        &mut handler,
-        &mut app_rx,
-        &mut control_rx,
-    )
-    .await;
-
-    // --- Peer's logout: wait for its close ---
-    //
-    // The loop leaves on an acknowledged peer Logout without a disconnect
-    // decision: the Logout initiator is the one who terminates the transport
-    // (FIX Session Layer §4.6, Figure 9), so the connection is now the peer's
-    // to close, and we wait for that - bounded by
-    // `auto_disconnect_after_no_logout` when finite (Test Cases Scenario 13(b)).
-    if engine.is_awaiting_peer_close() && !engine.should_disconnect() {
-        let deadline = engine.next_deadline();
-        await_peer_close(&mut input, &mut engine, &mut control_rx, deadline).await;
+        // --- Peer's logout: wait for its close ---
+        //
+        // The loop leaves on an acknowledged peer Logout without a disconnect
+        // decision: the Logout initiator is the one who terminates the transport
+        // (FIX Session Layer §4.6, Figure 9), so the connection is now the peer's
+        // to close, and we wait for that - bounded by
+        // `auto_disconnect_after_no_logout` when finite (Test Cases Scenario 13(b)).
+        if engine.is_awaiting_peer_close() && !engine.should_disconnect() {
+            let deadline = engine.next_deadline();
+            await_peer_close(&mut input, &mut engine, &mut control_rx, deadline).await;
+        }
     }
 
     finish_staged_sends(&mut engine, storage, &mut handler, &mut app_rx);
@@ -485,12 +507,16 @@ async fn await_peer_close<M, R>(
     R: AsyncRead + Unpin,
 {
     let mut close_deadline = deadline.map(|at| engine.timer_backend().sleep_until(at));
+    // Pin across loop iterations so a non-disconnecting ControlMsg does not
+    // drop the future (and its DropGuard) mid-wait, keeping one aggregated
+    // warning for all discarded post-Logout bytes.
+    let mut peer_close = pin!(input.discard_until_closed());
     loop {
         tokio::select! {
             // Poll peer EOF ahead of the close deadline so an already-closed
             // connection wins same-poll races deterministically.
             biased;
-            closed = input.discard_until_closed() => {
+            closed = &mut peer_close => {
                 let termination = match closed {
                     Ok(()) => {
                         info!("peer closed the connection after its logout");
@@ -509,15 +535,7 @@ async fn await_peer_close<M, R>(
                 return;
             }
             Some(msg) = control_rx.recv() => {
-                match msg {
-                    ControlMsg::Logout {
-                        session_status,
-                        text,
-                        disconnect,
-                    } => engine.on_control_logout(session_status, text, disconnect),
-                    ControlMsg::Disconnect => engine.on_control_disconnect(),
-                    ControlMsg::ResetRunningSession => {}
-                }
+                dispatch_control(msg, engine);
                 if engine.should_disconnect() {
                     return;
                 }
@@ -558,10 +576,6 @@ async fn run_session_loop<M, R, W, S, H>(
 {
     let resend_batch_size = engine.session_settings().resend_batch_size.get();
     let queued_batch_size = engine.session_settings().queued_batch_size.get();
-    let has_count_cap = engine
-        .session_settings()
-        .max_outbound_queued_messages
-        .is_some();
 
     let mut timer: Option<Sleep> = None;
     let mut armed_deadline: Option<Instant> = None;
@@ -750,11 +764,12 @@ async fn run_session_loop<M, R, W, S, H>(
         }
 
         // If the engine still has resend work or an in-sequence parked message,
-        // skip the select and iterate immediately to process the next batch;
-        // top-of-loop `poll_timeouts` still enforces terminating budgets.
+        // skip the select and iterate after yielding once to sibling `LocalSet`
+        // tasks; top-of-loop `poll_timeouts` still enforces terminating budgets.
         if engine.has_resend_work()
             || engine.has_queued_message(storage.next_target_msg_seq_num().get())
         {
+            task::yield_now().await;
             continue 'session;
         }
 
@@ -766,42 +781,35 @@ async fn run_session_loop<M, R, W, S, H>(
 
         let next_deadline = engine.next_deadline();
         if let Some(at) = next_deadline {
-            match &mut timer {
-                Some(sleep) => {
-                    if armed_deadline != Some(at) {
-                        sleep.reset(at);
-                        armed_deadline = Some(at);
-                    }
+            if armed_deadline != Some(at) {
+                match &mut timer {
+                    Some(sleep) => sleep.reset(at),
+                    None => timer = Some(engine.timer_backend().sleep_until(at)),
                 }
-                None => {
-                    timer = Some(engine.timer_backend().sleep_until(at));
-                    armed_deadline = Some(at);
-                }
+                armed_deadline = Some(at);
             }
         } else {
             armed_deadline = None;
         }
+        let app_send_mode = engine.app_send_mode();
 
         tokio::select! {
             event = input.next() => {
                 match event {
                     Some(InputEvent::Message(msg)) => {
-                        let result = match engine.on_input(msg, storage, handler) {
-                            Ok(result) => result,
-                            Err(_) => break 'session,
-                        };
-                        if dispatch_input_result(result, engine, storage, handler).await.is_err() {
+                        let Ok(result) = engine.on_input(msg, storage, handler) else {
                             break 'session;
-                        }
-                        if engine.maybe_complete_pending_reset(storage).is_err() {
+                        };
+                        if dispatch_input_result(result, engine, storage, handler).await.is_err()
+                            || engine.maybe_complete_pending_reset(storage).is_err()
+                        {
                             break 'session;
                         }
                     }
                     Some(InputEvent::DeserializeError(error)) => {
-                        if engine.on_deserialize_error(error, storage, handler).is_err() {
-                            break 'session;
-                        }
-                        if engine.maybe_complete_pending_reset(storage).is_err() {
+                        if engine.on_deserialize_error(error, storage, handler).is_err()
+                            || engine.maybe_complete_pending_reset(storage).is_err()
+                        {
                             break 'session;
                         }
                     }
@@ -833,18 +841,17 @@ async fn run_session_loop<M, R, W, S, H>(
             }
 
             msg = async {
-                if !engine.accepts_app_sends() {
-                    // Reset holds messages in staging, but producers must
-                    // still wake the loop to enforce its count cap.
-                    app_rx.wait_for_send().await;
-                    None
-                } else {
-                    app_rx.recv().await
+                match app_send_mode {
+                    AppSendMode::Drain => app_rx.recv().await,
+                    AppSendMode::WakeForCapCheck => {
+                        // Reset or LogoutSent holds messages in staging, but
+                        // producers must still wake the loop for the count cap.
+                        app_rx.wait_for_send().await;
+                        None
+                    }
+                    AppSendMode::Disabled => future::pending().await,
                 }
-            }, if (engine.is_logged_on()
-                    && !engine.accepts_app_sends()
-                    && has_count_cap)
-                || (!engine.has_resend_work() && engine.accepts_app_sends()) => {
+            }, if app_send_mode != AppSendMode::Disabled => {
                 if let Some(msg) = msg {
                     if engine.prepare_user_send(msg, storage, handler).is_err() {
                         break 'session;

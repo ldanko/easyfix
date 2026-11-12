@@ -1,5 +1,13 @@
 use std::{
-    assert_matches, io::ErrorKind, iter, num::NonZeroUsize, pin::pin, task::Poll, time::Duration,
+    assert_matches,
+    fmt::Debug,
+    io::ErrorKind,
+    iter,
+    num::NonZeroUsize,
+    pin::pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll, Waker},
+    time::Duration,
 };
 
 use bytes::BytesMut;
@@ -15,6 +23,12 @@ use rstest::rstest;
 use tokio::{
     io::{AsyncWriteExt, DuplexStream, duplex},
     time::timeout,
+};
+use tracing::{
+    Event, Level, Metadata, Subscriber,
+    field::{Field, Visit},
+    span::{Attributes, Id, Record},
+    subscriber,
 };
 
 use super::{FirstMessageEvent, InputEvent, InputStream, process_garbled_data};
@@ -386,6 +400,90 @@ async fn eof_with_partial_data_returns_none() {
     let bytes = test_helpers::heartbeat_bytes(1);
     let mut stream = stream_over(&bytes[..bytes.len() / 2]).await;
     assert!(stream.next().await.is_none());
+}
+
+// --- discard_until_closed ---
+
+#[derive(Clone)]
+struct WarnBytesSubscriber(Arc<Mutex<Vec<u64>>>);
+
+struct BytesVisitor(Option<u64>);
+
+impl Visit for BytesVisitor {
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        if field.name() == "bytes" {
+            self.0 = Some(value);
+        }
+    }
+
+    fn record_debug(&mut self, _field: &Field, _value: &dyn Debug) {}
+}
+
+impl Subscriber for WarnBytesSubscriber {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        *metadata.level() <= Level::WARN
+    }
+
+    fn new_span(&self, _span: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        if *event.metadata().level() != Level::WARN {
+            return;
+        }
+        let mut visitor = BytesVisitor(None);
+        event.record(&mut visitor);
+        if let Some(bytes) = visitor.0 {
+            self.0.lock().unwrap().push(bytes);
+        }
+    }
+
+    fn enter(&self, _span: &Id) {}
+
+    fn exit(&self, _span: &Id) {}
+}
+
+/// Dropping a pending `discard_until_closed` future logs the buffered plus read
+/// bytes via its `DropGuard` and leaves the stream buffer empty, so a fresh
+/// `discard_until_closed` call logs only subsequent bytes without
+/// double-counting.
+#[tokio::test]
+async fn discard_until_closed_logs_discarded_bytes_on_cancel_without_double_counting() {
+    let logged = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = WarnBytesSubscriber(Arc::clone(&logged));
+
+    let (mut writer, reader) = duplex(8192);
+    let mut stream = InputStream::<_, Message>::from_parts(
+        reader,
+        BytesMut::from(&b"1234"[..]),
+        test_helpers::DEFAULT_MAX_MESSAGE_SIZE,
+    );
+
+    writer.write_all(b"56789").await.unwrap();
+    subscriber::with_default(subscriber.clone(), || {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fut = pin!(stream.discard_until_closed());
+        assert_matches!(fut.as_mut().poll(&mut cx), Poll::Pending);
+    });
+    assert!(
+        stream.buffer.is_empty(),
+        "buffer must be cleared before yielding"
+    );
+    assert_eq!(*logged.lock().unwrap(), vec![9]);
+
+    writer.write_all(b"abc").await.unwrap();
+    drop(writer);
+    subscriber::with_default(subscriber, || {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fut = pin!(stream.discard_until_closed());
+        assert_matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+    });
+    assert_eq!(*logged.lock().unwrap(), vec![9, 3]);
 }
 
 // --- IO error ---

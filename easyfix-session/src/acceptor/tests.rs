@@ -32,6 +32,7 @@ use super::{
 use crate::{
     Sender, SerializeError,
     application::{InputAction, SessionContext, SessionEnd, SessionHandler, Termination},
+    engine::supports_seq_num_reset,
     io::time::TimerBackend,
     messages_storage::{InMemoryStorage, MessagesStorage},
     session_id::SessionId,
@@ -811,7 +812,7 @@ fn register_default_session<A>(
         session_id.clone(),
         RegisteredSession {
             session_settings: test_helpers::default_session_settings(),
-            supports_seq_num_reset: super::supports_seq_num_reset::<Message>(
+            supports_seq_num_reset: supports_seq_num_reset::<Message>(
                 &test_helpers::default_session_settings(),
             ),
             storage,

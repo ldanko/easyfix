@@ -1262,3 +1262,76 @@ async fn immediate_disconnect_paths_do_not_drain_staged_app_sends(#[case] mode: 
         "InputAction::Disconnect must not drain staged app sends"
     );
 }
+
+/// Non-disconnecting control messages (`ResetRunningSession`, `Logout` with
+/// `disconnect: false`) arriving during `await_peer_close` are harmless
+/// no-ops: the wait continues discarding stray peer bytes until EOF and ends
+/// with `RemoteLogout` / `PeerClose`.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn await_peer_close_ignores_non_disconnecting_controls_and_waits_for_eof() {
+    let harness = build_harness();
+    let (server_io, mut client_io) = io::duplex(8192);
+    let (server_reader, server_writer) = io::split(server_io);
+    let (session_task, mut events_rx, control_tx) =
+        harness.spawn_acceptor(server_reader, server_writer, build_peer_logon(1, 30));
+
+    logon_handshake(&mut client_io, &mut events_rx).await;
+
+    client_io
+        .write_all(&test_helpers::logout_bytes(2))
+        .await
+        .unwrap();
+    let logout_ack = read_lone_message(&mut client_io).await;
+    assert_eq!(SessionMessage::msg_type(&*logout_ack), MsgTypeBase::Logout);
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::Logout)
+    );
+
+    // Send stray bytes, then interrupt `discard_until_closed` with both
+    // non-disconnecting controls.
+    client_io
+        .write_all(&test_helpers::heartbeat_bytes(3))
+        .await
+        .unwrap();
+    task::yield_now().await;
+
+    control_tx
+        .send(ControlMsg::ResetRunningSession)
+        .await
+        .unwrap();
+    control_tx
+        .send(ControlMsg::Logout {
+            session_status: None,
+            text: None,
+            disconnect: false,
+        })
+        .await
+        .unwrap();
+    task::yield_now().await;
+
+    assert!(
+        !session_task.is_finished(),
+        "non-disconnecting controls must not terminate await_peer_close"
+    );
+    assert_matches!(events_rx.try_recv(), Err(TryRecvError::Empty));
+
+    // Send more stray bytes, then close transport.
+    client_io
+        .write_all(&test_helpers::heartbeat_bytes(4))
+        .await
+        .unwrap();
+    client_io.shutdown().await.unwrap();
+
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::SessionEnd(SessionEndSnapshot {
+            context: EndContext::RemoteLogout,
+            termination: TerminationSnapshot::PeerClose,
+            reset_unconfirmed: false,
+        })
+    );
+    let storage = session_task.await.unwrap();
+    assert_eq!(storage.next_target_msg_seq_num().get(), 3);
+    assert_matches!(events_rx.try_recv(), Err(TryRecvError::Disconnected));
+}

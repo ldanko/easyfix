@@ -48,6 +48,61 @@ use timers::SessionTimers;
 use transient_arena::TransientArena;
 use validation::VerifyError;
 
+/// Validated session startup parameters produced before constructing storage.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SessionPreflight {
+    pub(crate) max_message_size: usize,
+    pub(crate) supports_seq_num_reset: bool,
+}
+
+/// Session configuration failures detected before constructing storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreflightError {
+    MaxMessageSizeTooSmall { required: usize, configured: usize },
+    ResetSeqNumFlagNotSupportedInLogon,
+}
+
+/// Validate that a session's settings can serialize a gap-fill and satisfy any
+/// configured sequence-number reset permissions.
+pub(crate) fn preflight_session<M: SessionMessage>(
+    session_id: &SessionId,
+    settings: &SessionSettings,
+    check_reset_on_connect: bool,
+) -> Result<SessionPreflight, PreflightError> {
+    let max_message_size = usize::from(settings.max_message_size.get());
+    if let Err(required) =
+        validate_gap_fill_fits::<M>(session_id, max_message_size, settings.time_precision)
+    {
+        return Err(PreflightError::MaxMessageSizeTooSmall {
+            required,
+            configured: max_message_size,
+        });
+    }
+    let supports_seq_num_reset = supports_seq_num_reset::<M>(settings);
+    let requires_reset = settings.accept_reset_in_session
+        || (check_reset_on_connect && settings.accept_reset_on_connect);
+    if requires_reset && !supports_seq_num_reset {
+        return Err(PreflightError::ResetSeqNumFlagNotSupportedInLogon);
+    }
+    Ok(SessionPreflight {
+        max_message_size,
+        supports_seq_num_reset,
+    })
+}
+
+/// How the IO loop should poll staged application sends in the event select.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppSendMode {
+    /// Do not poll staged sends (pre-logon, resend active, or held without a
+    /// count cap).
+    Disabled,
+    /// Sends are held while logged on with a count cap configured: wake on new
+    /// sends so the slow-consumer count cap can fire without dequeuing them.
+    WakeForCapCheck,
+    /// Dequeue and transmit staged application sends.
+    Drain,
+}
+
 /// Remaining work after processing an accepted message or a validation refusal.
 #[derive(Debug)]
 enum HandlerResult {
@@ -331,7 +386,7 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.timer_backend
     }
 
-    pub(crate) fn is_logged_on(&self) -> bool {
+    pub(super) fn is_logged_on(&self) -> bool {
         matches!(
             self.state.logon_state,
             LogonState::Established | LogonState::ResetSent | LogonState::LogoutSent
@@ -345,7 +400,7 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// failure. With `manages_admin_output`, `Sender` remains open in
     /// `LogoutSent` so the application can re-submit its intercepted
     /// `Logout<5>`.
-    pub(crate) fn accepts_app_sends(&self) -> bool {
+    pub(super) fn accepts_app_sends(&self) -> bool {
         !self.state.logon_serialize_failed
             && self.state.pending_local_reset.is_none()
             && match self.state.logon_state {
@@ -353,6 +408,24 @@ impl<M: SessionMessage> SessionEngine<M> {
                 LogonState::LogoutSent => self.session_settings.manages_admin_output,
                 _ => false,
             }
+    }
+
+    /// Decide how the IO loop's event select should poll staged application
+    /// sends.
+    pub(crate) fn app_send_mode(&self) -> AppSendMode {
+        if self.accepts_app_sends() {
+            if self.has_resend_work() {
+                AppSendMode::Disabled
+            } else {
+                AppSendMode::Drain
+            }
+        } else if self.is_logged_on()
+            && self.session_settings.max_outbound_queued_messages.is_some()
+        {
+            AppSendMode::WakeForCapCheck
+        } else {
+            AppSendMode::Disabled
+        }
     }
 
     /// Whether the terminating iteration may drain already-staged application

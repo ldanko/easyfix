@@ -1,6 +1,7 @@
 use std::{
     io,
     marker::PhantomData,
+    mem::DropGuard,
     num::NonZeroUsize,
     pin::Pin,
     task::{Context, Poll, ready},
@@ -324,21 +325,29 @@ where
     /// Read until the peer closes the connection, discarding everything -
     /// bytes already buffered included. For the wait after a Logout exchange,
     /// where nothing the peer sends is owed a look and only the close matters.
-    /// Cancel-safe: a partial read is dropped like everything else.
+    ///
+    /// Cancel-safe: already-buffered bytes and every completed read are folded
+    /// into a `DropGuard` and cleared from the buffer before the next `.await`,
+    /// so cancellation neither loses nor double-counts discarded bytes in the
+    /// warning log.
     pub(crate) async fn discard_until_closed(&mut self) -> io::Result<()> {
-        let mut discarded = self.buffer.len();
+        let mut discarded = DropGuard::new(self.buffer.len(), |bytes| {
+            if bytes > 0 {
+                warn!(
+                    bytes,
+                    "peer kept sending after the Logout exchange, discarded"
+                );
+            }
+        });
+        self.buffer.clear();
         loop {
-            self.buffer.clear();
             match self.source.read_buf(&mut self.buffer).await? {
                 0 => break,
-                n => discarded += n,
+                n => {
+                    *discarded = discarded.saturating_add(n);
+                    self.buffer.clear();
+                }
             }
-        }
-        if discarded > 0 {
-            warn!(
-                bytes = discarded,
-                "peer kept sending after the Logout exchange, discarded"
-            );
         }
         Ok(())
     }

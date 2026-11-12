@@ -12,7 +12,7 @@
 
 use std::{
     borrow::Cow, cell::RefCell, error::Error as StdError, future::Future, io, marker::PhantomData,
-    net::SocketAddr, rc::Rc,
+    mem::DropGuard, net::SocketAddr, rc::Rc,
 };
 
 use easyfix_core::{
@@ -29,9 +29,9 @@ use tracing::{Instrument, info, info_span};
 
 use crate::{
     application::{SessionContext, SessionHandler},
-    engine::{SessionEngine, supports_seq_num_reset, validate_gap_fill_fits},
+    engine::{PreflightError, SessionEngine, SessionPreflight, preflight_session},
     io::{
-        ControlMsg, InputStream, SessionOpening, initialize_handler, sender, session_loop,
+        ControlMsg, InputStream, SessionOpening, initialize_handler, run_admitted_session,
         time::TimerBackend,
     },
     messages_storage::MessagesStorage,
@@ -84,6 +84,23 @@ pub enum InitiatorError {
     /// for its CompIDs, so the session could never gap-fill during resend.
     #[error("max_message_size {configured} too small: gap fill needs about {required} bytes")]
     MaxMessageSizeTooSmall { required: usize, configured: usize },
+}
+
+impl InitiatorError {
+    fn from_preflight(error: PreflightError) -> Self {
+        match error {
+            PreflightError::MaxMessageSizeTooSmall {
+                required,
+                configured,
+            } => Self::MaxMessageSizeTooSmall {
+                required,
+                configured,
+            },
+            PreflightError::ResetSeqNumFlagNotSupportedInLogon => {
+                Self::ResetSeqNumFlagNotSupportedInLogon
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -209,21 +226,11 @@ where
     where
         B: FnOnce(&SessionId, usize) -> Result<S, S::Error>,
     {
-        let max_message_size = usize::from(session_settings.max_message_size.get());
-        if let Err(required) = validate_gap_fill_fits::<M>(
-            &session_id,
+        let SessionPreflight {
             max_message_size,
-            session_settings.time_precision,
-        ) {
-            return Err(InitiatorError::MaxMessageSizeTooSmall {
-                required,
-                configured: max_message_size,
-            });
-        }
-        let supports_seq_num_reset = supports_seq_num_reset::<M>(&session_settings);
-        if session_settings.accept_reset_in_session && !supports_seq_num_reset {
-            return Err(InitiatorError::ResetSeqNumFlagNotSupportedInLogon);
-        }
+            supports_seq_num_reset,
+        } = preflight_session::<M>(&session_id, &session_settings, false)
+            .map_err(InitiatorError::from_preflight)?;
         let storage = build_storage(&session_id, max_message_size)
             .map_err(|error| InitiatorError::Storage(Box::new(error)))?;
         Ok(Initiator {
@@ -520,7 +527,7 @@ where
     fn reserve_session(
         &self,
         start: SessionStart,
-    ) -> Result<ReservedSession<M, S, F>, InitiatorError> {
+    ) -> Result<ReservedSession<S, impl FnOnce(S) + use<M, S, F, H>>, InitiatorError> {
         self.check_session_start(start)?;
         let storage = self
             .inner
@@ -530,11 +537,17 @@ where
             .ok_or(InitiatorError::SessionActive)?;
 
         // Wrapped before the future is built, so the storage is under the
-        // guard from the moment it leaves the registry - see `StorageReturn`.
-        let storage_guard = StorageReturn {
-            inner: self.inner.clone(),
-            storage: Some(storage),
-        };
+        // guard from the moment it leaves `InitiatorInner` - dropping an
+        // unpolled future, returning early, or unwinding all restore `storage`,
+        // clear `current_session`, and wake waiters.
+        let inner = self.inner.clone();
+        let storage_guard = DropGuard::new(storage, move |storage| {
+            *inner.current_session.borrow_mut() = None;
+            *inner.storage.borrow_mut() = Some(storage);
+            // Wake every waiter only after restoring the durable inactive state
+            // and releasing the borrows, including on cancellation and unwind.
+            inner.closed.notify_waiters();
+        });
         // Publish control with the reservation, before the task's first poll,
         // so an immediately following logout or disconnect reaches this task.
         let (control_tx, control_rx) = mpsc::channel(4);
@@ -678,78 +691,21 @@ where
 // Session task
 // ---------------------------------------------------------------------------
 
-struct ReservedSession<M: SessionMessage, S, F> {
-    storage_guard: StorageReturn<M, S, F>,
+struct ReservedSession<S, D: FnOnce(S)> {
+    storage_guard: DropGuard<S, D>,
     control_rx: mpsc::Receiver<ControlMsg>,
-}
-
-/// RAII return of the storage taken out of [`InitiatorInner`], plus the
-/// teardown of the control handle. Mirrors the acceptor's guard of the same
-/// name.
-///
-/// Restores `storage` and clears `current_session` on EVERY exit - normal
-/// return, early return, or panic unwind - so a panicking session task can
-/// never permanently lose the sequence counters and the messages retained
-/// for resend, which would leave every later `connect()` returning
-/// [`InitiatorError::SessionActive`] with no session running.
-//
-// Created by `reserve_session` and captured before the task's first poll,
-// so dropping an unpolled task also releases the reservation.
-//
-// The acceptor takes its storage inside the future instead, because it
-// cannot know which session a connection belongs to until the first Logon
-// is parsed. The initiator reserves its known session immediately so control
-// requests also reach tasks that have not been polled yet.
-struct StorageReturn<M, S, F>
-where
-    M: SessionMessage,
-{
-    inner: Rc<InitiatorInner<M, S, F>>,
-    /// `Some` for the whole life of the guard; `Option` only so `Drop` can
-    /// move the storage back out. Borrow it through [`Self::storage`].
-    storage: Option<S>,
-}
-
-impl<M, S, F> StorageReturn<M, S, F>
-where
-    M: SessionMessage,
-{
-    /// The guarded storage.
-    fn storage(&mut self) -> &mut S {
-        // Unreachable: the field is `Some` from construction until `drop`,
-        // which is the only place that takes it, and `drop` runs after every
-        // borrow handed out here has ended.
-        self.storage
-            .as_mut()
-            .expect("storage present for the life of the guard")
-    }
-}
-
-impl<M, S, F> Drop for StorageReturn<M, S, F>
-where
-    M: SessionMessage,
-{
-    fn drop(&mut self) {
-        *self.inner.current_session.borrow_mut() = None;
-        if let Some(storage) = self.storage.take() {
-            *self.inner.storage.borrow_mut() = Some(storage);
-        }
-        // Wake every waiter only after restoring the durable inactive state
-        // and releasing the borrows, including on cancellation and unwind.
-        self.inner.closed.notify_waiters();
-    }
 }
 
 /// Build the instrumented session task future without spawning it.
 ///
 /// The caller must have already taken the storage out of the `Initiator` and
-/// wrapped it in a [`StorageReturn`], which hands it back when the future
-/// ends or is dropped.
-fn session_future<M, S, F, H, R, W>(
+/// wrapped it in a [`DropGuard`], which hands it back when the future ends or
+/// is dropped.
+fn session_future<M, S, F, H, R, W, D>(
     inner: Rc<InitiatorInner<M, S, F>>,
     reader: R,
     writer: W,
-    storage_guard: StorageReturn<M, S, F>,
+    storage_guard: DropGuard<S, D>,
     peer_addr: Option<SocketAddr>,
     start: SessionStart,
     control_rx: mpsc::Receiver<ControlMsg>,
@@ -761,6 +717,7 @@ where
     H: SessionHandler<M> + 'static,
     R: AsyncRead + Unpin + 'static,
     W: AsyncWrite + Unpin + 'static,
+    D: FnOnce(S) + 'static,
 {
     // Root span - the session is not nested under a connection span. The
     // peer address is bound to the session id once, by the "session
@@ -778,11 +735,11 @@ where
     .instrument(span)
 }
 
-async fn initiator_session_task<M, S, F, H, R, W>(
+async fn initiator_session_task<M, S, F, H, R, W, D>(
     inner: Rc<InitiatorInner<M, S, F>>,
     reader: R,
     writer: W,
-    mut storage_guard: StorageReturn<M, S, F>,
+    mut storage_guard: DropGuard<S, D>,
     peer_addr: Option<SocketAddr>,
     start: SessionStart,
     mut control_rx: mpsc::Receiver<ControlMsg>,
@@ -794,6 +751,7 @@ where
     H: SessionHandler<M>,
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
+    D: FnOnce(S),
 {
     // Binds the peer address to the session id (carried by the span) once,
     // at the start of the session. `peer_addr` is `None` for transports
@@ -812,31 +770,26 @@ where
             return result.map(|_| ()).map_err(InitiatorError::HandlerInit);
         }
     };
+
     let engine = SessionEngine::<M>::new(
         session_id.clone(),
         inner.session_settings.clone(),
         inner.timer_backend,
     );
-
-    let max_message_size = engine.session_settings().max_message_size;
-    let (sender_tx, app_rx) = sender::channel::<M>(inner.timer_backend);
-    let input = InputStream::<R, M>::new(reader, max_message_size);
-    session_loop(
+    let input = InputStream::<R, M>::new(reader, inner.session_settings.max_message_size);
+    run_admitted_session(
         SessionOpening::SendLogon(start),
         input,
         writer,
         engine,
-        storage_guard.storage(),
+        &mut *storage_guard,
         handler,
-        sender_tx,
-        app_rx,
         control_rx,
     )
     .await;
 
-    // The control handle is cleared and the storage returned by
-    // `StorageReturn::drop`, which runs on this path and on every failure
-    // path alike.
+    // The control handle is cleared and the storage returned when
+    // `storage_guard` drops, on this path and on every failure path alike.
     info!("session task finished");
     Ok(())
 }
