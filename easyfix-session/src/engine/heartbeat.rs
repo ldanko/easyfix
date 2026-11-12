@@ -1,6 +1,10 @@
 //! Heartbeat and TestRequest handling, including keep-alive timeouts.
 
-use std::{borrow::Cow, num::NonZeroU64, time::Duration};
+use std::{
+    borrow::Cow,
+    num::NonZeroU64,
+    time::{Duration, Instant},
+};
 
 use chrono::Utc;
 use easyfix_core::{
@@ -38,10 +42,10 @@ impl<M: SessionMessage> SessionEngine<M> {
 
     /// Effective heartbeat interval, or `None` when heartbeats are disabled
     /// (negotiated `HeartBtInt=0`, FIX Transport §5.1). The single source of
-    /// truth for the IO loop's deadlines: the output heartbeat fires at this
+    /// truth for keep-alive deadlines: the output heartbeat fires at this
     /// interval and the input-timeout TestRequest at 1.2x it; when `None` both
     /// deadlines stay unarmed.
-    pub(crate) fn heartbeat_interval(&self) -> Option<Duration> {
+    pub(super) fn heartbeat_interval(&self) -> Option<Duration> {
         self.state
             .heartbeat_interval
             .map(|secs| Duration::from_secs(secs.get()))
@@ -93,6 +97,9 @@ impl<M: SessionMessage> SessionEngine<M> {
         } else {
             self.state.grace_period_test_req_ids.clear();
         }
+        if self.state.grace_period_test_req_ids.is_empty() {
+            self.timers.exit_grace_period();
+        }
         self.advance_target(storage)?;
         if matches!(
             &self.state.pending_local_reset,
@@ -102,6 +109,7 @@ impl<M: SessionMessage> SessionEngine<M> {
                 warn!("reset probe response exhausted incoming sequence numbers");
             } else {
                 self.state.pending_local_reset = Some(PendingLocalReset::ProbeSatisfied);
+                self.timers.hold_all_keep_alive();
             }
         }
         Ok(HandlerResult::Handled)
@@ -148,6 +156,10 @@ impl<M: SessionMessage> SessionEngine<M> {
             .unwrap_or(Int::MAX);
         self.send_logon_response(heart_bt_int, true, next_expected);
         self.state.logon_state = LogonState::ResetSent;
+        self.timers.enter_reset_sent(
+            self.session_settings
+                .auto_disconnect_after_no_logon_response,
+        );
         Ok(true)
     }
 
@@ -197,8 +209,13 @@ impl<M: SessionMessage> SessionEngine<M> {
     // logs out mid-handshake. Probing there is a deliberate non-exception: we
     // have written a `Logout<5>` the peer owes an answer to, so the keep-alive
     // has something to keep alive, and `logout_deadline` bounds it regardless.
-    pub(crate) fn on_input_timeout(&mut self) {
-        if !self.is_logged_on() || self.keep_alive_probes_held() {
+    #[cfg(test)]
+    pub(super) fn on_input_timeout(&mut self) {
+        self.on_input_timeout_at(self.timers.now());
+    }
+
+    pub(super) fn on_input_timeout_at(&mut self, now: Instant) {
+        if self.should_disconnect() || !self.is_logged_on() || self.keep_alive_probes_held() {
             return;
         }
         let limit = usize::from(
@@ -222,6 +239,7 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.state
             .grace_period_test_req_ids
             .insert(test_req_id.clone());
+        self.timers.enter_grace_period_at(now);
         self.send_test_request(Cow::Owned(test_req_id));
     }
 
@@ -230,18 +248,10 @@ impl<M: SessionMessage> SessionEngine<M> {
     //
     // Same reasoning as [`Self::on_input_timeout`]: a `Heartbeat<0>` that
     // overtakes a lost `Logon<A>` is a first message that is not a Logon.
-    pub(crate) fn on_output_timeout(&mut self) {
-        if !self.is_logged_on() || self.keep_alive_silent() {
+    pub(super) fn on_output_timeout(&mut self) {
+        if self.should_disconnect() || !self.is_logged_on() || self.keep_alive_silent() {
             return;
         }
         self.send_heartbeat(None);
-    }
-
-    /// Number of outstanding (unanswered) TestRequest probes. The IO loop
-    /// uses this to decide whether to drive `on_input_timeout` from the
-    /// inbound-resettable `input_deadline` (grace empty) or the independent
-    /// `grace_deadline` (probe outstanding).
-    pub(crate) fn grace_period_count(&self) -> usize {
-        self.state.grace_period_test_req_ids.len()
     }
 }

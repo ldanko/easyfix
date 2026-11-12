@@ -11,7 +11,7 @@ use easyfix_core::{
 };
 use easyfix_test_messages::Message;
 use rstest::rstest;
-use tokio::time::Duration;
+use tokio::time::{self, Duration};
 
 use super::support::{EngineDriver, RecordedInputError, TimeoutEvent, assert_msg_type};
 use crate::{
@@ -1326,4 +1326,67 @@ fn on_logon_timeout_sets_disconnect_no_messages() {
     // No Logout<5>: the handshake never completed, so there is no session to
     // end and no peer that agreed to read anything we number.
     assert!(out.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn deferred_second_logon_after_application_reject_adopts_new_heartbeat_interval() {
+    let mut driver = EngineDriver::new(SessionSettings {
+        heartbeat_interval: NonZeroU16::new(60),
+        auto_disconnect_after_no_logon_response: Duration::from_secs(20),
+        ..Default::default()
+    });
+    driver.handler_mut().push_admin_action(InputAction::Reject {
+        reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
+        text: None,
+        tag: None,
+    });
+    driver.handler_mut().push_admin_action(InputAction::Accept);
+
+    // First Logon (HeartBtInt=30) is rejected by the application; session stays
+    // in Idle with keep-alive unarmed and the logon budget still active.
+    let out = driver.step_input(test_helpers::logon_with_options(
+        1,
+        fix_str!("TARGET"),
+        fix_str!("SENDER"),
+        30,
+        None,
+        None,
+    ));
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Reject);
+    assert!(driver.deadline(TimeoutEvent::Logon).is_some());
+    assert!(driver.deadline(TimeoutEvent::Input).is_none());
+    assert!(driver.deadline(TimeoutEvent::Output).is_none());
+
+    time::advance(Duration::from_secs(2)).await;
+
+    // Second Logon proposes HeartBtInt=5; establishment adopts 5s (not 60s or 30s)
+    // and arms output=5s, input=6s from now.
+    let out = driver.step_input(test_helpers::logon_with_options(
+        2,
+        fix_str!("TARGET"),
+        fix_str!("SENDER"),
+        5,
+        None,
+        None,
+    ));
+    assert_eq!(out.len(), 1);
+    assert_matches!(
+        as_admin(&out[0]),
+        AdminBase::Logon(lg) if lg.heart_bt_int == 5
+    );
+    assert_eq!(driver.heartbeat_interval(), Some(Duration::from_secs(5)));
+    assert!(driver.deadline(TimeoutEvent::Logon).is_none());
+
+    time::advance(Duration::from_secs(5)).await;
+    let out = driver.poll_timeouts();
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Heartbeat);
+    assert!(driver.next_deadline().unwrap() > driver.now());
+
+    time::advance(Duration::from_secs(1)).await;
+    let out = driver.poll_timeouts();
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::TestRequest);
+    assert!(driver.next_deadline().unwrap() > driver.now());
 }

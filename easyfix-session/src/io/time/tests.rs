@@ -39,7 +39,7 @@ fn busywait_backend_can_be_carried_to_another_thread() {
         assert_matches!(backend.sleep(Duration::ZERO), Sleep::Busywait(_));
         assert_matches!(backend.sleep_until(backend.now()), Sleep::Busywait(_));
         assert!((&mut sleep).now_or_never().is_none());
-        sleep.reset_after(Duration::ZERO);
+        sleep.reset(backend.now());
         assert_eq!(sleep.now_or_never(), Some(()));
         assert_matches!(
             backend
@@ -66,7 +66,7 @@ async fn clocks_follow_their_backend_with_paused_tokio_time() {
 
     let mut sleep = busywait.sleep(Duration::from_secs(3600));
     assert!((&mut sleep).now_or_never().is_none());
-    sleep.reset_after(Duration::ZERO);
+    sleep.reset(busywait.now());
     assert_eq!(sleep.now_or_never(), Some(()));
     assert_eq!(
         busywait.sleep_until(busywait.now()).now_or_never(),
@@ -75,11 +75,12 @@ async fn clocks_follow_their_backend_with_paused_tokio_time() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn reset_after_schedules_from_the_tokio_clock() {
-    let mut sleep = TimerBackend::Tokio.sleep(Duration::from_secs(1));
+async fn reset_schedules_from_the_tokio_clock() {
+    let backend = TimerBackend::Tokio;
+    let mut sleep = backend.sleep(Duration::from_secs(1));
     tokio_time::advance(Duration::from_secs(10)).await;
 
-    sleep.reset_after(Duration::from_secs(5));
+    sleep.reset(backend.now() + Duration::from_secs(5));
     let start = tokio_time::Instant::now();
     sleep.await;
     assert_eq!(start.elapsed(), Duration::from_secs(5));
@@ -108,22 +109,14 @@ async fn overflowing_durations_keep_the_backend_clock(
     let mut sleep = backend.sleep(Duration::MAX);
     assert!((&mut sleep).now_or_never().is_none());
 
-    // Busywait's construction fallback must not use the paused clock.
-    if let Sleep::Busywait(timer) = &sleep {
-        assert!(timer.wake_time >= before + far_future_duration);
-        assert!(timer.wake_time <= backend.now() + far_future_duration);
-    }
-
-    sleep.reset_after(Duration::MAX);
     let deadline = match &sleep {
         Sleep::Tokio(timer) => timer.deadline().into_std(),
         Sleep::Busywait(timer) => timer.wake_time,
     };
     assert!(deadline >= before + far_future_duration);
     assert!(deadline <= backend.now() + far_future_duration);
-    assert!((&mut sleep).now_or_never().is_none());
 
-    sleep.reset_after(Duration::ZERO);
+    sleep.reset(backend.now());
     sleep.await;
 }
 

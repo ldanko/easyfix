@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 use std::ops::RangeInclusive;
-use std::{borrow::Cow, mem, ops::Range, time::Instant};
+use std::{borrow::Cow, mem, ops::Range};
 
 use easyfix_core::{
     base_messages::{AdminBase, HeaderBase, MsgTypeBase, ResendRequestBase, SequenceResetBase},
@@ -11,9 +11,7 @@ use easyfix_core::{
 };
 use tracing::{debug, error, info, warn};
 
-use super::{
-    FatalError, HandlerResult, InboundRecovery, InputResult, PendingOutput, SessionEngine,
-};
+use super::{FatalError, HandlerResult, InputResult, PendingOutput, SessionEngine};
 use crate::{
     application::{SessionHandler, TimeoutKind},
     messages_storage::MessagesStorage,
@@ -126,38 +124,25 @@ impl<M: SessionMessage> SessionEngine<M> {
             .as_ref()
             .is_none_or(|range| next_expected > *range.end())
         {
-            self.state.inbound_recovery = None;
+            self.state.inbound_recovery_target = None;
+            self.timers.disarm_inbound_recovery();
         } else if self
             .state
-            .inbound_recovery
-            .as_ref()
-            .is_none_or(|recovery| next_expected > recovery.next_expected)
+            .inbound_recovery_target
+            .is_none_or(|prev| next_expected > prev)
         {
-            self.state.inbound_recovery = Some(InboundRecovery {
-                next_expected,
-                progressed_at: self.timer_backend.now(),
-            });
+            self.state.inbound_recovery_target = Some(next_expected);
+            self.timers
+                .arm_inbound_recovery(self.session_settings.inbound_recovery_timeout);
         }
     }
 
-    pub(crate) fn inbound_recovery_deadline(&self) -> Option<Instant> {
+    pub(super) fn on_inbound_recovery_timeout(&mut self) {
         if self.should_leave_loop() {
-            return None;
+            return;
         }
-        self.state
-            .inbound_recovery
-            .as_ref()?
-            .progressed_at
-            .checked_add(self.session_settings.inbound_recovery_timeout)
-    }
-
-    pub(crate) fn check_inbound_recovery_timeout(&mut self) {
-        if self
-            .inbound_recovery_deadline()
-            .is_some_and(|at| self.timer_backend.now() >= at)
-            && let Some(recovery) = &self.state.inbound_recovery
-        {
-            let expected = recovery.next_expected;
+        if let Some(expected) = self.state.inbound_recovery_target.take() {
+            self.timers.disarm_inbound_recovery();
             warn!(
                 expected,
                 "Inbound recovery made no progress before its deadline"
@@ -167,6 +152,14 @@ impl<M: SessionMessage> SessionEngine<M> {
             );
             self.push_logout(None, Some(Cow::Owned(text)));
             self.end_timeout(TimeoutKind::InboundRecovery);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn check_inbound_recovery_timeout(&mut self) {
+        let now = self.timers.now();
+        if !self.should_leave_loop() && self.timers.take_expired_inbound_recovery(now) {
+            self.on_inbound_recovery_timeout();
         }
     }
 
@@ -284,7 +277,8 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.pending_resends.clear();
         self.gap_fill_range = None;
         self.state.resend_range = None;
-        self.state.inbound_recovery = None;
+        self.state.inbound_recovery_target = None;
+        self.timers.disarm_inbound_recovery();
 
         // Parked messages were received and are now lost to the application.
         // The peer was supposed to close its gaps before resetting (4.4.2
@@ -362,7 +356,8 @@ impl<M: SessionMessage> SessionEngine<M> {
             && begin_seq_no > *range.end()
         {
             self.state.resend_range = None;
-            self.state.inbound_recovery = None;
+            self.state.inbound_recovery_target = None;
+            self.timers.disarm_inbound_recovery();
         }
 
         // Suppress only a request fully covered by the still-outstanding
@@ -600,6 +595,9 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// [`ResendStep::Advanced`] without touching storage.
     pub(crate) fn next_resend_step(&mut self) -> Result<ResendStep, FatalError> {
         self.ensure_healthy()?;
+        if self.expire_terminating_timeouts() {
+            return Ok(ResendStep::Done);
+        }
         let Some((seq_num, range_end)) = self.current_resend_slot() else {
             return Ok(ResendStep::Done);
         };
@@ -676,6 +674,9 @@ impl<M: SessionMessage> SessionEngine<M> {
         handler: &mut H,
     ) -> Result<Option<InputResult<M>>, FatalError> {
         self.ensure_healthy()?;
+        if self.expire_terminating_timeouts() {
+            return Ok(None);
+        }
 
         let next_target = storage.next_target_msg_seq_num().get();
         let Some(msg) = self.state.queue.remove(&next_target) else {

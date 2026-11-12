@@ -35,6 +35,7 @@ use crate::{
     engine::AdminStep,
     initiator::SessionStart,
     io::{ControlMsg, InputStream, SessionOpening, run_session_loop},
+    messages_storage::MessagesStorage,
     settings::SessionSettings,
     test_helpers::{self, SessionEndSnapshot, TerminationSnapshot, as_admin, read_one_message},
 };
@@ -553,6 +554,151 @@ async fn peer_logout_without_close_ends_with_the_remote_logout_timeout() {
     );
 }
 
+/// When `auto_disconnect_after_no_logout` overflows the clock (`Duration::MAX`),
+/// acknowledging the peer's `Logout<5>` must still enter `await_peer_close` and
+/// wait indefinitely for the Logout initiator to close TCP (FIX Session Layer
+/// §4.6, Figure 9; `EFX-11`) rather than closing immediately.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn peer_logout_with_unbounded_close_budget_waits_for_peer_eof() {
+    let harness = build_harness_with_settings(SessionSettings {
+        auto_disconnect_after_no_logout: Duration::MAX,
+        ..Default::default()
+    });
+    let (server_io, mut client_io) = io::duplex(8192);
+    let (server_reader, server_writer) = io::split(server_io);
+    let first_msg = build_peer_logon(1, 30);
+    let (session_task, mut events_rx, _control_tx) =
+        harness.spawn_acceptor(server_reader, server_writer, first_msg);
+
+    logon_handshake(&mut client_io, &mut events_rx).await;
+
+    client_io
+        .write_all(&test_helpers::logout_bytes(2))
+        .await
+        .unwrap();
+    let logout_response = read_lone_message(&mut client_io).await;
+    assert_eq!(
+        SessionMessage::msg_type(&*logout_response),
+        MsgTypeBase::Logout
+    );
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::Logout)
+    );
+
+    // Neither arbitrary elapsed time nor stray post-Logout bytes end the wait
+    // or advance `NextNumIn` before the peer closes TCP.
+    client_io
+        .write_all(&test_helpers::heartbeat_bytes(3))
+        .await
+        .unwrap();
+    time::advance(Duration::from_secs(3600)).await;
+    task::yield_now().await;
+    assert!(!session_task.is_finished());
+    assert_matches!(events_rx.try_recv(), Err(TryRecvError::Empty));
+
+    client_io.shutdown().await.unwrap();
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::SessionEnd(SessionEndSnapshot {
+            context: EndContext::RemoteLogout,
+            termination: TerminationSnapshot::PeerClose,
+            reset_unconfirmed: false,
+        })
+    );
+
+    let storage = session_task.await.unwrap();
+    assert_eq!(storage.next_target_msg_seq_num().get(), 3);
+    assert_matches!(events_rx.try_recv(), Err(TryRecvError::Disconnected));
+}
+
+/// Scenario 13(b) starts the peer-close wait *after* our `Logout<5>`
+/// acknowledgement is written to TCP, so a slow acknowledgement write does not
+/// consume the peer's close budget before it can receive the ACK.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn peer_close_budget_starts_after_logout_ack_write() {
+    let budget = Duration::from_secs(5);
+    let mut settings = test_helpers::default_session_settings();
+    settings.heartbeat_interval = None;
+    settings.auto_disconnect_after_no_logout = budget;
+    settings.write_timeout = Duration::from_secs(20);
+    let (mut peer, mut gate) = gated_reset_peer(settings).await;
+    gate.armed.set(true);
+
+    peer.send(&test_helpers::logout(2)).await;
+    gate.entered.recv().await.expect("Logout ACK write entered");
+    time::advance(budget * 2).await;
+    gate.release.send(Ok(())).expect("finish Logout ACK write");
+    let ack = peer.read().await;
+    assert_eq!(SessionMessage::msg_type(&*ack), MsgTypeBase::Logout);
+    assert_matches!(
+        peer.events.recv().await.expect("Logout callback"),
+        TestEvent::AdminMsgIn(MsgTypeBase::Logout)
+    );
+    let ack_written_at = time::Instant::now();
+
+    time::advance(Duration::from_secs(4)).await;
+    task::yield_now().await;
+    assert!(
+        !peer.task.is_finished(),
+        "full post-ACK peer-close budget must remain available"
+    );
+    assert_matches!(peer.events.try_recv(), Err(TryRecvError::Empty));
+
+    time::advance(Duration::from_secs(1)).await;
+    assert_matches!(
+        peer.events.recv().await.expect("session end"),
+        TestEvent::SessionEnd(SessionEndSnapshot {
+            context: EndContext::RemoteLogout,
+            termination: TerminationSnapshot::Timeout(TimeoutKind::PeerClose),
+            reset_unconfirmed: false,
+        })
+    );
+    peer.task.await.expect("session task completes");
+    assert_eq!(ack_written_at.elapsed(), budget);
+}
+
+/// Even with `auto_disconnect_after_no_logout = Duration::ZERO`, acknowledging
+/// the peer's `Logout<5>` flushes our `Logout<5>` ACK before polling timeouts
+/// and honors an already-closed peer socket (`Termination::PeerClose`) ahead of
+/// `Timeout(PeerClose)`.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn peer_logout_with_zero_close_budget_flushes_ack_and_honors_ready_eof() {
+    let harness = build_harness_with_settings(SessionSettings {
+        heartbeat_interval: None,
+        auto_disconnect_after_no_logout: Duration::ZERO,
+        ..Default::default()
+    });
+    let (server_io, mut client_io) = io::duplex(8192);
+    let (server_reader, server_writer) = io::split(server_io);
+    let (session_task, mut events_rx, _control_tx) =
+        harness.spawn_acceptor(server_reader, server_writer, build_peer_logon(1, 0));
+
+    logon_handshake(&mut client_io, &mut events_rx).await;
+
+    client_io
+        .write_all(&test_helpers::logout_bytes(2))
+        .await
+        .unwrap();
+    client_io.shutdown().await.unwrap();
+
+    let ack = read_lone_message(&mut client_io).await;
+    assert_eq!(SessionMessage::msg_type(&*ack), MsgTypeBase::Logout);
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::Logout)
+    );
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::SessionEnd(SessionEndSnapshot {
+            context: EndContext::RemoteLogout,
+            termination: TerminationSnapshot::PeerClose,
+            reset_unconfirmed: false,
+        })
+    );
+    session_task.await.unwrap();
+}
+
 /// An application that stages a message and *then* returns
 /// `InputAction::Logout { disconnect: true }` staged that message first,
 /// so it must reach the peer first. `fix_service` answers an
@@ -1012,19 +1158,22 @@ async fn immediate_disconnect_paths_do_not_drain_staged_app_sends(#[case] mode: 
         let mut harness = build_harness();
         harness.engine.set_logged_on();
         if mode == 2 {
-            harness.engine.on_input_timeout();
-            // The first timeout's TestRequest was already sent before the
-            // grace deadline expired.
-            assert_eq!(
-                harness
-                    .engine
-                    .prepare_next_admin(&mut harness.storage, &mut harness.handler)
-                    .unwrap(),
-                AdminStep::Prepared
-            );
-            assert!(harness.engine.take_pending().is_some());
-            harness.engine.mark_admin_written();
-            harness.engine.on_input_timeout();
+            time::advance(Duration::from_secs(36)).await;
+            harness.engine.poll_timeouts();
+            // Drain the Heartbeat + TestRequest produced before the grace
+            // deadline expires.
+            while harness
+                .engine
+                .prepare_next_admin(&mut harness.storage, &mut harness.handler)
+                .unwrap()
+                == AdminStep::Prepared
+            {
+                assert!(harness.engine.take_pending().is_some());
+                harness.engine.mark_admin_written();
+            }
+            harness.engine.on_output_written();
+            time::advance(Duration::from_secs(36)).await;
+            harness.engine.poll_timeouts();
             assert_eq!(
                 harness.engine.session_end().map(|end| end.context),
                 Some(EndContext::Closing(SessionEndReason::HeartbeatTimeout))

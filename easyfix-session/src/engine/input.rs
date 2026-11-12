@@ -116,6 +116,10 @@ impl<M: SessionMessage> SessionEngine<M> {
         handler: &mut H,
     ) -> Result<InputResult<M>, FatalError> {
         self.ensure_healthy()?;
+        if self.expire_terminating_timeouts() {
+            return Ok(InputResult::Handled);
+        }
+        self.timers.on_input_received();
 
         let msg_type = msg.msg_type();
         let seq_num;
@@ -443,6 +447,16 @@ impl<M: SessionMessage> SessionEngine<M> {
         handler: &mut H,
     ) -> Result<(), FatalError> {
         self.ensure_healthy()?;
+        if self.expire_terminating_timeouts() {
+            return Ok(());
+        }
+        // A garbled message must be disregarded (FIX Session Layer §4.5.2) and
+        // must NOT reset inbound keep-alive detection (§4.5.1). A well-framed
+        // message that fails validation (Reject / Logout) was genuinely
+        // received and resets it.
+        if !matches!(error.kind, DeserializeErrorKind::Garbled(_)) {
+            self.timers.on_input_received();
+        }
 
         let text: Cow<'static, FixStr> =
             Cow::Owned(FixString::from_ascii_lossy(error.to_string().into_bytes()));

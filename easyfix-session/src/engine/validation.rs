@@ -270,11 +270,11 @@ impl<M: SessionMessage> SessionEngine<M> {
             // (FIX Session Layer §4.10 row 16, §4.10.2). A Logon is never
             // admitted: §4.10.2 leaves Logout Pending only through resend
             // handling or disconnect, never back into an active session.
-            LogonState::LogoutSent { .. } => msg_type != MsgTypeBase::Logon,
+            LogonState::LogoutSent => msg_type != MsgTypeBase::Logon,
             // The exchange is complete once our acknowledgement is out
             // (FIX Session Layer §4.6); the IO loop reads nothing more, so
             // this arm only keeps the match total.
-            LogonState::LogoutAcknowledged { .. } => false,
+            LogonState::LogoutAcknowledged => false,
         };
         if allowed {
             Ok(())
@@ -304,7 +304,7 @@ impl<M: SessionMessage> SessionEngine<M> {
                 LogonState::Idle
                     | LogonState::LogonSent
                     | LogonState::ResetSent
-                    | LogonState::LogoutAcknowledged { .. }
+                    | LogonState::LogoutAcknowledged
             ) =>
             {
                 Err(VerifyError::InvalidLogonState)

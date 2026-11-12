@@ -423,3 +423,70 @@ fn drains_app_sends_before_disconnect_only_for_fresh_established_logout() {
     assert_msg_type(&out[0], MsgTypeBase::Logout);
     assert_eq!(driver.handler().app_out_count(), 0);
 }
+
+#[test]
+fn peer_logout_with_overflowing_budget_awaits_peer_close_without_finite_deadline() {
+    let mut driver = EngineDriver::logged_on(SessionSettings {
+        auto_disconnect_after_no_logout: Duration::MAX,
+        ..Default::default()
+    });
+
+    let out = driver.step_input(test_helpers::logout(1));
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
+    assert!(driver.is_awaiting_peer_close());
+    assert!(driver.deadline(TimeoutEvent::PeerClose).is_none());
+    assert!(driver.next_deadline().is_none());
+    assert!(driver.session_end().is_none());
+
+    assert!(driver.poll_timeouts().is_empty());
+    assert!(driver.is_awaiting_peer_close());
+    assert!(driver.session_end().is_none());
+
+    driver.step_transport_error(Termination::PeerClose);
+    let end = driver.session_end().expect("peer EOF ends session");
+    assert_eq!(end.context, EndContext::RemoteLogout);
+    assert_matches!(end.termination, Termination::PeerClose);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_logout_deadline_blocks_late_resend_request_and_ends_session() {
+    let budget = Duration::from_secs(5);
+    let mut driver = EngineDriver::logged_on(SessionSettings {
+        heartbeat_interval: None,
+        auto_disconnect_after_no_logout: budget,
+        ..Default::default()
+    });
+
+    for _ in 0..2 {
+        assert_eq!(
+            driver
+                .step_send(test_helpers::new_order_single_with_empty_header())
+                .len(),
+            1
+        );
+    }
+    let out = driver.step_control(ControlMsg::Logout {
+        session_status: None,
+        text: None,
+        disconnect: false,
+    });
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
+
+    advance(budget).await;
+    // A late ResendRequest arriving at/after `logout_deadline` must not start
+    // replay; the expired Logout response budget wins immediately.
+    let out = driver.step_input(test_helpers::resend_request(1, 1, 2));
+    assert!(out.is_empty());
+    assert!(driver.next_deadline().is_none());
+    let end = driver.session_end().expect("logout timeout ends session");
+    assert_eq!(
+        end.context,
+        EndContext::Closing(SessionEndReason::Timeout(TimeoutKind::LogoutResponse))
+    );
+    assert_matches!(
+        end.termination,
+        Termination::Timeout(TimeoutKind::LogoutResponse)
+    );
+}

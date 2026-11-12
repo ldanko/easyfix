@@ -1,6 +1,6 @@
 //! Logout exchange and waiting for the peer to close the connection.
 
-use std::{borrow::Cow, time::Instant};
+use std::borrow::Cow;
 
 use easyfix_core::{
     base_messages::{AdminBase, HeaderBase, LogoutBase, MsgTypeBase, SessionStatusBase},
@@ -31,41 +31,25 @@ pub(super) fn unexpected_reset_logout_text(msg_type: MsgTypeField) -> FixString 
 }
 
 impl<M: SessionMessage> SessionEngine<M> {
-    /// When the session gives up waiting for the peer to close the connection
-    /// after its Logout was acknowledged. `None` unless that is what the
-    /// session is doing.
-    pub(crate) fn awaiting_peer_close(&self) -> Option<Instant> {
-        if let LogonState::LogoutAcknowledged { sent_at } = self.state.logon_state {
-            sent_at.checked_add(self.session_settings.auto_disconnect_after_no_logout)
-        } else {
-            None
-        }
-    }
-
-    /// When the session gives up waiting for the peer's `Logout<5>` reply.
-    /// `None` before our Logout is sent, including while it is queued.
-    pub(crate) fn logout_deadline(&self) -> Option<Instant> {
-        if let LogonState::LogoutSent {
-            sent_at: Some(sent_at),
-        } = self.state.logon_state
-        {
-            sent_at.checked_add(self.session_settings.auto_disconnect_after_no_logout)
-        } else {
-            None
-        }
+    /// Whether the peer's `Logout<5>` has been acknowledged and the session is
+    /// waiting for the peer to close the connection (FIX Session Layer §4.6,
+    /// Figure 9).
+    pub(crate) fn is_awaiting_peer_close(&self) -> bool {
+        self.state.logon_state == LogonState::LogoutAcknowledged
     }
 
     /// Push a Logout to admin_output and transition to
-    /// [`LogonState::LogoutSent`] without arming its deadline - for a Logout
-    /// the session then waits to have answered. A farewell on a connection
-    /// that ends in this same iteration is [`Self::push_logout`] instead.
+    /// [`LogonState::LogoutSent`] without arming its response deadline - for a
+    /// Logout the session then waits to have answered. A farewell on a
+    /// connection that ends in this same iteration is [`Self::push_logout`]
+    /// instead.
     ///
     /// While a local sequence-number reset awaits confirmation, a local Logout
     /// never enters `LogoutSent`: it sends the farewell Logout and closes the
     /// connection immediately with `reset_unconfirmed = true`.
     ///
-    /// The shared `push_logout` gate suppresses repeats in both ending states;
-    /// suppression preserves the state and original `sent_at`.
+    /// The shared `push_logout` gate suppresses repeats in both ending states,
+    /// preserving the state and original response deadline.
     pub(super) fn send_logout(
         &mut self,
         session_status: Option<SessionStatusField>,
@@ -78,15 +62,21 @@ impl<M: SessionMessage> SessionEngine<M> {
         }
         if self.push_logout(session_status, text) {
             self.cancel_pending_local_reset();
-            self.state.logon_state = LogonState::LogoutSent { sent_at: None };
+            self.state.logon_state = LogonState::LogoutSent;
+            let has_grace = !self.state.grace_period_test_req_ids.is_empty();
+            self.timers.enter_logout_sent(has_grace);
         }
     }
 
-    /// Arm the reply budget once the queued Logout has been delivered.
-    /// Repeated notifications must not extend an outstanding deadline.
-    pub(crate) fn mark_logout_written(&mut self) {
-        if let LogonState::LogoutSent { sent_at } = &mut self.state.logon_state {
-            sent_at.get_or_insert_with(|| self.timer_backend.now());
+    /// Arm the reply or peer-close budget once the queued `Logout<5>` has been
+    /// delivered. Repeated notifications must not extend an outstanding
+    /// deadline.
+    pub(super) fn mark_logout_written(&mut self) {
+        let budget = self.session_settings.auto_disconnect_after_no_logout;
+        match self.state.logon_state {
+            LogonState::LogoutSent => self.timers.mark_logout_written(budget),
+            LogonState::LogoutAcknowledged => self.timers.mark_peer_close_written(budget),
+            _ => {}
         }
     }
 
@@ -106,7 +96,7 @@ impl<M: SessionMessage> SessionEngine<M> {
     ) -> bool {
         if matches!(
             self.state.logon_state,
-            LogonState::LogoutSent { .. } | LogonState::LogoutAcknowledged { .. }
+            LogonState::LogoutSent | LogonState::LogoutAcknowledged
         ) {
             return false;
         }
@@ -153,7 +143,7 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.cancel_pending_local_reset();
         self.advance_target(storage)?;
         Ok(match self.state.logon_state {
-            LogonState::LogoutSent { .. } => {
+            LogonState::LogoutSent => {
                 info!("Received logout response");
                 self.end_transport(Termination::LocalClose);
                 HandlerResult::Handled
@@ -161,25 +151,25 @@ impl<M: SessionMessage> SessionEngine<M> {
             // The peer's request: acknowledge it, then leave the connection
             // to the peer. The Logout initiator is the one who terminates
             // the transport (FIX Session Layer §4.6, Figure 9); the IO loop
-            // waits out the close, bounded by `awaiting_peer_close` (Test
-            // Cases Scenario 13(b)), and names the reason from what ends the
-            // wait.
+            // waits out the close, bounded by `auto_disconnect_after_no_logout`
+            // (Test Cases Scenario 13(b)), and names the reason from what ends
+            // the wait.
             _ => {
                 info!("Received logout request");
                 self.push_logout(
                     Some(SessionStatusBase::SessionLogoutComplete.into()),
                     Some(Cow::Borrowed(fix_str!("Responding"))),
                 );
-                self.state.logon_state = LogonState::LogoutAcknowledged {
-                    sent_at: self.timer_backend.now(),
-                };
+                self.state.logon_state = LogonState::LogoutAcknowledged;
+                self.state.inbound_recovery_target = None;
+                self.timers.enter_logout_acknowledged();
                 HandlerResult::Handled
             }
         })
     }
 
     /// Logout response not received in time.
-    pub(crate) fn on_logout_timeout(&mut self) {
+    pub(super) fn on_logout_timeout(&mut self) {
         self.end_timeout(TimeoutKind::LogoutResponse);
     }
 

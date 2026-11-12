@@ -4,7 +4,6 @@ use std::{
     collections::BTreeMap,
     error::Error as StdError,
     future, io,
-    num::NonZeroU16,
     pin::Pin,
     rc::Rc,
     task::{Context, Poll},
@@ -29,12 +28,11 @@ use easyfix_test_messages::{Body, Header, Message, NewOrderSingle, Trailer};
 use tokio::{
     io::{AsyncRead, ReadBuf},
     sync::Notify,
-    time::Duration,
 };
 
 use crate::{
     application::{InputAction, SessionContext, SessionEnd, SessionHandler},
-    engine::{AdminStep, InputResult, SessionEngine},
+    engine::{AdminStep, SessionEngine},
     io::{sender::Sender, time::TimerBackend},
     messages_storage::{InMemoryStorage, MessagesStorage, StoreError},
     session_id::SessionId,
@@ -290,22 +288,6 @@ impl EngineBuilder {
 
     pub fn max_message_size(mut self, size: NonZeroLength) -> Self {
         self.session_settings.max_message_size = size;
-        self
-    }
-
-    pub fn timer_backend(mut self, timer_backend: TimerBackend) -> Self {
-        self.timer_backend = timer_backend;
-        self
-    }
-
-    pub fn heartbeat_interval(mut self, interval: Option<NonZeroU16>) -> Self {
-        self.session_settings.heartbeat_interval = interval;
-        self
-    }
-
-    pub fn auto_disconnect_after_no_logon_response(mut self, budget: Duration) -> Self {
-        self.session_settings
-            .auto_disconnect_after_no_logon_response = budget;
         self
     }
 
@@ -643,38 +625,6 @@ pub(crate) fn timestamp_offset_secs(secs: i64) -> UtcTimestamp {
 #[track_caller]
 pub(crate) fn as_admin(msg: &Message) -> AdminBase<'_> {
     msg.try_as_admin().expect("expected admin message")
-}
-
-/// Drive an inbound message through the standard "validate -> callback ->
-/// accept" flow used by the IO loop, including validation refusal reactions.
-#[track_caller]
-pub(crate) fn accept_input(
-    engine: &mut SessionEngine<Message>,
-    msg: Box<Message>,
-    storage: &mut impl MessagesStorage,
-) {
-    let InputResult::Deliver {
-        msg,
-        seq_num,
-        msg_type,
-        admin,
-        span,
-    } = engine
-        .on_input(msg, storage, &mut StubHandler)
-        .expect("input succeeds")
-    else {
-        return;
-    };
-
-    let _entered = span.enter();
-    match admin {
-        Some(admin) => engine
-            .process_admin_input(msg, seq_num, msg_type, admin, InputAction::Accept, storage)
-            .expect("admin input succeeds"),
-        None => engine
-            .process_app_input(seq_num, msg_type, InputAction::Accept, storage)
-            .expect("app input succeeds"),
-    }
 }
 
 /// Send a heartbeat, prepare and commit it to `storage` at the current

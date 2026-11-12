@@ -7,7 +7,7 @@ use std::{
     mem,
     num::NonZeroU64,
     ops::{Range, RangeInclusive},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use easyfix_core::{
@@ -34,6 +34,7 @@ mod logon;
 mod logout;
 mod output;
 mod recovery;
+mod timers;
 mod transient_arena;
 mod validation;
 
@@ -43,6 +44,7 @@ mod tests;
 pub(crate) use logon::supports_seq_num_reset;
 pub(crate) use output::AdminStep;
 pub(crate) use recovery::{ResendStep, validate_gap_fill_fits};
+use timers::SessionTimers;
 use transient_arena::TransientArena;
 use validation::VerifyError;
 
@@ -126,15 +128,13 @@ enum LogonState {
     /// while the reset remains unconfirmed. Uses the separate Logon-response
     /// budget; application sends and normal keep-alive output stay held.
     ResetSent,
-    /// Our Logout is queued or awaiting the peer's response. `sent_at` is
-    /// absent until delivery, so queued output does not spend the ACK budget.
-    /// Never entered while `local_reset_unconfirmed` is true.
-    LogoutSent { sent_at: Option<Instant> },
+    /// Our Logout is queued or awaiting the peer's response. Never entered
+    /// while `local_reset_unconfirmed` is true.
+    LogoutSent,
     /// We've acknowledged the peer's Logout request and are waiting for it
-    /// to close the connection (or for [`SessionEngine::awaiting_peer_close`]
-    /// to expire). Terminal for the protocol: the IO loop stops feeding input
-    /// here, so no handler runs in this state. `sent_at` drives the deadline.
-    LogoutAcknowledged { sent_at: Instant },
+    /// to close the connection. Terminal for the protocol: the IO loop stops
+    /// feeding input here, so no handler runs in this state.
+    LogoutAcknowledged,
 }
 
 /// Progress of a locally requested running-session reset while still in
@@ -163,16 +163,11 @@ enum AdminOutputKind {
     ResetProbe,
 }
 
-/// Phase of a locally requested running reset, for the IO time budgets.
+/// Phase of a locally requested running reset, for time-budget selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ResetPhase {
+pub(super) enum ResetPhase {
     Probe,
     Sent,
-}
-
-struct InboundRecovery {
-    next_expected: SeqNum,
-    progressed_at: Instant,
 }
 
 /// Internal session state.
@@ -231,21 +226,15 @@ struct SessionState<M> {
     /// Range of sequence numbers we've requested the peer to resend
     /// (via ResendRequest). Used for suppression of redundant requests.
     resend_range: Option<RangeInclusive<SeqNum>>,
-    inbound_recovery: Option<InboundRecovery>,
+    /// Next expected `MsgSeqNum` tracked for inbound recovery progress.
+    inbound_recovery_target: Option<SeqNum>,
     /// Messages received out of sequence, held until the gap is filled.
     /// Keyed by MsgSeqNum for retrieval by sequence number.
     queue: BTreeMap<SeqNum, Box<M>>,
-    /// When this session began, driving [`SessionEngine::logon_deadline`].
-    //
-    // The whole handshake is measured from here, the write of our own
-    // `Logon<A>` included, rather than from the moment that write completes:
-    // one anchor covers both roles, and `LogonState` never returns to a
-    // pre-handshake variant, so it cannot go stale.
-    started_at: Instant,
 }
 
 impl<M> SessionState<M> {
-    fn new(started_at: Instant) -> Self {
+    fn new() -> Self {
         SessionState {
             logon_state: LogonState::Idle,
             opening_complete: false,
@@ -262,9 +251,8 @@ impl<M> SessionState<M> {
             heartbeat_interval: None,
             active_resend: None,
             resend_range: None,
-            inbound_recovery: None,
+            inbound_recovery_target: None,
             queue: BTreeMap::new(),
-            started_at,
         }
     }
 }
@@ -277,6 +265,8 @@ impl<M> SessionState<M> {
 pub(crate) struct SessionEngine<M> {
     /// Internal protocol state.
     state: SessionState<M>,
+    /// Synchronous protocol and keep-alive deadlines.
+    timers: SessionTimers,
     /// Session identity (SenderCompID / TargetCompID pair).
     session_id: SessionId,
     /// Static configuration.
@@ -303,12 +293,21 @@ impl<M: SessionMessage> SessionEngine<M> {
         timer_backend: TimerBackend,
     ) -> Self {
         let max_message_size = usize::from(session_settings.max_message_size.get());
-        let mut state = SessionState::new(timer_backend.now());
+        let mut state = SessionState::new();
         // Seed the effective heartbeat interval from settings; the acceptor
         // overwrites it with the initiator's adopted value during Logon.
         state.heartbeat_interval = session_settings.heartbeat_interval.map(NonZeroU64::from);
+        let initial_heartbeat = state
+            .heartbeat_interval
+            .map(|secs| Duration::from_secs(secs.get()));
+        let timers = SessionTimers::new(
+            initial_heartbeat,
+            session_settings.auto_disconnect_after_no_logon_response,
+            timer_backend,
+        );
         SessionEngine {
             state,
+            timers,
             session_id,
             session_settings,
             timer_backend,
@@ -335,7 +334,7 @@ impl<M: SessionMessage> SessionEngine<M> {
     pub(crate) fn is_logged_on(&self) -> bool {
         matches!(
             self.state.logon_state,
-            LogonState::Established | LogonState::ResetSent | LogonState::LogoutSent { .. }
+            LogonState::Established | LogonState::ResetSent | LogonState::LogoutSent
         )
     }
 
@@ -351,7 +350,7 @@ impl<M: SessionMessage> SessionEngine<M> {
             && self.state.pending_local_reset.is_none()
             && match self.state.logon_state {
                 LogonState::Established => true,
-                LogonState::LogoutSent { .. } => self.session_settings.manages_admin_output,
+                LogonState::LogoutSent => self.session_settings.manages_admin_output,
                 _ => false,
             }
     }
@@ -395,6 +394,7 @@ impl<M: SessionMessage> SessionEngine<M> {
             }
             AdminOutputKind::ResetProbe => {
                 self.state.pending_local_reset = None;
+                self.timers.cancel_reset_probe(false, false);
                 self.admin_output.clear();
                 self.end_transport(Termination::SerializeError(error));
                 true
@@ -411,7 +411,7 @@ impl<M: SessionMessage> SessionEngine<M> {
         }
     }
 
-    pub(crate) fn reset_phase(&self) -> Option<ResetPhase> {
+    pub(super) fn reset_phase(&self) -> Option<ResetPhase> {
         if self.state.logon_state == LogonState::ResetSent {
             Some(ResetPhase::Sent)
         } else if self.state.pending_local_reset.is_some() {
@@ -442,6 +442,8 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.state.reset_probe_count = count;
         let id = FixString::from_ascii_lossy(format!("RESET-{count}").into_bytes());
         self.state.pending_local_reset = Some(PendingLocalReset::AwaitingProbe(id.clone()));
+        self.timers
+            .begin_reset_probe(self.session_settings.running_session_reset_timeout);
         self.send_test_request(Cow::Owned(id));
     }
 
@@ -453,9 +455,118 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// Whether the IO loop should stop dispatching: the connection is ending
     /// ([`Self::should_disconnect`]), or the peer's Logout has been
     /// acknowledged and only its close remains
-    /// ([`Self::awaiting_peer_close`]).
+    /// ([`Self::is_awaiting_peer_close`]).
     pub(crate) fn should_leave_loop(&self) -> bool {
-        self.should_disconnect() || self.awaiting_peer_close().is_some()
+        self.should_disconnect() || self.is_awaiting_peer_close()
+    }
+
+    /// Earliest armed protocol or keep-alive deadline, or `None` when no
+    /// finite deadline is armed or the session has decided to disconnect.
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        if self.should_disconnect() {
+            return None;
+        }
+        self.timers.next_deadline()
+    }
+
+    /// Restart outbound keep-alive silence tracking after bytes are written.
+    pub(crate) fn on_output_written(&mut self) {
+        self.timers.on_output_written();
+    }
+
+    /// Enforce `max_outbound_queued_messages` and `max_outbound_lag`, including
+    /// one `max_outbound_lag` grace window after held sends resume.
+    pub(crate) fn check_slow_consumer(
+        &mut self,
+        backlog_len: usize,
+        head_age: Option<Duration>,
+    ) -> bool {
+        let sends_held = self.has_resend_work() || !self.accepts_app_sends();
+        let max_lag = self.session_settings.max_outbound_lag;
+        let in_send_grace = self.timers.in_send_grace(sends_held, max_lag);
+
+        // Gated on `is_logged_on()`: `SlowConsumer` means an *established* peer
+        // falling behind. Pre-logon staged messages wait for the handshake,
+        // while established resends remain subject to the count cap.
+        if !self.is_logged_on() {
+            return false;
+        }
+
+        let over_count = self
+            .session_settings
+            .max_outbound_queued_messages
+            .is_some_and(|max| backlog_len > max.get());
+        let over_lag = !sends_held
+            && !in_send_grace
+            && max_lag.zip(head_age).is_some_and(|(max, age)| age > max);
+        if over_count || over_lag {
+            self.begin_disconnect(SessionEndReason::SlowConsumer);
+            return true;
+        }
+        false
+    }
+
+    /// Poll and process all session timeouts that have elapsed up to `now`.
+    ///
+    /// Terminating budgets run ahead of keep-alive timers, and periodic timers
+    /// are rearmed from `now` so [`Self::next_deadline`] is `None` or strictly
+    /// after `now` on return.
+    pub(crate) fn poll_timeouts(&mut self) {
+        if self.has_fatal_error() {
+            return;
+        }
+        let now = self.timers.now();
+        if self.expire_terminating_timeouts_at(now, true) {
+            return;
+        }
+        if self.timers.take_expired_input_or_grace(now) {
+            self.on_input_timeout_at(now);
+            if self.should_leave_loop() {
+                return;
+            }
+        }
+        if self.timers.take_expired_output(now) {
+            self.on_output_timeout();
+        }
+    }
+
+    /// Expire any elapsed terminating session budget before starting new
+    /// inbound, queued-drain, or resend work. Returns `true` if the session
+    /// must leave the main loop.
+    pub(super) fn expire_terminating_timeouts(&mut self) -> bool {
+        let now = self.timers.now();
+        let include_logon = self.state.opening_complete;
+        self.expire_terminating_timeouts_at(now, include_logon)
+    }
+
+    fn expire_terminating_timeouts_at(&mut self, now: Instant, include_logon: bool) -> bool {
+        if self.should_disconnect() {
+            return true;
+        }
+        if self.is_awaiting_peer_close() {
+            if self.timers.take_expired_peer_close(now) {
+                self.on_peer_close_timeout();
+            }
+            return true;
+        }
+        if include_logon && self.timers.take_expired_logon(now) {
+            warn!("no Logon response from peer, disconnecting");
+            self.on_logon_timeout();
+            return true;
+        }
+        if self.timers.take_expired_logout(now) {
+            self.on_logout_timeout();
+            return true;
+        }
+        if self.timers.take_expired_reset(now) {
+            self.on_reset_timeout();
+            return self.should_leave_loop();
+        }
+        if self.timers.take_expired_inbound_recovery(now) {
+            self.on_inbound_recovery_timeout();
+            return self.should_leave_loop();
+        }
+        false
     }
 
     /// The recorded session ending, if one has been decided.
@@ -470,21 +581,28 @@ impl<M: SessionMessage> SessionEngine<M> {
             LogonState::Established if self.state.opening_complete => EndContext::Established,
             LogonState::Established => EndContext::Logon,
             LogonState::ResetSent => EndContext::Reset,
-            LogonState::LogoutSent { .. } => EndContext::LocalLogout,
-            LogonState::LogoutAcknowledged { .. } => EndContext::RemoteLogout,
+            LogonState::LogoutSent => EndContext::LocalLogout,
+            LogonState::LogoutAcknowledged => EndContext::RemoteLogout,
         }
     }
 
     /// Cancel any pending running-session reset barrier and drop its unsent
     /// probe `TestRequest<1>` from `admin_output`, if still queued.
     pub(super) fn cancel_pending_local_reset(&mut self) {
-        if let Some(PendingLocalReset::AwaitingProbe(id)) = self.state.pending_local_reset.take() {
-            self.admin_output.retain(|msg| {
-                !matches!(
-                    msg.try_as_admin(),
-                    Some(AdminBase::TestRequest(tr)) if tr.test_req_id.as_ref() == &*id
-                )
-            });
+        if let Some(pending) = self.state.pending_local_reset.take() {
+            if let PendingLocalReset::AwaitingProbe(id) = pending {
+                self.admin_output.retain(|msg| {
+                    !matches!(
+                        msg.try_as_admin(),
+                        Some(AdminBase::TestRequest(tr)) if tr.test_req_id.as_ref() == &*id
+                    )
+                });
+            }
+            let restore_keep_alive =
+                self.state.logon_state == LogonState::Established && !self.should_disconnect();
+            let has_grace = !self.state.grace_period_test_req_ids.is_empty();
+            self.timers
+                .cancel_reset_probe(restore_keep_alive, has_grace);
         }
     }
 
@@ -501,7 +619,7 @@ impl<M: SessionMessage> SessionEngine<M> {
 
     /// Decide to close locally. The first decision remains the context even
     /// if flushing its farewell message later fails.
-    pub(crate) fn begin_disconnect(&mut self, reason: SessionEndReason) {
+    pub(super) fn begin_disconnect(&mut self, reason: SessionEndReason) {
         self.record_end(EndContext::Closing(reason), Termination::LocalClose);
     }
 
@@ -516,7 +634,7 @@ impl<M: SessionMessage> SessionEngine<M> {
     }
 
     /// End a protocol wait without replacing an earlier ending decision.
-    pub(crate) fn end_timeout(&mut self, kind: TimeoutKind) {
+    pub(super) fn end_timeout(&mut self, kind: TimeoutKind) {
         // The peer-close wait follows the completed Logout exchange; no
         // farewell output remains whose failure could obscure this timeout.
         let context = match kind {
@@ -546,6 +664,8 @@ impl<M: SessionMessage> SessionEngine<M> {
     pub(crate) fn set_logged_on(&mut self) {
         self.state.logon_state = LogonState::Established;
         self.mark_opening_complete();
+        let interval = self.heartbeat_interval();
+        self.timers.enter_established(interval);
     }
 
     /// Mutable access to session settings. Used by tests to adjust timeouts.
@@ -619,7 +739,7 @@ impl<M: SessionMessage> SessionEngine<M> {
     }
 
     /// End a running reset whose current phase exceeded its time budget.
-    pub(crate) fn on_reset_timeout(&mut self) {
+    pub(super) fn on_reset_timeout(&mut self) {
         let (kind, text) = match self.reset_phase() {
             Some(ResetPhase::Probe) => {
                 self.cancel_pending_local_reset();
@@ -674,7 +794,7 @@ impl<M: SessionMessage> SessionEngine<M> {
             self.disconnect_with_logout(session_status, text);
         } else if matches!(
             self.state.logon_state,
-            LogonState::LogoutSent { .. } | LogonState::LogoutAcknowledged { .. }
+            LogonState::LogoutSent | LogonState::LogoutAcknowledged
         ) {
             // Preserve the first Logout and its original deadline.
             info!("logout requested while already logging out, ignoring");
@@ -745,11 +865,11 @@ impl<M: SessionMessage> SessionEngine<M> {
         // The peer's Logout took the last number and is already answered; the
         // connection is now the peer's to close. The exhausted counter still
         // prevents resuming the old numbering on the next connection.
-        if let LogonState::LogoutAcknowledged { .. } = self.state.logon_state {
+        if self.state.logon_state == LogonState::LogoutAcknowledged {
             return;
         }
         error!("Incoming sequence numbers exhausted; a sequence number reset is required");
-        if !matches!(self.state.logon_state, LogonState::LogoutSent { .. }) {
+        if self.state.logon_state != LogonState::LogoutSent {
             // `push_logout`, not `send_logout`: the connection ends in this
             // same iteration, so there is no response to wait for, and
             // entering `LogoutSent` from `LogonSent` would mark a half-open

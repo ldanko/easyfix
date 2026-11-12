@@ -150,7 +150,7 @@ async fn failed_logout_serialization_ends_without_waiting_for_an_impossible_ack(
     );
     assert_eq!(handler.log().output_errors(), 1);
     assert!(engine.should_disconnect());
-    assert!(engine.logout_deadline().is_none());
+    assert!(engine.next_deadline().is_none());
     assert!(wire_bytes(writer, reader).await.is_empty());
 }
 

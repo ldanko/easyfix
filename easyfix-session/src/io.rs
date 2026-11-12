@@ -1,16 +1,20 @@
 mod input_stream;
 pub(crate) mod sender;
 pub(crate) mod time;
-mod timer;
 
 #[cfg(test)]
 mod tests;
 
-use std::{borrow::Cow, error::Error as StdError, future::Future, io, time::Instant};
+use std::{
+    borrow::Cow,
+    error::Error as StdError,
+    future::{self, Future},
+    io,
+    time::Instant,
+};
 
 use easyfix_core::{
     basic_types::{FixStr, SessionStatusField},
-    deserializer::DeserializeErrorKind,
     message::{DeserializeError, SessionMessage},
 };
 use futures_util::StreamExt;
@@ -24,12 +28,12 @@ use tokio::{
 use tracing::{Instrument, error, info, warn};
 
 use crate::{
-    application::{IoOperation, SessionEndReason, SessionHandler, Termination},
+    application::{IoOperation, SessionHandler, Termination},
     engine::{AdminStep, FatalError, InputResult, PendingOutput, ResendStep, SessionEngine},
     initiator::SessionStart,
     io::{
         sender::{Receiver, Sender},
-        timer::{SessionTimers, TimerEvent},
+        time::Sleep,
     },
     messages_storage::MessagesStorage,
 };
@@ -69,17 +73,11 @@ pub(crate) async fn initialize_handler<H>(
     }
 }
 
-/// Expire recovery and reset budgets before doing more ordinary work. Returns
-/// whether the loop must finish, including an earlier engine decision.
-fn check_session_timeouts<M: SessionMessage>(
-    timers: &mut SessionTimers,
-    engine: &mut SessionEngine<M>,
-) -> bool {
-    if !engine.should_leave_loop() && timers.sync_reset_and_check(engine) {
-        engine.on_reset_timeout();
+async fn wait_timer(timer: &mut Option<Sleep>) {
+    match timer {
+        Some(sleep) => sleep.await,
+        None => future::pending().await,
     }
-    engine.check_inbound_recovery_timeout();
-    engine.should_leave_loop()
 }
 
 #[derive(Debug, Error)]
@@ -138,6 +136,9 @@ where
         bytes_written = true;
     }
     engine.reset_transient_buffer();
+    if bytes_written {
+        engine.on_output_written();
+    }
     Ok(bytes_written)
 }
 
@@ -450,10 +451,10 @@ pub(crate) async fn session_loop<M, R, W, S, H>(
     // The loop leaves on an acknowledged peer Logout without a disconnect
     // decision: the Logout initiator is the one who terminates the transport
     // (FIX Session Layer §4.6, Figure 9), so the connection is now the peer's
-    // to close, and we wait for that - bounded, per Test Cases Scenario 13(b).
-    if let Some(deadline) = engine.awaiting_peer_close()
-        && !engine.should_disconnect()
-    {
+    // to close, and we wait for that - bounded by
+    // `auto_disconnect_after_no_logout` when finite (Test Cases Scenario 13(b)).
+    if engine.is_awaiting_peer_close() && !engine.should_disconnect() {
+        let deadline = engine.next_deadline();
         await_peer_close(&mut input, &mut engine, &mut control_rx, deadline).await;
     }
 
@@ -478,14 +479,17 @@ async fn await_peer_close<M, R>(
     input: &mut InputStream<R, M>,
     engine: &mut SessionEngine<M>,
     control_rx: &mut mpsc::Receiver<ControlMsg>,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) where
     M: SessionMessage,
     R: AsyncRead + Unpin,
 {
-    let mut close_deadline = engine.timer_backend().sleep_until(deadline);
+    let mut close_deadline = deadline.map(|at| engine.timer_backend().sleep_until(at));
     loop {
         tokio::select! {
+            // Poll peer EOF ahead of the close deadline so an already-closed
+            // connection wins same-poll races deterministically.
+            biased;
             closed = input.discard_until_closed() => {
                 let termination = match closed {
                     Ok(()) => {
@@ -500,7 +504,7 @@ async fn await_peer_close<M, R>(
                 engine.end_transport(termination);
                 return;
             }
-            () = &mut close_deadline => {
+            () = wait_timer(&mut close_deadline) => {
                 engine.on_peer_close_timeout();
                 return;
             }
@@ -552,27 +556,23 @@ async fn run_session_loop<M, R, W, S, H>(
     S: MessagesStorage,
     H: SessionHandler<M>,
 {
-    let time = engine.timer_backend();
-    let mut timers = SessionTimers::new(engine.heartbeat_interval(), time);
     let resend_batch_size = engine.session_settings().resend_batch_size.get();
     let queued_batch_size = engine.session_settings().queued_batch_size.get();
-    // Slow-consumer caps. Hoisted into `Copy` locals so the loop body's
-    // many `&mut engine` calls don't conflict with a held `&engine` settings
-    // borrow.
-    let max_outbound_queued_messages = engine.session_settings().max_outbound_queued_messages;
-    let max_outbound_lag = engine.session_settings().max_outbound_lag;
+    let has_count_cap = engine
+        .session_settings()
+        .max_outbound_queued_messages
+        .is_some();
 
-    // Give messages held during recovery or reset one lag-cap grace window
-    // to drain after sends resume.
-    let mut prev_sends_held = false;
-    let mut sends_released_at: Option<Instant> = None;
+    let mut timer: Option<Sleep> = None;
+    let mut armed_deadline: Option<Instant> = None;
 
     'session: loop {
         if engine.has_fatal_error() {
             break 'session;
         }
-        check_session_timeouts(&mut timers, engine);
-        let mut any_bytes_written = false;
+        if !engine.should_leave_loop() {
+            engine.poll_timeouts();
+        }
         // Track whether the event-select app-send arm fired this iteration, to
         // scope the single-threaded fairness yield (after the select! block)
         // to that arm only - never input/timeout/control iterations.
@@ -652,59 +652,22 @@ async fn run_session_loop<M, R, W, S, H>(
         } else {
             drain_and_flush_admin_output(writer, storage, engine, handler).await
         };
-        match output {
-            Ok(written) => any_bytes_written |= written,
-            Err(err) => {
-                error!(%err, "failed to flush admin output");
-                err.disconnect(engine);
-                break 'session;
-            }
+        if let Err(err) = output {
+            error!(%err, "failed to flush admin output");
+            err.disconnect(engine);
+            break 'session;
         }
-        if check_session_timeouts(&mut timers, engine) {
+        if engine.should_leave_loop() {
             continue 'session;
         }
 
         // --- Slow-consumer caps ---
         //
-        // Checked here - immediately after the flush above, before any
-        // `continue` - so the count cap runs every iteration once logged on,
-        // including the resend iterations where the app-drain arm is gated off
-        // but the backlog can still grow.
-        //
-        // Detect held sends resuming and arm the lag-cap grace window.
-        // Kept outside the `is_logged_on()` gate so no transition is missed.
-        let sends_held = engine.has_resend_work() || !engine.accepts_app_sends();
-        if prev_sends_held && !sends_held {
-            sends_released_at = Some(time.now());
-        }
-        prev_sends_held = sends_held;
-
-        // Gated on `is_logged_on()`: `SlowConsumer` means an *established* peer
-        // falling behind. Pre-logon the drain arm is gated off and an
-        // initiator's handler may pre-send the moment it receives the `Sender` from
-        // `on_session_ready` (which runs in `LogonSent`, before `Established`);
-        // evicting on that staged backlog would mislabel a slow *peer logon* as
-        // a slow consumer. The gate does NOT suppress the count cap during a
-        // resend - the state is `Established` there, exactly where the count
-        // cap must keep bounding memory.
-        if engine.is_logged_on() {
-            let over_count =
-                max_outbound_queued_messages.is_some_and(|max| app_rx.len() > max.get());
-            // The lag cap is meaningful only when app sends can actually drain.
-            // Recovery and reset age the head independently of peer speed.
-            // Give it one grace window to drain after sends resume.
-            let in_send_grace = max_outbound_lag
-                .zip(sends_released_at)
-                .is_some_and(|(max, t)| time.now().saturating_duration_since(t) < max);
-            let over_lag = !sends_held
-                && !in_send_grace
-                && max_outbound_lag
-                    .zip(app_rx.head_age())
-                    .is_some_and(|(max, age)| age > max);
-            if over_count || over_lag {
-                engine.begin_disconnect(SessionEndReason::SlowConsumer);
-                break 'session;
-            }
+        // Checked immediately after the flush above, before any `continue`, so
+        // the count cap runs every iteration once logged on, including resend
+        // iterations where the app-drain arm is gated off.
+        if engine.check_slow_consumer(app_rx.len(), app_rx.head_age()) {
+            break 'session;
         }
 
         // --- Resend batch (if active) ---
@@ -715,22 +678,15 @@ async fn run_session_loop<M, R, W, S, H>(
                     Ok(false) => break,
                     Err(_) => break 'session,
                 }
-                match flush_output(writer, storage, engine).await {
-                    Ok(written) => any_bytes_written |= written,
-                    Err(err) => {
-                        error!(%err, "failed to flush resend message");
-                        err.disconnect(engine);
-                        break 'session;
-                    }
+                if let Err(err) = flush_output(writer, storage, engine).await {
+                    error!(%err, "failed to flush resend message");
+                    err.disconnect(engine);
+                    break 'session;
                 }
             }
-            if check_session_timeouts(&mut timers, engine) {
+            if engine.should_leave_loop() {
                 continue 'session;
             }
-        }
-
-        if any_bytes_written {
-            timers.on_output_written();
         }
 
         // --- Queued-message drain (up to batch_size per iteration) ---
@@ -745,9 +701,6 @@ async fn run_session_loop<M, R, W, S, H>(
         // not lost: `next_target` did not advance past them, so the peer
         // resends them after reconnect.
         for _ in 0..queued_batch_size {
-            if check_session_timeouts(&mut timers, engine) {
-                continue 'session;
-            }
             // A gap-closing input may have requested a replay. Hold queued
             // input until all active and pending replay finishes.
             if engine.has_resend_work() {
@@ -773,9 +726,6 @@ async fn run_session_loop<M, R, W, S, H>(
             if engine.maybe_complete_pending_reset(storage).is_err() {
                 break 'session;
             }
-            if check_session_timeouts(&mut timers, engine) {
-                continue 'session;
-            }
         }
         // A fresh reset Logon can already be buffered on the input stream.
         // Return to the output drain before reading it: pending replies must
@@ -788,94 +738,54 @@ async fn run_session_loop<M, R, W, S, H>(
 
         engine.activate_pending_resend();
         match engine.maybe_complete_pending_reset(storage) {
-            Ok(true) => {
-                check_session_timeouts(&mut timers, engine);
-                continue 'session;
-            }
+            Ok(true) => continue 'session,
             Ok(false) => {}
             Err(_) => break 'session,
-        }
-
-        timers.sync(engine);
-        if check_session_timeouts(&mut timers, engine) {
-            continue 'session;
         }
 
         // --- Control check (non-blocking, highest priority) ---
         if let Ok(msg) = control_rx.try_recv() {
             dispatch_control(msg, engine);
-            check_session_timeouts(&mut timers, engine);
-            continue;
+            continue 'session;
         }
 
-        // If the engine still has resend work pending, skip the select
-        // entirely and iterate immediately to process the next batch.
-        //
-        // Rationale: during an active resend we have no reason to block
-        // on the event select:
-        //  - user app sends are already gated off the `app_rx.recv()`
-        //    branch (sending new messages mid-resend would just provoke
-        //    more ResendRequests from the peer);
-        //  - the peer that requested the resend is busy consuming our
-        //    resend stream, so it is unlikely to send new input to us
-        //    before the range completes;
-        //  - control messages are picked up by the control check above:
-        //    Disconnect pre-empts replay, while Logout is queued after it;
-        //  - outbound heartbeat / input-timeout deadlines do not need to
-        //    fire while we are actively writing resend traffic - the
-        //    peer sees that traffic as liveness.
-        //
-        // Without this shortcut the event select would block until
-        // the output timer expires (one heartbeat interval), because
-        // none of its other branches are reachable during resend.
-        //
-        // The same applies to the out-of-order queue: `queued_batch_size`
-        // bounds how much of it the drain above clears per iteration, so with
-        // more messages parked than that, blocking here would strand the rest
-        // behind a closed gap. The peer's next in-sequence message would then
-        // read as too-high and draw a ResendRequest for messages it has
-        // already sent. Iterating instead keeps the batch cap doing what it is
-        // for - bounding work per pass, not total work - and still runs the
-        // top-of-loop flush and slow-consumer caps between batches.
-        //
-        // The condition asks whether the *next expected* seq num is parked,
-        // not whether the queue is non-empty: messages sitting beyond a gap
-        // that is still open are not processable, and spinning on them would
-        // busy-loop the session.
+        // If the engine still has resend work or an in-sequence parked message,
+        // skip the select and iterate immediately to process the next batch;
+        // top-of-loop `poll_timeouts` still enforces terminating budgets.
         if engine.has_resend_work()
             || engine.has_queued_message(storage.next_target_msg_seq_num().get())
         {
-            continue;
+            continue 'session;
         }
 
         // --- Event select ---
-        // Fair select for all other events
-        if check_session_timeouts(&mut timers, engine) {
+        engine.poll_timeouts();
+        if engine.should_leave_loop() || engine.has_admin_output() {
             continue 'session;
         }
+
+        let next_deadline = engine.next_deadline();
+        if let Some(at) = next_deadline {
+            match &mut timer {
+                Some(sleep) => {
+                    if armed_deadline != Some(at) {
+                        sleep.reset(at);
+                        armed_deadline = Some(at);
+                    }
+                }
+                None => {
+                    timer = Some(engine.timer_backend().sleep_until(at));
+                    armed_deadline = Some(at);
+                }
+            }
+        } else {
+            armed_deadline = None;
+        }
+
         tokio::select! {
             event = input.next() => {
-                // A garbled message must be disregarded (FIX Session Layer
-                // §4.5.2) and must NOT reset the keep-alive input deadline -
-                // otherwise a garbled-only stream suppresses the input-timeout
-                // TestRequest / heartbeat-timeout escalation forever (§4.5.1). A
-                // well-framed message that merely fails validation (Reject /
-                // Logout) was genuinely received and does reset it.
-                let received_non_garbled = !matches!(
-                    event,
-                    Some(InputEvent::DeserializeError(DeserializeError {
-                        kind: DeserializeErrorKind::Garbled(_),
-                        ..
-                    }))
-                );
-                if received_non_garbled {
-                    timers.on_input_received();
-                }
                 match event {
                     Some(InputEvent::Message(msg)) => {
-                        if check_session_timeouts(&mut timers, engine) {
-                            continue 'session;
-                        }
                         let result = match engine.on_input(msg, storage, handler) {
                             Ok(result) => result,
                             Err(_) => break 'session,
@@ -886,19 +796,14 @@ async fn run_session_loop<M, R, W, S, H>(
                         if engine.maybe_complete_pending_reset(storage).is_err() {
                             break 'session;
                         }
-                        check_session_timeouts(&mut timers, engine);
                     }
                     Some(InputEvent::DeserializeError(error)) => {
-                        if check_session_timeouts(&mut timers, engine) {
-                            continue 'session;
-                        }
                         if engine.on_deserialize_error(error, storage, handler).is_err() {
                             break 'session;
                         }
                         if engine.maybe_complete_pending_reset(storage).is_err() {
                             break 'session;
                         }
-                        check_session_timeouts(&mut timers, engine);
                     }
                     Some(InputEvent::TooLarge { frame_len }) => {
                         // The farewell Logout is staged here and written by
@@ -922,20 +827,9 @@ async fn run_session_loop<M, R, W, S, H>(
                 }
             }
 
-            event = timers.next_event() => {
-                match event {
-                    TimerEvent::Input => engine.on_input_timeout(),
-                    TimerEvent::Output => engine.on_output_timeout(),
-                    TimerEvent::Logout => engine.on_logout_timeout(),
-                    TimerEvent::Logon => {
-                        warn!("no Logon response from peer, disconnecting");
-                        engine.on_logon_timeout();
-                    }
-                    TimerEvent::Reset | TimerEvent::InboundRecovery => {
-                        check_session_timeouts(&mut timers, engine);
-                    }
-                }
-                timers.on_timeout(event);
+            () = wait_timer(&mut timer), if next_deadline.is_some() => {
+                armed_deadline = None;
+                engine.poll_timeouts();
             }
 
             msg = async {
@@ -949,7 +843,7 @@ async fn run_session_loop<M, R, W, S, H>(
                 }
             }, if (engine.is_logged_on()
                     && !engine.accepts_app_sends()
-                    && max_outbound_queued_messages.is_some())
+                    && has_count_cap)
                 || (!engine.has_resend_work() && engine.accepts_app_sends()) => {
                 if let Some(msg) = msg {
                     if engine.prepare_user_send(msg, storage, handler).is_err() {
@@ -961,7 +855,6 @@ async fn run_session_loop<M, R, W, S, H>(
 
             Some(msg) = control_rx.recv() => {
                 dispatch_control(msg, engine);
-                check_session_timeouts(&mut timers, engine);
             }
         }
 

@@ -197,6 +197,77 @@ async fn inbound_recovery_timeout_stops_outgoing_replay_between_batches() {
     assert!(trailing.is_empty());
 }
 
+/// Once our `Logout<5>` has been written, its response deadline must still
+/// expire promptly even if an in-flight `ResendRequest<2>` starts an active
+/// multi-batch replay (`EFX-15` item 1).
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn logout_timeout_stops_outgoing_replay_between_batches() {
+    let budget = Duration::from_secs(5);
+    let mut settings = test_helpers::default_session_settings();
+    settings.heartbeat_interval = None;
+    settings.auto_disconnect_after_no_logout = budget;
+    settings.write_timeout = Duration::from_secs(60);
+    let (mut peer, mut gate) = gated_reset_peer(settings).await;
+    for seq in 2..=4 {
+        peer.sender
+            .send(test_helpers::new_order_single_with_empty_header())
+            .unwrap();
+        assert_eq!(peer.read().await.msg_seq_num(), seq);
+    }
+
+    // Write our Logout first so `logout_deadline` is armed before replay begins.
+    peer.control
+        .send(ControlMsg::Logout {
+            session_status: None,
+            text: None,
+            disconnect: false,
+        })
+        .await
+        .unwrap();
+    let logout = peer.read().await;
+    assert_eq!(logout.msg_seq_num(), 5);
+    assert_matches!(logout.try_as_admin(), Some(AdminBase::Logout(_)));
+    let sent_at = time::Instant::now();
+
+    // Peer requests replay of 2..=4 while LogoutSent is awaiting its reply.
+    // Hold the first replay write past `auto_disconnect_after_no_logout`.
+    gate.armed.set(true);
+    peer.send(&test_helpers::resend_request(2, 2, 4)).await;
+    let pending = Message::from_bytes(&gate.entered.recv().await.unwrap()).unwrap();
+    assert_eq!(pending.msg_seq_num(), 2);
+    assert_eq!(pending.poss_dup_flag(), Some(true));
+    assert_eq!(pending.msg_cat(), MsgCat::App);
+    time::advance(Duration::from_secs(6)).await;
+    assert!(!peer.task.is_finished(), "in-flight IO is not cancelled");
+    gate.armed.set(false);
+    gate.release.send(Ok(())).unwrap();
+
+    let replay = peer.read().await;
+    assert_eq!(replay.msg_seq_num(), 2);
+    assert_eq!(replay.poss_dup_flag(), Some(true));
+    assert_matches!(
+        peer.events.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::ResendRequest)
+    );
+    assert_matches!(
+        peer.events.recv().await.unwrap(),
+        TestEvent::SessionEnd(SessionEndSnapshot {
+            context: EndContext::Closing(SessionEndReason::Timeout(TimeoutKind::LogoutResponse)),
+            termination: TerminationSnapshot::Timeout(TimeoutKind::LogoutResponse),
+            reset_unconfirmed: false,
+        })
+    );
+    assert_eq!(sent_at.elapsed(), Duration::from_secs(6));
+
+    // Replay must stop before seq 3..=4 are sent.
+    let storage = peer.task.await.unwrap();
+    assert_eq!(storage.next_sender_msg_seq_num().get(), 6);
+    assert!(peer.buffer.is_empty());
+    let mut trailing = Vec::new();
+    peer.wire.read_to_end(&mut trailing).await.unwrap();
+    assert!(trailing.is_empty());
+}
+
 #[tokio::test(flavor = "local", start_paused = true)]
 async fn recovering_one_gap_requests_the_next_queued_gap_without_new_input() {
     let mut settings = test_helpers::default_session_settings();

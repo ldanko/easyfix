@@ -1,6 +1,6 @@
 //! Logon exchange, parameter negotiation, and reset acknowledgement.
 
-use std::{borrow::Cow, num::NonZeroU64, time::Instant};
+use std::{borrow::Cow, num::NonZeroU64};
 
 use easyfix_core::{
     base_messages::{
@@ -51,31 +51,6 @@ pub(crate) fn supports_seq_num_reset<M: SessionMessage>(settings: &SessionSettin
 }
 
 impl<M: SessionMessage> SessionEngine<M> {
-    /// When the session gives up on a handshake that has not completed. `None`
-    /// once it has.
-    //
-    // Covers `Idle` as well as `LogonSent`, and not only for the acceptor
-    // waiting on a first `Logon<A>`: an application that answers that Logon
-    // with `InputAction::Reject` leaves the engine in `Idle` without setting
-    // `should_disconnect`, so the session enters the IO loop still
-    // pre-handshake. Every other deadline there is either heartbeat-derived
-    // (and held back until the session is established) or needs a `Logout<5>`
-    // we have not sent, so without this one a peer that then goes silent parks
-    // the session task forever.
-    pub(crate) fn logon_deadline(&self) -> Option<Instant> {
-        matches!(
-            self.state.logon_state,
-            LogonState::Idle | LogonState::LogonSent
-        )
-        .then(|| {
-            self.state.started_at.checked_add(
-                self.session_settings
-                    .auto_disconnect_after_no_logon_response,
-            )
-        })
-        .flatten()
-    }
-
     /// The `MaxMessageSize<383>` value stated on every outgoing `Logon<A>`
     /// (FIX Session Layer §4.3.6) - the session's own limit. Always
     /// `Some`: whether the field reaches the wire is the dictionary's
@@ -327,7 +302,8 @@ impl<M: SessionMessage> SessionEngine<M> {
         }
         self.state.queue.clear();
         self.state.resend_range = None;
-        self.state.inbound_recovery = None;
+        self.state.inbound_recovery_target = None;
+        self.timers.disarm_inbound_recovery();
         self.state.local_reset_unconfirmed = false;
         Ok(None)
     }
@@ -535,6 +511,12 @@ impl<M: SessionMessage> SessionEngine<M> {
             info!("Received logon response");
         }
 
+        // Apply negotiated HeartBtInt, disarm handshake/reset budgets, and arm
+        // keep-alive timers from establishment.
+        self.state.grace_period_test_req_ids.clear();
+        let interval = self.heartbeat_interval();
+        self.timers.enter_established(interval);
+
         // 4. Handle out-of-sequence logon (too high)
         if !acknowledge && is_normal {
             self.state.next_expected_msg_seq_num = None;
@@ -566,11 +548,6 @@ impl<M: SessionMessage> SessionEngine<M> {
             let end = next_sender_at_logon.saturating_sub(1);
             info!("Received implicit ResendRequest via Logon FROM: {next_expected} TO: {end}");
             self.pending_resends.push_back(next_expected..=end);
-        }
-
-        // 6. Reset grace period if logged on
-        if self.is_logged_on() {
-            self.state.grace_period_test_req_ids.clear();
         }
 
         // Normal logon: increment seq num and signal completion. Too-high:
@@ -783,7 +760,7 @@ impl<M: SessionMessage> SessionEngine<M> {
     // No `Logout<5>`: the handshake never completed, so there is no session to
     // end and nobody has agreed to read anything we number. The acceptor drops
     // an unusable handshake the same way (Session Layer §4.3.1).
-    pub(crate) fn on_logon_timeout(&mut self) {
+    pub(super) fn on_logon_timeout(&mut self) {
         self.end_timeout(TimeoutKind::Logon);
     }
 }
