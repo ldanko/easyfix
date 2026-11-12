@@ -1,4 +1,4 @@
-use std::{assert_matches, borrow::Cow, ptr};
+use std::{assert_matches, ptr};
 
 use easyfix_core::{
     base_messages::{AdminBase, MsgTypeBase, SessionRejectReasonBase, SessionStatusBase},
@@ -10,17 +10,14 @@ use easyfix_test_messages::Message;
 use rstest::rstest;
 use tokio::time::Duration;
 
-use super::support::{assert_msg_type, verify_test};
+use super::support::{EngineDriver, RecordedInputError, TimeoutEvent, assert_msg_type};
 use crate::{
     application::{EndContext, SessionEndReason, ValidationError},
-    engine::{InputResult, VerifyError},
     initiator::SessionStart,
+    io::ControlMsg,
     messages_storage::MessagesStorage,
-    test_helpers,
-    test_helpers::{
-        EngineBuilder, accept_input, as_admin, drain_all_admin, nz_seq, take_admin,
-        timestamp_offset_secs,
-    },
+    settings::SessionSettings,
+    test_helpers::{self, as_admin, nz_seq, timestamp_offset_secs},
 };
 
 #[rstest]
@@ -42,7 +39,12 @@ use crate::{
     fix_str!("TargetCompID does not match"),
     Some(EndContext::Closing(SessionEndReason::InvalidCompId)),
 )]
-#[case::missing_orig_sending_time(ValidationError::MissingOrigSendingTime, Some((SessionRejectReasonBase::RequiredTagMissing, 122)), fix_str!("Required tag missing: OrigSendingTime(122)"), None)]
+#[case::missing_orig_sending_time(
+    ValidationError::MissingOrigSendingTime,
+    Some((SessionRejectReasonBase::RequiredTagMissing, 122)),
+    fix_str!("Required tag missing: OrigSendingTime(122)"),
+    None,
+)]
 #[case::orig_sending_time_after_sending_time(
     ValidationError::OrigSendingTimeAfterSendingTime,
     Some((SessionRejectReasonBase::SendingTimeAccuracyProblem, 122)),
@@ -51,14 +53,19 @@ use crate::{
         SessionEndReason::InvalidOrigSendingTime,
     )),
 )]
-#[case::sequence_too_low(ValidationError::MsgSeqNumTooLow { expected: 2 }, None, fix_str!("MsgSeqNum too low, expected 2, got 1"), Some(EndContext::Closing(SessionEndReason::MsgSeqNumTooLow)))]
-fn header_validation_returns_original_message_before_refusal_side_effects(
+#[case::sequence_too_low(
+    ValidationError::MsgSeqNumTooLow { expected: 2 },
+    None,
+    fix_str!("MsgSeqNum too low, expected 2, got 1"),
+    Some(EndContext::Closing(SessionEndReason::MsgSeqNumTooLow)),
+)]
+fn header_validation_reports_original_message_and_applies_refusal(
     #[case] expected: ValidationError,
     #[case] reject: Option<(SessionRejectReasonBase, i64)>,
     #[case] text: &'static FixStr,
     #[case] disconnect: Option<EndContext>,
 ) {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
     let mut msg = test_helpers::heartbeat(1, None);
     match &expected {
         ValidationError::CompIdMismatch { tag: 49, .. } => {
@@ -75,158 +82,52 @@ fn header_validation_returns_original_message_before_refusal_side_effects(
             msg.set_orig_sending_time(Some(timestamp_offset_secs(10)));
         }
         ValidationError::MsgSeqNumTooLow { .. } => {
-            storage.set_next_target_msg_seq_num(nz_seq(2)).unwrap();
+            driver
+                .storage_mut()
+                .set_next_target_msg_seq_num(nz_seq(2))
+                .unwrap();
         }
         other => panic!("unexpected case: {other:?}"),
     }
-    let original = ptr::from_ref(&*msg);
-    let target = storage.next_target_msg_seq_num();
-    let InputResult::ValidationError { msg, failure } = engine.on_input(msg, &mut storage).unwrap()
-    else {
-        panic!("expected validation failure: {expected:?}");
-    };
-    assert_eq!(failure.error, expected);
-    assert!(ptr::eq(&*msg, original));
-    assert!(!engine.has_admin_output());
-    assert!(!engine.should_disconnect());
-    assert_eq!(storage.next_target_msg_seq_num(), target);
-    assert_eq!(engine.queued_count(), 0);
-    engine
-        .process_validation_failure(msg, failure, &mut storage)
-        .unwrap();
+    let original_ptr = ptr::from_ref(&*msg).addr();
+    let out = driver.step_input(msg);
+
+    assert_matches!(
+        driver.handler().input_errors(),
+        [RecordedInputError::Validation {
+            seq_num: 1,
+            msg_ptr,
+            error,
+            ..
+        }] if *msg_ptr == original_ptr && *error == expected
+    );
+    assert!(driver.handler().admin_in().is_empty());
+
+    let mut idx = 0;
     if let Some((reason, tag)) = reject {
-        let reply = take_admin(&mut engine);
-        assert_matches!(as_admin(&reply), AdminBase::Reject(ref reject)
-                if reject.session_reject_reason == Some(reason.into())
-                    && reject.ref_tag_id == Some(tag)
-                    && reject.ref_seq_num == 1
-                    && reject.text.as_deref() == Some(text));
+        assert_matches!(as_admin(&out[idx]), AdminBase::Reject(ref reject)
+            if reject.session_reject_reason == Some(reason.into())
+                && reject.ref_tag_id == Some(tag)
+                && reject.ref_seq_num == 1
+                && reject.text.as_deref() == Some(text));
+        idx += 1;
     }
     if disconnect.is_some() {
-        let reply = take_admin(&mut engine);
-        assert_matches!(as_admin(&reply), AdminBase::Logout(ref logout)
-                if logout.text.as_deref() == Some(text));
+        assert_matches!(as_admin(&out[idx]), AdminBase::Logout(ref logout)
+            if logout.text.as_deref() == Some(text));
+        idx += 1;
     }
+    assert_eq!(out.len(), idx, "{expected:?}");
     assert_eq!(
-        engine.session_end().map(|end| end.context),
+        driver.session_end().map(|end| end.context),
         disconnect,
         "{expected:?}"
     );
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2, "{expected:?}");
-    assert!(!engine.has_admin_output(), "{expected:?}");
-}
-
-#[test]
-fn verify_header_normal_seq_num() {
-    let (engine, storage) = EngineBuilder::new().logged_on().build();
-    // storage.next_target == 1, msg seq == 1 -> Ok
-    let msg = test_helpers::heartbeat(1, None);
-    let result = verify_test(&engine, &msg, &storage, true, true);
-    assert_matches!(result, Ok(()));
-}
-
-#[test]
-fn verify_header_too_high_check_enabled() {
-    let (engine, storage) = EngineBuilder::new().logged_on().build();
-    // storage.next_target == 1, msg seq == 5 -> TooHigh
-    let msg = test_helpers::heartbeat(5, None);
-    let result = verify_test(&engine, &msg, &storage, true, true);
-    assert_matches!(result, Err(VerifyError::TooHigh));
-    // `verify_header` is pure observation - queue insertion is the
-    // dispatcher's job (`enqueue_input` on `ValidationResult::Enqueue`). The
-    // end-to-end behavior is exercised in the `on_input_*` tests.
-    assert_eq!(engine.queued_count(), 0);
-}
-
-#[test]
-fn verify_header_too_high_check_disabled() {
-    let (engine, storage) = EngineBuilder::new().logged_on().build();
-    // check_too_high=false -> Ok even with high seq
-    let msg = test_helpers::heartbeat(5, None);
-    let result = verify_test(&engine, &msg, &storage, false, true);
-    assert_matches!(result, Ok(()));
-    assert_eq!(engine.queued_count(), 0);
-}
-
-#[test]
-fn verify_header_too_low_no_poss_dup() {
-    let (engine, mut storage) = EngineBuilder::new().logged_on().build();
-    storage.set_next_target_msg_seq_num(nz_seq(5)).unwrap();
-    // msg seq == 1, no PossDupFlag -> TooLow
-    let msg = test_helpers::heartbeat(1, None);
-    let result = verify_test(&engine, &msg, &storage, true, true);
-    assert_matches!(result, Err(VerifyError::TooLow { .. }));
-}
-
-#[test]
-fn verify_header_too_low_check_disabled() {
-    let (engine, mut storage) = EngineBuilder::new().logged_on().build();
-    storage.set_next_target_msg_seq_num(nz_seq(5)).unwrap();
-    // check_too_low=false -> Ok even with low seq
-    let msg = test_helpers::heartbeat(1, None);
-    let result = verify_test(&engine, &msg, &storage, true, false);
-    assert_matches!(result, Ok(()));
-}
-
-#[test]
-fn verify_header_too_low_poss_dup_valid_orig_time() {
-    let (engine, mut storage) = EngineBuilder::new().logged_on().build();
-    storage.set_next_target_msg_seq_num(nz_seq(5)).unwrap();
-    let mut msg = test_helpers::heartbeat(1, None);
-    // PossDupFlag=Y with OrigSendingTime <= SendingTime -> Duplicate
-    let past = timestamp_offset_secs(-10);
-    msg.set_sending_time(UtcTimestamp::now(TimePrecision::Nanos));
-    msg.set_poss_dup_flag(Some(true));
-    msg.set_orig_sending_time(Some(past));
-    let result = verify_test(&engine, &msg, &storage, true, true);
-    assert_matches!(result, Err(VerifyError::Duplicate));
-}
-
-#[test]
-fn verify_header_too_low_poss_dup_missing_orig_time() {
-    let (engine, mut storage) = EngineBuilder::new().logged_on().build();
-    storage.set_next_target_msg_seq_num(nz_seq(5)).unwrap();
-    let mut msg = test_helpers::heartbeat(1, None);
-    msg.set_poss_dup_flag(Some(true));
-    // No OrigSendingTime set -> Reject with RequiredTagMissing
-    let result = verify_test(&engine, &msg, &storage, true, true);
-    match result {
-        Err(VerifyError::Reject { error, text }) => {
-            assert_eq!(error, ValidationError::MissingOrigSendingTime);
-            assert_eq!(
-                error.reject_reason(),
-                Some(SessionRejectReasonBase::RequiredTagMissing.into())
-            );
-            assert_eq!(error.tag(), Some(122));
-            assert_matches!(text, Cow::Borrowed(value)
-                if value == fix_str!("Required tag missing: OrigSendingTime(122)"));
-        }
-        other => panic!("expected Reject, got {other:?}"),
-    }
-}
-
-#[test]
-fn verify_header_too_low_poss_dup_orig_time_after_sending() {
-    let (engine, mut storage) = EngineBuilder::new().logged_on().build();
-    storage.set_next_target_msg_seq_num(nz_seq(5)).unwrap();
-    let mut msg = test_helpers::heartbeat(1, None);
-    let now = UtcTimestamp::now(TimePrecision::Nanos);
-    let future = timestamp_offset_secs(10);
-    msg.set_sending_time(now);
-    msg.set_poss_dup_flag(Some(true));
-    msg.set_orig_sending_time(Some(future)); // orig > sending -> invalid
-    let result = verify_test(&engine, &msg, &storage, true, true);
-    match result {
-        Err(VerifyError::Reject { error, .. }) => {
-            assert_eq!(error, ValidationError::OrigSendingTimeAfterSendingTime);
-            assert_eq!(
-                error.reject_reason(),
-                Some(SessionRejectReasonBase::SendingTimeAccuracyProblem.into())
-            );
-            assert_eq!(error.tag(), Some(122));
-        }
-        other => panic!("expected Reject, got {other:?}"),
-    }
+    assert_eq!(
+        driver.storage().next_target_msg_seq_num().get(),
+        2,
+        "{expected:?}"
+    );
 }
 
 /// Test Cases Section 4.5.1 Scenario 2(g) puts no sequence-number qualifier on
@@ -235,16 +136,15 @@ fn verify_header_too_low_poss_dup_orig_time_after_sending() {
 /// sequence never reached the too-low branch these checks used to live in.
 #[test]
 fn poss_dup_in_sequence_missing_orig_time_rejects_and_advances() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
     let mut msg = test_helpers::heartbeat(1, None);
     msg.set_poss_dup_flag(Some(true));
 
-    let result = accept_input(&mut engine, msg, &mut storage);
-    assert_matches!(result, InputResult::Handled);
+    let out = driver.step_input(msg);
 
-    let reject = take_admin(&mut engine);
-    assert_msg_type(&reject, MsgTypeBase::Reject);
-    let AdminBase::Reject(ref rej) = as_admin(&reject) else {
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Reject);
+    let AdminBase::Reject(ref rej) = as_admin(&out[0]) else {
         panic!("expected Reject");
     };
     assert_eq!(
@@ -252,8 +152,41 @@ fn poss_dup_in_sequence_missing_orig_time_rejects_and_advances() {
         Some(SessionRejectReasonBase::RequiredTagMissing.into())
     );
     assert_eq!(rej.ref_tag_id, Some(122));
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
-    assert!(!engine.should_disconnect());
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
+    assert!(driver.session_end().is_none());
+}
+
+/// A too-low `PossDupFlag(43)=Y` message missing `OrigSendingTime(122)` draws
+/// `Reject<3>` (`RequiredTagMissing`, tag 122) without disconnecting or
+/// advancing `NextNumIn`.
+#[test]
+fn too_low_poss_dup_missing_orig_time_rejects_without_advancing() {
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    driver
+        .storage_mut()
+        .set_next_target_msg_seq_num(nz_seq(5))
+        .unwrap();
+    let mut msg = test_helpers::heartbeat(1, None);
+    msg.set_poss_dup_flag(Some(true));
+
+    let out = driver.step_input(msg);
+
+    assert_matches!(
+        driver.handler().input_errors(),
+        [RecordedInputError::Validation {
+            seq_num: 1,
+            error: ValidationError::MissingOrigSendingTime,
+            ..
+        }]
+    );
+    assert_eq!(out.len(), 1);
+    assert_matches!(as_admin(&out[0]), AdminBase::Reject(ref rej)
+        if rej.ref_seq_num == 1
+            && rej.ref_tag_id == Some(122)
+            && rej.session_reject_reason == Some(SessionRejectReasonBase::RequiredTagMissing.into())
+            && rej.text.as_deref() == Some(fix_str!("Required tag missing: OrigSendingTime(122)")));
+    assert!(driver.session_end().is_none());
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 5);
 }
 
 /// Scenario 2(f): `PossDupFlag(43)=Y` with `OrigSendingTime(122)` after
@@ -262,32 +195,72 @@ fn poss_dup_in_sequence_missing_orig_time_rejects_and_advances() {
 /// scenario's optional step 3.
 #[test]
 fn poss_dup_in_sequence_orig_time_after_sending_rejects_and_advances() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
     let mut msg = test_helpers::heartbeat(1, None);
     msg.set_sending_time(UtcTimestamp::now(TimePrecision::Nanos));
     msg.set_poss_dup_flag(Some(true));
     msg.set_orig_sending_time(Some(timestamp_offset_secs(10)));
 
-    let result = accept_input(&mut engine, msg, &mut storage);
-    assert_matches!(result, InputResult::Handled);
+    let out = driver.step_input(msg);
     assert_eq!(
-        engine.session_end().map(|end| end.context),
+        driver.session_end().map(|end| end.context),
         Some(EndContext::Closing(
             SessionEndReason::InvalidOrigSendingTime
         ))
     );
 
-    let reject = take_admin(&mut engine);
-    assert_msg_type(&reject, MsgTypeBase::Reject);
-    let AdminBase::Reject(ref rej) = as_admin(&reject) else {
+    assert_eq!(out.len(), 2);
+    assert_msg_type(&out[0], MsgTypeBase::Reject);
+    let AdminBase::Reject(ref rej) = as_admin(&out[0]) else {
         panic!("expected Reject");
     };
     assert_eq!(
         rej.session_reject_reason,
         Some(SessionRejectReasonBase::SendingTimeAccuracyProblem.into())
     );
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
-    assert_msg_type(&take_admin(&mut engine), MsgTypeBase::Logout);
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
+    assert_msg_type(&out[1], MsgTypeBase::Logout);
+}
+
+/// Too-low `PossDupFlag(43)=Y` with `OrigSendingTime(122)` after
+/// `SendingTime(52)`: Reject (`373=10`, tag 122), Logout + disconnect, and
+/// `NextNumIn` stays put.
+#[test]
+fn too_low_poss_dup_orig_time_after_sending_rejects_and_disconnects() {
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    driver
+        .storage_mut()
+        .set_next_target_msg_seq_num(nz_seq(5))
+        .unwrap();
+    let mut msg = test_helpers::heartbeat(1, None);
+    msg.set_sending_time(UtcTimestamp::now(TimePrecision::Nanos));
+    msg.set_poss_dup_flag(Some(true));
+    msg.set_orig_sending_time(Some(timestamp_offset_secs(10)));
+
+    let out = driver.step_input(msg);
+
+    assert_matches!(
+        driver.handler().input_errors(),
+        [RecordedInputError::Validation {
+            seq_num: 1,
+            error: ValidationError::OrigSendingTimeAfterSendingTime,
+            ..
+        }]
+    );
+    assert_eq!(
+        driver.session_end().map(|end| end.context),
+        Some(EndContext::Closing(
+            SessionEndReason::InvalidOrigSendingTime
+        ))
+    );
+    assert_eq!(out.len(), 2);
+    assert_matches!(as_admin(&out[0]), AdminBase::Reject(ref rej)
+        if rej.ref_seq_num == 1
+            && rej.ref_tag_id == Some(122)
+            && rej.session_reject_reason
+                == Some(SessionRejectReasonBase::SendingTimeAccuracyProblem.into()));
+    assert_msg_type(&out[1], MsgTypeBase::Logout);
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 5);
 }
 
 /// The PossDup check must run AFTER the too-high check. A PossDup message
@@ -296,41 +269,52 @@ fn poss_dup_in_sequence_orig_time_after_sending_rejects_and_advances() {
 /// being in sequence. It is revalidated in sequence when the queue drains.
 #[test]
 fn poss_dup_too_high_requests_resend_instead_of_rejecting() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
     let mut msg = test_helpers::heartbeat(5, None);
     msg.set_poss_dup_flag(Some(true));
 
-    let result = accept_input(&mut engine, msg, &mut storage);
-    assert_matches!(result, InputResult::Handled);
+    let out = driver.step_input(msg);
 
-    assert_msg_type(&take_admin(&mut engine), MsgTypeBase::ResendRequest);
-    assert!(engine.take_admin_output().is_none());
-    assert_eq!(engine.queued_count(), 1);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 1);
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::ResendRequest);
+    assert!(driver.handler().input_errors().is_empty());
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 1);
+
+    // Once 1..=4 fill the gap, the parked seq 5 is revalidated in sequence and rejected.
+    for seq in 1..=3 {
+        assert!(
+            driver
+                .step_input(test_helpers::heartbeat(seq, None))
+                .is_empty()
+        );
+    }
+    let out = driver.step_input(test_helpers::heartbeat(4, None));
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Reject);
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 6);
 }
 
 /// State matrix (FIX Session Layer Section 4.10): a too-low MsgSeqNum WITHOUT
 /// PossDupFlag is a fatal desync - the dispatched message produces a
 /// `Logout(SessionStatus=ReceivedMsgSeqNumTooLow)` + disconnect, and NextNumIn
-/// is NOT advanced. The `verify_header_*` tests only pin the intermediate
-/// `VerifyError::TooLow`; this pins the protocol effect.
+/// is NOT advanced.
 #[test]
 fn too_low_no_poss_dup_logs_out_and_disconnects() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    storage.set_next_target_msg_seq_num(nz_seq(5)).unwrap();
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    driver
+        .storage_mut()
+        .set_next_target_msg_seq_num(nz_seq(5))
+        .unwrap();
     // seq 1 << 5, no PossDupFlag.
-    let msg = test_helpers::heartbeat(1, None);
-    let result = accept_input(&mut engine, msg, &mut storage);
-    assert_matches!(result, InputResult::Handled);
+    let out = driver.step_input(test_helpers::heartbeat(1, None));
     assert_eq!(
-        engine.session_end().map(|end| end.context),
+        driver.session_end().map(|end| end.context),
         Some(EndContext::Closing(SessionEndReason::MsgSeqNumTooLow))
     );
-    assert!(engine.should_disconnect());
 
-    let logout = take_admin(&mut engine);
-    assert_msg_type(&logout, MsgTypeBase::Logout);
-    let AdminBase::Logout(lo) = as_admin(&logout) else {
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
+    let AdminBase::Logout(lo) = as_admin(&out[0]) else {
         panic!("expected Logout");
     };
     assert_eq!(
@@ -338,140 +322,62 @@ fn too_low_no_poss_dup_logs_out_and_disconnects() {
         Some(SessionStatusBase::ReceivedMsgSeqNumTooLow.into())
     );
     // A too-low message must not advance NextNumIn.
-    assert_eq!(storage.next_target_msg_seq_num().get(), 5);
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 5);
 }
 
 /// Scenario 2(e): a too-low message WITH `PossDupFlag=Y` and a valid
 /// `OrigSendingTime` is a benign duplicate - silently discarded (`Handled`),
-/// not dispatched, no admin reply, and NextNumIn unchanged. The
-/// `verify_header_*` test only pins the intermediate `VerifyError::Duplicate`.
+/// not dispatched, no admin reply, and NextNumIn unchanged.
 #[test]
 fn too_low_poss_dup_duplicate_is_discarded() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    storage.set_next_target_msg_seq_num(nz_seq(5)).unwrap();
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    driver
+        .storage_mut()
+        .set_next_target_msg_seq_num(nz_seq(5))
+        .unwrap();
     let mut msg = test_helpers::heartbeat(1, None);
     msg.set_sending_time(UtcTimestamp::now(TimePrecision::Nanos));
     msg.set_poss_dup_flag(Some(true));
     msg.set_orig_sending_time(Some(timestamp_offset_secs(-10)));
-    let result = accept_input(&mut engine, msg, &mut storage);
-    assert_matches!(result, InputResult::Handled);
-    assert!(!engine.should_disconnect());
-    assert!(engine.take_admin_output().is_none());
+
+    let out = driver.step_input(msg);
+
+    assert!(driver.session_end().is_none());
+    assert!(out.is_empty());
+    assert!(driver.handler().admin_in().is_empty());
+    assert!(driver.handler().input_errors().is_empty());
     // A duplicate must not advance NextNumIn.
-    assert_eq!(storage.next_target_msg_seq_num().get(), 5);
-}
-
-#[test]
-fn verify_header_wrong_sender_comp_id() {
-    let (engine, storage) = EngineBuilder::new().logged_on().build();
-    // Incoming message sender should be "TARGET" (our target), use "WRONG"
-    let mut msg = test_helpers::heartbeat(1, None);
-    msg.set_sender_comp_id(fix_str!("WRONG").to_owned());
-    let result = verify_test(&engine, &msg, &storage, true, true);
-    match result {
-        Err(VerifyError::Reject { error, .. }) => {
-            assert_eq!(
-                error,
-                ValidationError::CompIdMismatch {
-                    tag: 49,
-                    expected: fix_str!("TARGET").to_owned(),
-                }
-            );
-            assert_eq!(
-                error.reject_reason(),
-                Some(SessionRejectReasonBase::CompIdProblem.into())
-            );
-            assert_eq!(error.tag(), Some(49));
-        }
-        other => panic!("expected Reject, got {other:?}"),
-    }
-}
-
-#[test]
-fn verify_header_wrong_target_comp_id() {
-    let (engine, storage) = EngineBuilder::new().logged_on().build();
-    // Incoming message target should be "SENDER" (our sender), use "WRONG"
-    let mut msg = test_helpers::heartbeat(1, None);
-    msg.set_target_comp_id(fix_str!("WRONG").to_owned());
-    let result = verify_test(&engine, &msg, &storage, true, true);
-    match result {
-        Err(VerifyError::Reject { error, .. }) => {
-            assert_eq!(
-                error,
-                ValidationError::CompIdMismatch {
-                    tag: 56,
-                    expected: fix_str!("SENDER").to_owned(),
-                }
-            );
-            assert_eq!(
-                error.reject_reason(),
-                Some(SessionRejectReasonBase::CompIdProblem.into())
-            );
-            assert_eq!(error.tag(), Some(56));
-        }
-        other => panic!("expected Reject, got {other:?}"),
-    }
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 5);
 }
 
 /// Scenario 14: an in-sequence message
 /// with a wrong CompID is Rejected (`SessionRejectReason=CompIdProblem`),
 /// followed by a Logout + disconnect (CompID problems are fatal), and the
-/// in-sequence rejected message still advances NextNumIn. The `verify_header_*`
-/// tests only pin the intermediate `VerifyError::Reject`.
+/// in-sequence rejected message still advances NextNumIn.
 #[test]
 fn wrong_comp_id_rejects_then_logs_out_and_disconnects() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
     let mut msg = test_helpers::heartbeat(1, None);
     msg.set_sender_comp_id(fix_str!("WRONG").to_owned());
-    let result = accept_input(&mut engine, msg, &mut storage);
-    assert_matches!(result, InputResult::Handled);
+
+    let out = driver.step_input(msg);
+
     assert_eq!(
-        engine.session_end().map(|end| end.context),
+        driver.session_end().map(|end| end.context),
         Some(EndContext::Closing(SessionEndReason::InvalidCompId))
     );
-    assert!(engine.should_disconnect());
-
-    let reject = take_admin(&mut engine);
-    assert_msg_type(&reject, MsgTypeBase::Reject);
-    let AdminBase::Reject(rj) = as_admin(&reject) else {
+    assert_eq!(out.len(), 2);
+    assert_msg_type(&out[0], MsgTypeBase::Reject);
+    let AdminBase::Reject(rj) = as_admin(&out[0]) else {
         panic!("expected Reject");
     };
     assert_eq!(
         rj.session_reject_reason,
         Some(SessionRejectReasonBase::CompIdProblem.into())
     );
-    let logout = take_admin(&mut engine);
-    assert_msg_type(&logout, MsgTypeBase::Logout);
+    assert_msg_type(&out[1], MsgTypeBase::Logout);
     // The in-sequence rejected message still advances NextNumIn.
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
-}
-
-#[test]
-fn verify_header_stale_sending_time() {
-    let (engine, storage) = EngineBuilder::new()
-        .max_latency(Duration::from_secs(2))
-        .logged_on()
-        .build();
-    let mut msg = test_helpers::heartbeat(1, None);
-    // Set sending time 300 seconds in the past (well beyond 2s max_latency)
-    msg.set_sending_time(timestamp_offset_secs(-300));
-    let result = verify_test(&engine, &msg, &storage, true, true);
-    match result {
-        Err(VerifyError::Reject { error, .. }) => {
-            assert_eq!(
-                error,
-                ValidationError::SendingTimeAccuracy {
-                    max_latency: Duration::from_secs(2),
-                }
-            );
-            assert_eq!(
-                error.reject_reason(),
-                Some(SessionRejectReasonBase::SendingTimeAccuracyProblem.into())
-            );
-            assert_eq!(error.tag(), Some(52));
-        }
-        other => panic!("expected Reject, got {other:?}"),
-    }
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
 }
 
 /// Wire-level pin for Scenario 2(o): an in-sequence message whose
@@ -480,46 +386,39 @@ fn verify_header_stale_sending_time() {
 /// Reject that leaves the session established (FIX Session Layer Section 4.2.3).
 #[test]
 fn stale_sending_time_rejects_then_logs_out_and_disconnects() {
-    let (mut engine, mut storage) = EngineBuilder::new()
-        .max_latency(Duration::from_secs(2))
-        .logged_on()
-        .build();
+    let mut driver = EngineDriver::logged_on(SessionSettings {
+        max_latency: Some(Duration::from_secs(2)),
+        ..Default::default()
+    });
 
     // In-sequence Heartbeat (seq 1 == next_target) with a stale SendingTime.
     let mut msg = test_helpers::heartbeat(1, None);
     msg.set_sending_time(timestamp_offset_secs(-300));
 
-    let result = engine.on_input(msg, &mut storage).unwrap();
+    let out = driver.step_input(msg);
 
-    let InputResult::ValidationError { msg, failure } = result else {
-        panic!("expected validation failure");
-    };
-    assert_eq!(
-        failure.error,
-        ValidationError::SendingTimeAccuracy {
-            max_latency: Duration::from_secs(2),
-        }
+    assert_matches!(
+        driver.handler().input_errors(),
+        [RecordedInputError::Validation {
+            seq_num: 1,
+            error: ValidationError::SendingTimeAccuracy { max_latency },
+            ..
+        }] if *max_latency == Duration::from_secs(2)
     );
-    assert!(!engine.should_disconnect());
-    assert!(!engine.has_admin_output());
-    assert_eq!(storage.next_target_msg_seq_num().get(), 1);
-    engine
-        .process_validation_failure(msg, failure, &mut storage)
-        .unwrap();
+    assert!(driver.handler().admin_in().is_empty());
     assert_eq!(
-        engine.session_end().map(|end| end.context),
+        driver.session_end().map(|end| end.context),
         Some(EndContext::Closing(
             SessionEndReason::SendingTimeAccuracyProblem
         ))
     );
-    assert!(engine.should_disconnect());
     // The rejected in-sequence message still advances NextNumIn.
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
 
     // Reject(373=10) is emitted first, then the Logout(35=5).
-    let reject = take_admin(&mut engine);
-    assert_msg_type(&reject, MsgTypeBase::Reject);
-    let AdminBase::Reject(ref rj) = as_admin(&reject) else {
+    assert_eq!(out.len(), 2);
+    assert_msg_type(&out[0], MsgTypeBase::Reject);
+    let AdminBase::Reject(ref rj) = as_admin(&out[0]) else {
         panic!("expected Reject");
     };
     assert_eq!(
@@ -531,27 +430,8 @@ fn stale_sending_time_rejects_then_logs_out_and_disconnects() {
         rj.text.as_deref(),
         Some(fix_str!("SendingTime accuracy problem"))
     );
-    let logout = take_admin(&mut engine);
-    assert_matches!(as_admin(&logout), AdminBase::Logout(ref logout)
+    assert_matches!(as_admin(&out[1]), AdminBase::Logout(ref logout)
         if logout.text.as_deref() == Some(fix_str!("SendingTime accuracy problem")));
-}
-
-#[test]
-fn verify_header_before_logon_not_logon_msg() {
-    // Fresh engine (not logged on), non-Logon message -> InvalidLogonState
-    let (engine, storage) = EngineBuilder::new().build();
-    let msg = test_helpers::heartbeat(1, None);
-    let result = verify_test(&engine, &msg, &storage, true, true);
-    assert_matches!(result, Err(VerifyError::InvalidLogonState));
-}
-
-#[test]
-fn verify_header_logon_before_logon() {
-    // Fresh engine (not logged on), Logon message -> Ok
-    let (engine, storage) = EngineBuilder::new().build();
-    let msg = test_helpers::logon(1, fix_str!("TARGET"), fix_str!("SENDER"));
-    let result = verify_test(&engine, &msg, &storage, true, true);
-    assert_matches!(result, Ok(()));
 }
 
 /// SequenceReset<4> and Reject<3> are not special-cased out of the logon
@@ -595,47 +475,58 @@ fn verify_header_logon_before_logon() {
 #[case::logon_sent_application(true, test_helpers::new_order_single(1))]
 #[case::idle_logout(false, test_helpers::logout(1))]
 fn pre_logon_gate_exempts_no_message_type(#[case] logon_sent: bool, #[case] msg: Box<Message>) {
-    let (mut engine, mut storage) = EngineBuilder::new().build();
-    if logon_sent {
-        engine
-            .send_logon_request(&mut storage, SessionStart::Resume)
-            .unwrap();
-        drain_all_admin(&mut engine);
-    }
+    let mut driver = EngineDriver::new(SessionSettings::default());
+    let expected_sender = if logon_sent {
+        let _ = driver.open_initiator(SessionStart::Resume);
+        2
+    } else {
+        1
+    };
     let msg_type = SessionMessage::msg_type(&*msg);
 
-    let result = accept_input(&mut engine, msg, &mut storage);
+    let out = driver.step_input(msg);
 
-    assert_matches!(
-        result,
-        InputResult::Handled,
-        "{msg_type} (logon_sent={logon_sent})"
-    );
     assert_eq!(
-        engine.session_end().map(|end| end.context),
+        driver.session_end().map(|end| end.context),
         Some(EndContext::Closing(SessionEndReason::InvalidLogonState)),
         "{msg_type} (logon_sent={logon_sent})"
     );
-    assert_eq!(storage.next_target_msg_seq_num().get(), 1);
-    assert_eq!(storage.next_sender_msg_seq_num().get(), 1);
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 1);
+    assert_eq!(
+        driver.storage().next_sender_msg_seq_num().get(),
+        expected_sender
+    );
     assert!(
-        engine.take_admin_output().is_none(),
+        out.is_empty(),
         "{msg_type} (logon_sent={logon_sent}): nothing goes on the wire"
     );
 }
 
 #[rstest]
 fn pre_logon_gate_accepts_logon_response_or_refusal(
-    #[values(test_helpers::logon(1, fix_str!("TARGET"), fix_str!("SENDER")), test_helpers::logout(1))]
+    #[values(
+        test_helpers::logon(1, fix_str!("TARGET"), fix_str!("SENDER")),
+        test_helpers::logout(1)
+    )]
     msg: Box<Message>,
 ) {
-    let (mut engine, mut storage) = EngineBuilder::new().build();
-    engine
-        .send_logon_request(&mut storage, SessionStart::Resume)
-        .unwrap();
-    drain_all_admin(&mut engine);
+    let mut driver = EngineDriver::new(SessionSettings::default());
+    let _ = driver.open_initiator(SessionStart::Resume);
+    let msg_type = SessionMessage::msg_type(&*msg);
 
-    assert_matches!(verify_test(&engine, &msg, &storage, true, true), Ok(()));
+    let out = driver.step_input(msg);
+
+    assert!(driver.handler().input_errors().is_empty());
+    assert_eq!(driver.handler().admin_in(), &[(1, msg_type)]);
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
+    assert!(driver.session_end().is_none());
+    if msg_type == MsgTypeBase::Logout {
+        assert_eq!(out.len(), 1);
+        assert_msg_type(&out[0], MsgTypeBase::Logout);
+        assert!(driver.deadline(TimeoutEvent::PeerClose).is_some());
+    } else {
+        assert!(out.is_empty());
+    }
 }
 
 #[rstest]
@@ -646,11 +537,29 @@ fn logout_gate_accepts_inflight_recovery_messages(
     )]
     msg: Box<Message>,
 ) {
-    let (mut engine, storage) = EngineBuilder::new().logged_on().build();
-    engine.send_logout(None, None);
-    drain_all_admin(&mut engine);
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    let _ = driver.step_control(ControlMsg::Logout {
+        session_status: None,
+        text: None,
+        disconnect: false,
+    });
+    let msg_type = SessionMessage::msg_type(&*msg);
 
-    assert_matches!(verify_test(&engine, &msg, &storage, true, true), Ok(()));
+    let out = driver.step_input(msg);
+
+    assert!(out.is_empty());
+    assert!(driver.handler().input_errors().is_empty());
+    assert_eq!(driver.handler().admin_in(), &[(1, msg_type)]);
+    assert!(driver.session_end().is_none());
+    let expected_target = if msg_type == MsgTypeBase::SequenceReset {
+        100
+    } else {
+        2
+    };
+    assert_eq!(
+        driver.storage().next_target_msg_seq_num().get(),
+        expected_target
+    );
 }
 
 /// Negative control for the same arm: a `Logon<A>` is not traffic already
@@ -662,23 +571,24 @@ fn logout_gate_accepts_inflight_recovery_messages(
 /// would only consume a `MsgSeqNum` (Section 4.6.4).
 #[test]
 fn on_logon_while_logout_in_flight_disconnects() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    engine.send_logout(None, None);
-    drain_all_admin(&mut engine);
-    engine.mark_logout_written();
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    let _ = driver.step_control(ControlMsg::Logout {
+        session_status: None,
+        text: None,
+        disconnect: false,
+    });
 
-    let msg = test_helpers::logon(1, fix_str!("TARGET"), fix_str!("SENDER"));
-    assert_matches!(
-        accept_input(&mut engine, msg, &mut storage),
-        InputResult::Handled
-    );
+    let out = driver.step_input(test_helpers::logon(
+        1,
+        fix_str!("TARGET"),
+        fix_str!("SENDER"),
+    ));
     assert_eq!(
-        engine.session_end().map(|end| end.context),
+        driver.session_end().map(|end| end.context),
         Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
     );
-    assert!(engine.should_disconnect());
-    assert!(engine.take_admin_output().is_none());
-    assert!(engine.logout_deadline().is_some());
+    assert!(out.is_empty());
+    assert!(driver.deadline(TimeoutEvent::Logout).is_some());
 }
 
 /// A well-formed second `Logon<A>` over an established session, without
@@ -692,23 +602,29 @@ fn on_logon_while_logout_in_flight_disconnects() {
 /// `on_deserialize_error_with_header_logon_when_established_disconnects`.
 #[test]
 fn on_logon_second_logon_without_reset_flag_disconnects_silently() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    storage.set_next_target_msg_seq_num(nz_seq(5)).unwrap();
-    storage.set_next_sender_msg_seq_num(nz_seq(5)).unwrap();
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    driver
+        .storage_mut()
+        .set_next_target_msg_seq_num(nz_seq(5))
+        .unwrap();
+    driver
+        .storage_mut()
+        .set_next_sender_msg_seq_num(nz_seq(5))
+        .unwrap();
 
-    let msg = test_helpers::logon(5, fix_str!("TARGET"), fix_str!("SENDER"));
-    assert_matches!(
-        accept_input(&mut engine, msg, &mut storage),
-        InputResult::Handled
-    );
+    let out = driver.step_input(test_helpers::logon(
+        5,
+        fix_str!("TARGET"),
+        fix_str!("SENDER"),
+    ));
 
     assert_eq!(
-        engine.session_end().map(|end| end.context),
+        driver.session_end().map(|end| end.context),
         Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
     );
-    assert!(engine.take_admin_output().is_none(), "silent disconnect");
-    assert_eq!(storage.next_target_msg_seq_num().get(), 5);
-    assert_eq!(storage.next_sender_msg_seq_num().get(), 5);
+    assert!(out.is_empty(), "silent disconnect");
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 5);
+    assert_eq!(driver.storage().next_sender_msg_seq_num().get(), 5);
 }
 
 /// `MsgSeqNum(34)=0` names no message - numbering starts at 1 (FIX Session
@@ -724,25 +640,25 @@ fn on_logon_second_logon_without_reset_flag_disconnects_silently() {
 #[case(true, test_helpers::heartbeat(0, None))]
 #[case(false, test_helpers::logon(0, fix_str!("TARGET"), fix_str!("SENDER")))]
 fn msg_seq_num_zero_is_too_low(#[case] logged_on: bool, #[case] msg: Box<Message>) {
-    let mut builder = EngineBuilder::new();
-    if logged_on {
-        builder = builder.logged_on();
-    }
-    let (mut engine, mut storage) = builder.build();
+    let mut driver = if logged_on {
+        EngineDriver::logged_on(SessionSettings::default())
+    } else {
+        EngineDriver::new(SessionSettings::default())
+    };
 
-    assert_matches!(
-        accept_input(&mut engine, msg, &mut storage),
-        InputResult::Handled,
-        "logged_on={logged_on}"
-    );
+    let out = driver.step_input(msg);
 
     assert_eq!(
-        engine.session_end().map(|end| end.context),
+        driver.session_end().map(|end| end.context),
         Some(EndContext::Closing(SessionEndReason::MsgSeqNumTooLow)),
         "logged_on={logged_on}"
     );
-    let logout = take_admin(&mut engine);
-    let AdminBase::Logout(lo) = as_admin(&logout) else {
+    assert_eq!(
+        out.len(),
+        1,
+        "no Reject accompanies the Logout (logged_on={logged_on})"
+    );
+    let AdminBase::Logout(lo) = as_admin(&out[0]) else {
         panic!("expected Logout (logged_on={logged_on})");
     };
     assert_eq!(
@@ -753,9 +669,5 @@ fn msg_seq_num_zero_is_too_low(#[case] logged_on: bool, #[case] msg: Box<Message
         lo.text.as_deref(),
         Some(fix_str!("MsgSeqNum too low, expected 1, got 0"))
     );
-    assert!(
-        engine.take_admin_output().is_none(),
-        "no Reject accompanies the Logout (logged_on={logged_on})"
-    );
-    assert_eq!(storage.next_target_msg_seq_num().get(), 1);
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 1);
 }

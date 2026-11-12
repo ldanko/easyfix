@@ -9,55 +9,56 @@ use easyfix_core::{
 use easyfix_test_messages::Message;
 use rstest::rstest;
 
-use super::support::assert_msg_type;
+use super::support::{EngineDriver, RecordedInputError, assert_msg_type};
 use crate::{
     application::{EndContext, SessionEndReason},
-    engine::InputResult,
     initiator::SessionStart,
     messages_storage::MessagesStorage,
-    test_helpers,
-    test_helpers::{
-        EngineBuilder, as_admin, drain_all_admin, nz_seq, serialize_message, take_admin,
-    },
+    settings::SessionSettings,
+    test_helpers::{self, as_admin, nz_seq, serialize_message},
 };
 
 // --- on_deserialize_error ---
 
 #[test]
 fn on_deserialize_error_garbled() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    storage.set_next_target_msg_seq_num(nz_seq(5)).unwrap();
-    let error = DeserializeErrorKind::Garbled(GarbledReason::MessageNotWellFormed);
-    let result = engine
-        .on_deserialize_error(error.into(), &mut storage)
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    driver
+        .storage_mut()
+        .set_next_target_msg_seq_num(nz_seq(5))
         .unwrap();
-    // Garbled: return Error for app callback, no engine action
-    assert_matches!(result, InputResult::Error(..));
-    assert!(engine.take_admin_output().is_none());
-    assert!(!engine.should_disconnect());
+    let error = DeserializeErrorKind::Garbled(GarbledReason::MessageNotWellFormed);
+    let out = driver.step_deserialize_error(error.into());
+    assert_matches!(
+        driver.handler().input_errors(),
+        [RecordedInputError::Deserialize {
+            has_header: false,
+            ..
+        }]
+    );
+    assert!(out.is_empty());
+    assert!(driver.session_end().is_none());
     // A garbled message must NOT advance NextNumIn - it is logged and ignored,
     // and the resulting gap is recovered by ResendRequest once the next
     // well-formed message arrives (FIX Session Layer Section 4.5.2).
-    assert_eq!(storage.next_target_msg_seq_num().get(), 5);
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 5);
 }
 
 #[test]
 fn on_deserialize_error_logout_missing_seq_num() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
     let error = DeserializeErrorKind::Logout(LogoutReason::MsgSeqNumMissing);
-    let result = engine
-        .on_deserialize_error(error.into(), &mut storage)
-        .unwrap();
-    // Logout: send Logout, latch the dedicated disconnect reason, return Error
-    // for the app callback.
-    assert_matches!(result, InputResult::Error(_));
+    let out = driver.step_deserialize_error(error.into());
+    assert_matches!(
+        driver.handler().input_errors(),
+        [RecordedInputError::Deserialize { .. }]
+    );
     assert_eq!(
-        engine.session_end().map(|end| end.context),
+        driver.session_end().map(|end| end.context),
         Some(EndContext::Closing(SessionEndReason::MsgSeqNumNotFound))
     );
-    let logout_msg = take_admin(&mut engine);
-    assert_msg_type(&logout_msg, MsgTypeBase::Logout);
-    assert!(engine.should_disconnect());
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
 }
 
 /// Scenario 2(i): a recognized-but-wrong BeginString surfaces as a
@@ -66,20 +67,25 @@ fn on_deserialize_error_logout_missing_seq_num() {
 /// first-Logon case is handled separately (silent drop, Section 4.6.4).
 #[test]
 fn on_deserialize_error_logout_begin_string_mismatch() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
     let error = DeserializeErrorKind::Logout(LogoutReason::BeginStringMismatch);
-    let result = engine
-        .on_deserialize_error(error.into(), &mut storage)
-        .unwrap();
-    assert_matches!(result, InputResult::Error(..));
-    let logout_msg = take_admin(&mut engine);
-    assert_msg_type(&logout_msg, MsgTypeBase::Logout);
-    assert!(engine.should_disconnect());
+    let out = driver.step_deserialize_error(error.into());
+    assert_matches!(
+        driver.handler().input_errors(),
+        [RecordedInputError::Deserialize { .. }]
+    );
+    assert_eq!(
+        driver.session_end().map(|end| end.context),
+        Some(EndContext::Closing(SessionEndReason::InvalidBeginString))
+    );
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
 }
 
 /// Rebuild `bytes` with a different BeginString(8) value and a recomputed
 /// Checksum(10). BodyLength(9) is unaffected - it counts bytes after tag 9, and
 /// the body is unchanged.
+#[track_caller]
 fn with_begin_string(bytes: &[u8], new_ver: &[u8]) -> Vec<u8> {
     let first_soh = bytes.iter().position(|&b| b == b'\x01').expect("8= field");
     let mut out = Vec::new();
@@ -147,22 +153,25 @@ fn on_deserialize_error_reject_forwards_reason_and_increments_next_num_in(
     )]
     reason: SessionRejectReasonBase,
 ) {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    storage.set_next_target_msg_seq_num(nz_seq(5)).unwrap();
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    driver
+        .storage_mut()
+        .set_next_target_msg_seq_num(nz_seq(5))
+        .unwrap();
     let error = DeserializeErrorKind::Reject {
         msg_type: Some(fix_str!("D").to_owned()),
         seq_num: 5,
         tag: Some(44),
         reason: reason.into(),
     };
-    let result = engine
-        .on_deserialize_error(error.into(), &mut storage)
-        .unwrap();
-    // Reject: send Reject, return Error for app callback
-    assert_matches!(result, InputResult::Error(..));
-    let reject_msg = take_admin(&mut engine);
-    assert_msg_type(&reject_msg, MsgTypeBase::Reject);
-    let AdminBase::Reject(ref reject) = as_admin(&reject_msg) else {
+    let out = driver.step_deserialize_error(error.into());
+    assert_matches!(
+        driver.handler().input_errors(),
+        [RecordedInputError::Deserialize { .. }]
+    );
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Reject);
+    let AdminBase::Reject(ref reject) = as_admin(&out[0]) else {
         panic!("expected Reject");
     };
     assert_eq!(reject.ref_seq_num, 5);
@@ -174,11 +183,11 @@ fn on_deserialize_error_reject_forwards_reason_and_increments_next_num_in(
         "reject reason must be forwarded verbatim ({reason:?})",
     );
     assert_eq!(
-        storage.next_target_msg_seq_num().get(),
+        driver.storage().next_target_msg_seq_num().get(),
         6,
         "NextNumIn must be incremented after in-sequence Reject ({reason:?})",
     );
-    assert!(!engine.should_disconnect());
+    assert!(driver.session_end().is_none());
 }
 
 /// Test Cases Scenario 1S(d): an invalid Logon(35=A) received by an acceptor
@@ -187,7 +196,7 @@ fn on_deserialize_error_reject_forwards_reason_and_increments_next_num_in(
 /// disconnect.
 #[test]
 fn on_deserialize_error_invalid_logon_escalates_when_idle() {
-    let (mut engine, mut storage) = EngineBuilder::new().build();
+    let mut driver = EngineDriver::new(SessionSettings::default());
     let error = DeserializeErrorKind::Reject {
         msg_type: Some(fix_str!("A").to_owned()),
         seq_num: 1,
@@ -195,52 +204,61 @@ fn on_deserialize_error_invalid_logon_escalates_when_idle() {
         reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
     };
     let expected_text = error.to_string();
-    let result = engine
-        .on_deserialize_error(error.into(), &mut storage)
-        .unwrap();
-    assert_matches!(result, InputResult::Error(..));
-    let reject_msg = take_admin(&mut engine);
-    assert_matches!(as_admin(&reject_msg), AdminBase::Reject(reject)
+    let out = driver.step_deserialize_error(error.into());
+    assert_matches!(
+        driver.handler().input_errors(),
+        [RecordedInputError::Deserialize { .. }]
+    );
+    assert_eq!(out.len(), 2);
+    assert_matches!(as_admin(&out[0]), AdminBase::Reject(reject)
         if reject.text.as_deref().unwrap().as_bytes() == expected_text.as_bytes());
-    let logout_msg = take_admin(&mut engine);
-    assert_msg_type(&logout_msg, MsgTypeBase::Logout);
-    let AdminBase::Logout(ref logout) = as_admin(&logout_msg) else {
+    assert_msg_type(&out[1], MsgTypeBase::Logout);
+    let AdminBase::Logout(ref logout) = as_admin(&out[1]) else {
         panic!("expected Logout");
     };
     assert_eq!(
         logout.text.as_deref().unwrap().as_bytes(),
         expected_text.as_bytes()
     );
-    assert!(!engine.has_admin_output());
-    assert!(engine.should_disconnect());
+    assert_eq!(
+        driver.session_end().map(|end| end.context),
+        Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
+    );
     // The in-sequence rejected Logon still advances NextNumIn
     // (FIX Session Layer Section 4.5.4).
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
 }
 
 /// Without a recovered header, SequenceReset retains the conservative
 /// in-sequence consumption rule, unlike the validated-header path.
 #[test]
 fn on_deserialize_error_headerless_sequence_reset_consumes_expected_number() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    storage.set_next_target_msg_seq_num(nz_seq(5)).unwrap();
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    driver
+        .storage_mut()
+        .set_next_target_msg_seq_num(nz_seq(5))
+        .unwrap();
     let error = DeserializeErrorKind::Reject {
         msg_type: Some(fix_str!("4").to_owned()),
         seq_num: 5,
         tag: Some(49),
         reason: SessionRejectReasonBase::TagAppearsMoreThanOnce.into(),
     };
-    let result = engine
-        .on_deserialize_error(error.into(), &mut storage)
-        .unwrap();
-    assert_matches!(result, InputResult::Error(error) if error.header.is_none());
-    assert_matches!(as_admin(&take_admin(&mut engine)), AdminBase::Reject(reject)
+    let out = driver.step_deserialize_error(error.into());
+    assert_matches!(
+        driver.handler().input_errors(),
+        [RecordedInputError::Deserialize {
+            has_header: false,
+            ..
+        }]
+    );
+    assert_eq!(out.len(), 1);
+    assert_matches!(as_admin(&out[0]), AdminBase::Reject(reject)
         if reject.ref_seq_num == 5 && reject.ref_tag_id == Some(49)
         && reject.ref_msg_type.as_deref() == Some(fix_str!("4"))
         && reject.session_reject_reason == Some(SessionRejectReasonBase::TagAppearsMoreThanOnce.into()));
-    assert_eq!(storage.next_target_msg_seq_num().get(), 6);
-    assert!(!engine.has_admin_output());
-    assert!(!engine.should_disconnect());
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 6);
+    assert!(driver.session_end().is_none());
 }
 
 /// Scenario 1S(d), initiator side: our Logon is out, the peer's Logon
@@ -248,11 +266,8 @@ fn on_deserialize_error_headerless_sequence_reset_consumes_expected_number() {
 /// not linger waiting for the logon timeout: Reject, Logout, disconnect.
 #[test]
 fn on_deserialize_error_invalid_logon_escalates_when_logon_sent() {
-    let (mut engine, mut storage) = EngineBuilder::new().build();
-    engine
-        .send_logon_request(&mut storage, SessionStart::Resume)
-        .unwrap();
-    drain_all_admin(&mut engine);
+    let mut driver = EngineDriver::new(SessionSettings::default());
+    let _ = driver.open_initiator(SessionStart::Resume);
 
     let error = DeserializeErrorKind::Reject {
         msg_type: Some(fix_str!("A").to_owned()),
@@ -260,15 +275,18 @@ fn on_deserialize_error_invalid_logon_escalates_when_logon_sent() {
         tag: Some(98),
         reason: SessionRejectReasonBase::IncorrectDataFormatForValue.into(),
     };
-    let result = engine
-        .on_deserialize_error(error.into(), &mut storage)
-        .unwrap();
-    assert_matches!(result, InputResult::Error(..));
-    let reject_msg = take_admin(&mut engine);
-    assert_msg_type(&reject_msg, MsgTypeBase::Reject);
-    let logout_msg = take_admin(&mut engine);
-    assert_msg_type(&logout_msg, MsgTypeBase::Logout);
-    assert!(engine.should_disconnect());
+    let out = driver.step_deserialize_error(error.into());
+    assert_matches!(
+        driver.handler().input_errors(),
+        [RecordedInputError::Deserialize { .. }]
+    );
+    assert_eq!(out.len(), 2);
+    assert_msg_type(&out[0], MsgTypeBase::Reject);
+    assert_msg_type(&out[1], MsgTypeBase::Logout);
+    assert_eq!(
+        driver.session_end().map(|end| end.context),
+        Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
+    );
 }
 
 /// A spurious second `Logon<A>` is barred once established, and a decode
@@ -278,21 +296,22 @@ fn on_deserialize_error_invalid_logon_escalates_when_logon_sent() {
 /// the two used to disagree, the header-less one Rejecting and staying up.
 #[test]
 fn on_deserialize_error_logon_when_established_disconnects() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
     let error = DeserializeErrorKind::Reject {
         msg_type: Some(fix_str!("A").to_owned()),
         seq_num: 1,
         tag: Some(1137),
         reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
     };
-    let result = engine
-        .on_deserialize_error(error.into(), &mut storage)
-        .unwrap();
-    assert_matches!(result, InputResult::Handled);
-    assert!(engine.should_disconnect());
+    let out = driver.step_deserialize_error(error.into());
+    assert!(driver.handler().input_errors().is_empty());
+    assert_eq!(
+        driver.session_end().map(|end| end.context),
+        Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
+    );
     assert!(
-        engine.take_admin_output().is_none(),
-        "\u{a7}4.3.1: terminate without Logout, and no Reject to a barred message"
+        out.is_empty(),
+        "§4.3.1: terminate without Logout, and no Reject to a barred message"
     );
 }
 
@@ -302,20 +321,21 @@ fn on_deserialize_error_logon_when_established_disconnects() {
 /// either - that mandate needs a confirmed 35=A.
 #[test]
 fn on_deserialize_error_unknown_msg_type_pre_logon_disconnects() {
-    let (mut engine, mut storage) = EngineBuilder::new().build();
+    let mut driver = EngineDriver::new(SessionSettings::default());
     let error = DeserializeErrorKind::Reject {
         msg_type: None,
         seq_num: 1,
         tag: None,
         reason: SessionRejectReasonBase::RequiredTagMissing.into(),
     };
-    let result = engine
-        .on_deserialize_error(error.into(), &mut storage)
-        .unwrap();
-    assert_matches!(result, InputResult::Handled);
-    assert!(engine.should_disconnect());
-    assert!(engine.take_admin_output().is_none());
-    assert_eq!(storage.next_target_msg_seq_num().get(), 1);
+    let out = driver.step_deserialize_error(error.into());
+    assert!(driver.handler().input_errors().is_empty());
+    assert_eq!(
+        driver.session_end().map(|end| end.context),
+        Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
+    );
+    assert!(out.is_empty());
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 1);
 }
 
 /// The other half of the unresolvable-MsgType rule: once established there
@@ -323,21 +343,21 @@ fn on_deserialize_error_unknown_msg_type_pre_logon_disconnects() {
 /// stands.
 #[test]
 fn on_deserialize_error_unknown_msg_type_rejects_when_established() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
     let error = DeserializeErrorKind::Reject {
         msg_type: None,
         seq_num: 1,
         tag: None,
         reason: SessionRejectReasonBase::RequiredTagMissing.into(),
     };
-    let result = engine
-        .on_deserialize_error(error.into(), &mut storage)
-        .unwrap();
-    assert_matches!(result, InputResult::Error(..));
-    let reject_msg = take_admin(&mut engine);
-    assert_msg_type(&reject_msg, MsgTypeBase::Reject);
-    assert!(engine.take_admin_output().is_none(), "no Logout expected");
-    assert!(!engine.should_disconnect());
+    let out = driver.step_deserialize_error(error.into());
+    assert_matches!(
+        driver.handler().input_errors(),
+        [RecordedInputError::Deserialize { .. }]
+    );
+    assert_eq!(out.len(), 1, "Reject only, no Logout expected");
+    assert_msg_type(&out[0], MsgTypeBase::Reject);
+    assert!(driver.session_end().is_none());
 }
 
 /// The gap this closes: in `LogonSent` only `Logon<A>` and `Logout<5>` are
@@ -347,11 +367,8 @@ fn on_deserialize_error_unknown_msg_type_rejects_when_established() {
 /// persisted store, while its well-formed twin was disconnected outright.
 #[test]
 fn on_deserialize_error_non_logon_in_logon_sent_disconnects() {
-    let (mut engine, mut storage) = EngineBuilder::new().build();
-    engine
-        .send_logon_request(&mut storage, SessionStart::Resume)
-        .unwrap();
-    drain_all_admin(&mut engine);
+    let mut driver = EngineDriver::new(SessionSettings::default());
+    let _ = driver.open_initiator(SessionStart::Resume);
 
     let error = DeserializeErrorKind::Reject {
         msg_type: Some(fix_str!("0").to_owned()),
@@ -359,16 +376,17 @@ fn on_deserialize_error_non_logon_in_logon_sent_disconnects() {
         tag: Some(112),
         reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
     };
-    let result = engine
-        .on_deserialize_error(error.into(), &mut storage)
-        .unwrap();
-    assert_matches!(result, InputResult::Handled);
-    assert!(engine.should_disconnect());
+    let out = driver.step_deserialize_error(error.into());
+    assert!(driver.handler().input_errors().is_empty());
+    assert_eq!(
+        driver.session_end().map(|end| end.context),
+        Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
+    );
     assert!(
-        engine.take_admin_output().is_none(),
+        out.is_empty(),
         "no Reject to a peer that has not completed logon"
     );
-    assert_eq!(storage.next_target_msg_seq_num().get(), 1);
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 1);
 }
 
 /// `Logout<5>` IS permitted in `LogonSent`, so a damaged one keeps the
@@ -376,11 +394,8 @@ fn on_deserialize_error_non_logon_in_logon_sent_disconnects() {
 /// `check_logon_state`, not blanket-disconnect every non-Logon.
 #[test]
 fn on_deserialize_error_logout_in_logon_sent_rejects() {
-    let (mut engine, mut storage) = EngineBuilder::new().build();
-    engine
-        .send_logon_request(&mut storage, SessionStart::Resume)
-        .unwrap();
-    drain_all_admin(&mut engine);
+    let mut driver = EngineDriver::new(SessionSettings::default());
+    let _ = driver.open_initiator(SessionStart::Resume);
 
     let error = DeserializeErrorKind::Reject {
         msg_type: Some(fix_str!("5").to_owned()),
@@ -388,14 +403,15 @@ fn on_deserialize_error_logout_in_logon_sent_rejects() {
         tag: Some(58),
         reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
     };
-    let result = engine
-        .on_deserialize_error(error.into(), &mut storage)
-        .unwrap();
-    assert_matches!(result, InputResult::Error(..));
-    let reject_msg = take_admin(&mut engine);
-    assert_msg_type(&reject_msg, MsgTypeBase::Reject);
-    assert!(!engine.should_disconnect());
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
+    let out = driver.step_deserialize_error(error.into());
+    assert_matches!(
+        driver.handler().input_errors(),
+        [RecordedInputError::Deserialize { .. }]
+    );
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Reject);
+    assert!(driver.session_end().is_none());
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
 }
 
 /// A field-invalid message whose MsgSeqNum is *not* in sequence (too high) must
@@ -403,18 +419,23 @@ fn on_deserialize_error_logout_in_logon_sent_rejects() {
 /// in-sequence message parses. Guards against a naive unconditional increment.
 #[test]
 fn on_deserialize_error_reject_does_not_increment_when_out_of_sequence() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    storage.set_next_target_msg_seq_num(nz_seq(5)).unwrap();
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    driver
+        .storage_mut()
+        .set_next_target_msg_seq_num(nz_seq(5))
+        .unwrap();
     let error = DeserializeErrorKind::Reject {
         msg_type: Some(fix_str!("D").to_owned()),
         seq_num: 8, // too high - a gap is present
         tag: Some(44),
         reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
     };
-    let result = engine
-        .on_deserialize_error(error.into(), &mut storage)
-        .unwrap();
-    assert_matches!(result, InputResult::Error(..));
-    let _ = take_admin(&mut engine); // drain the Reject
-    assert_eq!(storage.next_target_msg_seq_num().get(), 5);
+    let out = driver.step_deserialize_error(error.into());
+    assert_matches!(
+        driver.handler().input_errors(),
+        [RecordedInputError::Deserialize { .. }]
+    );
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Reject);
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 5);
 }

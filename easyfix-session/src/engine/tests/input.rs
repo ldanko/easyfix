@@ -3,32 +3,27 @@ use std::{assert_matches, borrow::Cow};
 use easyfix_core::{
     base_messages::{AdminBase, MsgTypeBase, SessionRejectReasonBase, SessionStatusBase},
     fix_str,
+    message::HeaderAccess,
 };
 use easyfix_test_messages::Message;
 use rstest::rstest;
 
-use super::support::assert_msg_type;
+use super::support::{EngineDriver, RecordedInputError, assert_msg_type};
 use crate::{
     application::{EndContext, InputAction, SessionEndReason, ValidationError},
-    engine::InputResult,
     messages_storage::MessagesStorage,
-    test_helpers,
-    test_helpers::{
-        EngineBuilder, FailingStorage, FailureTiming, StorageOp, accept_input, as_admin,
-        dispatch_app_for_action, take_admin,
-    },
+    settings::SessionSettings,
+    test_helpers::{self, FailingStorage, FailureTiming, StorageOp, as_admin},
 };
 
 // --- Reject ---
 
 #[test]
 fn on_reject_normal() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    let msg = test_helpers::reject(1, 1);
-    let result = accept_input(&mut engine, msg, &mut storage);
-    assert_matches!(result, InputResult::Handled);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
-    assert!(engine.take_admin_output().is_none());
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    let out = driver.step_input(test_helpers::reject(1, 1));
+    assert!(out.is_empty());
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
 }
 
 #[rstest]
@@ -41,30 +36,21 @@ fn target_counter_failures_stop_admin_processing_and_future_dispatch(
     )]
     msg: Box<Message>,
 ) {
-    let (mut engine, _) = EngineBuilder::new().logged_on().build();
     let mut storage = FailingStorage::new();
     storage.fail_on(StorageOp::SetTarget, 1, timing);
-    let InputResult::AdminMsg(msg) = engine.on_input(msg, &mut storage).unwrap() else {
-        panic!("expected admin")
-    };
-    assert!(
-        engine
-            .process_admin_input(msg, InputAction::Accept, &mut storage)
-            .is_err()
-    );
-    assert!(engine.has_fatal_error());
+    let mut driver = EngineDriver::logged_on_with_storage(SessionSettings::default(), storage);
+
+    let out = driver.step_input(msg);
+    assert!(out.is_empty());
     assert_eq!(
-        engine.session_end().map(|end| end.context),
+        driver.session_end().map(|end| end.context),
         Some(EndContext::Closing(SessionEndReason::StorageError))
     );
-    assert!(!engine.has_admin_output());
-    assert!(engine.next_queued_message(&mut storage).is_err());
-    engine.end_session_if_target_numbering_exhausted(&storage);
-    assert!(
-        engine
-            .on_input(test_helpers::heartbeat(2, None), &mut storage)
-            .is_err()
-    );
+
+    // Subsequent inputs must not touch the failed storage (FailingStorage
+    // panics if any storage method is called after a failure).
+    let out = driver.step_input(test_helpers::heartbeat(2, None));
+    assert!(out.is_empty());
 }
 
 #[rstest]
@@ -81,18 +67,16 @@ fn target_counter_failure_stops_application_action_before_reply(
     )]
     action: InputAction,
 ) {
-    let (mut engine, _) = EngineBuilder::new().logged_on().build();
     let mut storage = FailingStorage::new();
     storage.fail_on(StorageOp::SetTarget, 1, timing);
-    assert!(
-        engine
-            .process_app_input(1, MsgTypeBase::Heartbeat.into(), action, &mut storage)
-            .is_err()
-    );
-    assert!(!engine.has_admin_output());
-    assert!(engine.has_fatal_error());
+    let mut driver = EngineDriver::logged_on_with_storage(SessionSettings::default(), storage);
+    driver.handler_mut().push_app_action(action);
+
+    let out = driver.step_input(test_helpers::new_order_single(1));
+    assert!(out.is_empty());
+    assert_eq!(driver.handler().app_in().len(), 1);
     assert_eq!(
-        engine.session_end().map(|end| end.context),
+        driver.session_end().map(|end| end.context),
         Some(EndContext::Closing(SessionEndReason::StorageError))
     );
 }
@@ -100,93 +84,84 @@ fn target_counter_failure_stops_application_action_before_reply(
 // --- on_input ---
 
 #[test]
-fn on_input_app_message() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    let msg = test_helpers::new_order_single(1);
-    let result = engine.on_input(msg, &mut storage).unwrap();
-    assert_matches!(result, InputResult::AppMsg(_));
-    // Target seq NOT incremented yet - on_input_action(Accept) does it
-    assert_eq!(storage.next_target_msg_seq_num().get(), 1);
-}
-
-#[test]
 fn on_input_app_message_too_high() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
     // msg seq=5, target expects 1 -> too high
-    let msg = test_helpers::new_order_single(5);
-    let result = engine.on_input(msg, &mut storage).unwrap();
-    assert_matches!(result, InputResult::Handled);
-    assert_eq!(engine.queued_count(), 1);
+    let out = driver.step_input(test_helpers::new_order_single(5));
+    assert!(driver.handler().app_in().is_empty());
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 1);
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::ResendRequest);
+    let AdminBase::ResendRequest(ref rr) = as_admin(&out[0]) else {
+        panic!("expected ResendRequest");
+    };
+    assert_eq!(rr.begin_seq_no, 1);
+    assert_eq!(rr.end_seq_no, 4);
 
-    // ResendRequest in admin_output
-    let rr_msg = take_admin(&mut engine);
-    assert_msg_type(&rr_msg, MsgTypeBase::ResendRequest);
+    // Closing the gap delivers the parked app message.
+    for seq in 1..=4 {
+        assert!(
+            driver
+                .step_input(test_helpers::heartbeat(seq, None))
+                .is_empty()
+        );
+    }
+    assert_eq!(driver.handler().app_in().len(), 1);
+    assert_eq!(driver.handler().app_in()[0].msg_seq_num(), 5);
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 6);
 }
 
 #[test]
 fn on_input_before_logon() {
     // Not logged on, non-Logon message -> Disconnect
-    let (mut engine, mut storage) = EngineBuilder::new().build();
-    let msg = test_helpers::heartbeat(1, None);
-    let result = engine.on_input(msg, &mut storage).unwrap();
-    let InputResult::ValidationError { msg, failure } = result else {
-        panic!("expected validation failure");
-    };
-    assert_eq!(failure.error, ValidationError::UnexpectedMessage);
-    assert!(!engine.should_disconnect());
-    assert!(!engine.has_admin_output());
-    assert_eq!(storage.next_target_msg_seq_num().get(), 1);
-    engine
-        .process_validation_failure(msg, failure, &mut storage)
-        .unwrap();
+    let mut driver = EngineDriver::new(SessionSettings::default());
+    let out = driver.step_input(test_helpers::heartbeat(1, None));
+    assert_matches!(
+        driver.handler().input_errors(),
+        [RecordedInputError::Validation {
+            seq_num: 1,
+            error: ValidationError::UnexpectedMessage,
+            ..
+        }]
+    );
+    assert!(driver.handler().admin_in().is_empty());
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 1);
     assert_eq!(
-        engine.session_end().map(|end| end.context),
+        driver.session_end().map(|end| end.context),
         Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
     );
     // Scenario 2S: the InvalidLogonState abort disconnects *without*
     // emitting a Logout or Reject - nothing precedes the bare disconnect.
-    assert!(engine.take_admin_output().is_none());
+    assert!(out.is_empty());
 }
 
-// --- process_app_input ---
+// --- application input actions ---
 
 #[test]
 fn process_app_input_accept() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    let msg = test_helpers::new_order_single(1);
-    let (ref_seq_num, ref_msg_type) = dispatch_app_for_action(&mut engine, msg, &mut storage);
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    driver.handler_mut().push_app_action(InputAction::Accept);
 
-    let result = engine
-        .process_app_input(ref_seq_num, ref_msg_type, InputAction::Accept, &mut storage)
-        .unwrap();
-    assert_matches!(result, InputResult::Handled);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
+    let out = driver.step_input(test_helpers::new_order_single(1));
+    assert!(out.is_empty());
+    assert_eq!(driver.handler().app_in().len(), 1);
+    assert_eq!(driver.handler().app_in()[0].msg_seq_num(), 1);
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
 }
 
 #[test]
 fn process_app_input_reject() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    let msg = test_helpers::new_order_single(1);
-    let (ref_seq_num, ref_msg_type) = dispatch_app_for_action(&mut engine, msg, &mut storage);
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    driver.handler_mut().push_app_action(InputAction::Reject {
+        reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
+        text: Some(Cow::Borrowed(fix_str!("bad value"))),
+        tag: Some(44),
+    });
 
-    let result = engine
-        .process_app_input(
-            ref_seq_num,
-            ref_msg_type,
-            InputAction::Reject {
-                reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
-                text: Some(Cow::Borrowed(fix_str!("bad value"))),
-                tag: Some(44),
-            },
-            &mut storage,
-        )
-        .unwrap();
-    assert_matches!(result, InputResult::Handled);
-
-    // Reject in admin_output
-    let reject_msg = take_admin(&mut engine);
-    assert_msg_type(&reject_msg, MsgTypeBase::Reject);
-    let AdminBase::Reject(ref reject) = as_admin(&reject_msg) else {
+    let out = driver.step_input(test_helpers::new_order_single(1));
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Reject);
+    let AdminBase::Reject(ref reject) = as_admin(&out[0]) else {
         panic!("expected Reject");
     };
     assert_eq!(
@@ -194,36 +169,27 @@ fn process_app_input_reject() {
         Some(SessionRejectReasonBase::ValueIsIncorrect.into())
     );
     assert_eq!(reject.ref_seq_num, 1);
+    assert_eq!(reject.ref_tag_id, Some(44));
+    assert_eq!(reject.text.as_deref(), Some(fix_str!("bad value")));
 
-    // Target seq incremented
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
+    // Target seq incremented.
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
 }
 
 #[test]
 fn process_app_input_logout_with_disconnect() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    let msg = test_helpers::new_order_single(1);
-    let (ref_seq_num, ref_msg_type) = dispatch_app_for_action(&mut engine, msg, &mut storage);
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    driver.handler_mut().push_app_action(InputAction::Logout {
+        session_status: None,
+        text: Some(Cow::Borrowed(fix_str!("bad credentials"))),
+        disconnect: true,
+    });
 
-    let result = engine
-        .process_app_input(
-            ref_seq_num,
-            ref_msg_type,
-            InputAction::Logout {
-                session_status: None,
-                text: Some(Cow::Borrowed(fix_str!("bad credentials"))),
-                disconnect: true,
-            },
-            &mut storage,
-        )
-        .unwrap();
-
-    let logout_msg = take_admin(&mut engine);
-    assert_msg_type(&logout_msg, MsgTypeBase::Logout);
-    assert!(engine.should_disconnect());
-    assert_matches!(result, InputResult::Handled);
+    let out = driver.step_input(test_helpers::new_order_single(1));
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
     assert_eq!(
-        engine.session_end().map(|end| end.context),
+        driver.session_end().map(|end| end.context),
         Some(EndContext::Closing(
             SessionEndReason::ApplicationForcedDisconnect
         ))
@@ -231,7 +197,7 @@ fn process_app_input_logout_with_disconnect() {
     // The refused message was still received: a reconnecting peer carries on
     // from 2, and expecting 1 again would draw a resend of what the
     // application already saw.
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
 }
 
 /// `Logout { disconnect: false }` starts the logout exchange, and the peer's
@@ -240,66 +206,46 @@ fn process_app_input_logout_with_disconnect() {
 /// exchange stalls on a ResendRequest the peer never answers.
 #[test]
 fn process_app_input_logout_without_disconnect() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    let msg = test_helpers::new_order_single(1);
-    let (ref_seq_num, ref_msg_type) = dispatch_app_for_action(&mut engine, msg, &mut storage);
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    driver.handler_mut().push_app_action(InputAction::Logout {
+        session_status: Some(SessionStatusBase::SessionLogoutComplete.into()),
+        text: None,
+        disconnect: false,
+    });
 
-    let result = engine
-        .process_app_input(
-            ref_seq_num,
-            ref_msg_type,
-            InputAction::Logout {
-                session_status: Some(SessionStatusBase::SessionLogoutComplete.into()),
-                text: None,
-                disconnect: false,
-            },
-            &mut storage,
-        )
-        .unwrap();
-
-    let logout_msg = take_admin(&mut engine);
-    assert_msg_type(&logout_msg, MsgTypeBase::Logout);
-    // Does NOT disconnect
-    assert!(!engine.should_disconnect());
-    assert_matches!(result, InputResult::Handled);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
+    let out = driver.step_input(test_helpers::new_order_single(1));
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
+    assert!(driver.session_end().is_none());
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
 
     // The peer's Logout response, numbered right after the refused message,
     // is in sequence and completes the exchange.
-    let response = accept_input(&mut engine, test_helpers::logout(2), &mut storage);
-    assert_matches!(response, InputResult::Handled);
-    assert_eq!(
-        engine.session_end().map(|end| end.context),
-        Some(EndContext::LocalLogout)
-    );
+    let out = driver.step_input(test_helpers::logout(2));
     assert!(
-        engine.take_admin_output().is_none(),
+        out.is_empty(),
         "no ResendRequest: the refused message's number was consumed"
+    );
+    assert_eq!(
+        driver.session_end().map(|end| end.context),
+        Some(EndContext::LocalLogout)
     );
 }
 
 #[test]
 fn process_app_input_disconnect() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    let msg = test_helpers::new_order_single(1);
-    let (ref_seq_num, ref_msg_type) = dispatch_app_for_action(&mut engine, msg, &mut storage);
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    driver
+        .handler_mut()
+        .push_app_action(InputAction::Disconnect);
 
-    let result = engine
-        .process_app_input(
-            ref_seq_num,
-            ref_msg_type,
-            InputAction::Disconnect,
-            &mut storage,
-        )
-        .unwrap();
-    assert!(engine.should_disconnect());
-    assert_matches!(result, InputResult::Handled);
+    let out = driver.step_input(test_helpers::new_order_single(1));
+    assert!(out.is_empty());
     assert_eq!(
-        engine.session_end().map(|end| end.context),
+        driver.session_end().map(|end| end.context),
         Some(EndContext::Closing(
             SessionEndReason::ApplicationForcedDisconnect
         ))
     );
-    assert!(engine.take_admin_output().is_none());
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
 }

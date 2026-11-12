@@ -7,6 +7,9 @@
 // take_pending clears the dirty flag before the transport write. The IO loop
 // must complete that write before permitting another serialization.
 
+#[cfg(test)]
+mod tests;
+
 pub(super) struct ScratchBuffer {
     buf: Box<[u8]>,
     /// Tracks whether `buf` holds bytes still pending a TCP write.

@@ -5,37 +5,44 @@ use easyfix_core::{
     basic_types::{FixStr, FixString},
     fix_str,
     message::SessionMessage,
-    serializer::SerializeError,
 };
 use easyfix_test_messages::Message;
 use rstest::rstest;
 use tokio::time::{Duration, advance};
 
-use super::{resend_support::assert_resend_request, support::assert_msg_type};
+use super::{
+    resend_support::assert_single_resend_request,
+    support::{EngineDriver, TimeoutEvent, assert_msg_type},
+};
 use crate::{
     application::{EndContext, SessionEndReason, Termination, TimeoutKind},
-    engine::{InputResult, LogonState},
     initiator::SessionStart,
+    io::ControlMsg,
     messages_storage::MessagesStorage,
-    test_helpers,
-    test_helpers::{EngineBuilder, accept_input, as_admin, drain_all_admin, take_admin},
+    settings::SessionSettings,
+    test_helpers::{self, as_admin},
 };
 
-#[test]
-fn send_logout_produces_logout_in_admin_output() {
-    let (mut engine, _store) = EngineBuilder::new().logged_on().build();
-    engine.send_logout(None, None);
-    let msg = take_admin(&mut engine);
-    assert_msg_type(&msg, MsgTypeBase::Logout);
+#[derive(Clone, Copy, Debug)]
+enum PreLogoutState {
+    Idle,
+    LogonSent,
+    Established,
+    ResetProbe,
 }
 
 #[test]
-fn send_logout_with_text() {
-    let (mut engine, _store) = EngineBuilder::new().logged_on().build();
+fn control_logout_produces_logout_with_text() {
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
     let text = FixString::from_ascii_lossy(b"Goodbye".to_vec());
-    engine.send_logout(None, Some(Cow::Owned(text)));
-    let msg = take_admin(&mut engine);
-    let AdminBase::Logout(logout) = as_admin(&msg) else {
+    let out = driver.step_control(ControlMsg::Logout {
+        session_status: None,
+        text: Some(Cow::Owned(text)),
+        disconnect: false,
+    });
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
+    let AdminBase::Logout(logout) = as_admin(&out[0]) else {
         panic!("expected Logout");
     };
     assert_eq!(logout.text.as_deref(), Some(fix_str!("Goodbye")));
@@ -51,20 +58,23 @@ fn send_logout_omits_empty_text(
         FixStr,
     >,
 ) {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    engine.send_logout(None, Some(text));
-    let mut msg = take_admin(&mut engine);
-    let AdminBase::Logout(logout) = as_admin(&msg) else {
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    let out = driver.step_control(ControlMsg::Logout {
+        session_status: None,
+        text: Some(text),
+        disconnect: false,
+    });
+    assert_eq!(out.len(), 1);
+    let AdminBase::Logout(logout) = as_admin(&out[0]) else {
         panic!("expected Logout");
     };
     assert_eq!(logout.text, None, "empty Text(58) must be omitted");
 
-    engine.fill_header(&mut msg, &mut storage).unwrap();
-    let bytes = test_helpers::serialize_message(&msg);
+    let bytes = &driver.last_raw_wire()[0];
     assert!(
         !bytes.windows(4).any(|w| w == b"\x0158="),
         "no Text(58) field may reach the wire: {:?}",
-        String::from_utf8_lossy(&bytes)
+        String::from_utf8_lossy(bytes)
     );
 }
 
@@ -76,33 +86,36 @@ fn send_logout_omits_empty_text(
 /// Section 4.6, Figure 9; Test Cases Scenario 13(b)). App traffic is over.
 #[test]
 fn on_logout_request() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    let msg = test_helpers::logout(1);
-    let before = engine.timer_backend().now();
-    let result = accept_input(&mut engine, msg, &mut storage);
-    let after = engine.timer_backend().now();
-    assert_matches!(result, InputResult::Handled);
-    assert!(!engine.should_disconnect());
-    assert!(engine.should_leave_loop());
-    assert!(!engine.is_logged_on());
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    let budget = SessionSettings::default().auto_disconnect_after_no_logout;
+    let before = driver.now();
+    let out = driver.step_input(test_helpers::logout(1));
+    let after = driver.now();
 
-    let deadline = engine
-        .awaiting_peer_close()
+    assert!(driver.session_end().is_none());
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
+
+    let deadline = driver
+        .deadline(TimeoutEvent::PeerClose)
         .expect("the wait for the peer's close must be bounded");
-    let budget = engine.session_settings().auto_disconnect_after_no_logout;
     assert!(deadline >= before + budget);
     assert!(deadline <= after + budget);
 
-    // Logout acknowledgement in admin_output.
-    let logout_msg = take_admin(&mut engine);
-    assert_msg_type(&logout_msg, MsgTypeBase::Logout);
-    let AdminBase::Logout(ref lo) = as_admin(&logout_msg) else {
+    // Logout acknowledgement on wire.
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
+    let AdminBase::Logout(ref lo) = as_admin(&out[0]) else {
         panic!("expected Logout");
     };
     assert_eq!(
         lo.session_status,
         Some(SessionStatusBase::SessionLogoutComplete.into())
+    );
+    // App traffic is over once peer Logout is acknowledged.
+    assert!(
+        driver
+            .step_send(test_helpers::new_order_single_with_empty_header())
+            .is_empty()
     );
 }
 
@@ -110,17 +123,18 @@ fn on_logout_request() {
 /// disconnect and report an error condition, preserving the Logout context.
 #[test]
 fn on_peer_close_timeout_preserves_remote_logout_context() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    accept_input(&mut engine, test_helpers::logout(1), &mut storage);
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    let _ = driver.step_input(test_helpers::logout(1));
 
-    engine.on_peer_close_timeout();
+    let out = driver.step_timeout(TimeoutEvent::PeerClose);
+    assert!(out.is_empty());
 
     assert_eq!(
-        engine.session_end().map(|end| end.context),
+        driver.session_end().map(|end| end.context),
         Some(EndContext::RemoteLogout)
     );
     assert_matches!(
-        engine.session_end().unwrap().termination,
+        driver.session_end().unwrap().termination,
         Termination::Timeout(TimeoutKind::PeerClose)
     );
 }
@@ -129,15 +143,18 @@ fn on_peer_close_timeout_preserves_remote_logout_context() {
 /// has nothing to add: a second Logout would only consume a sequence number.
 #[test]
 fn on_control_logout_while_awaiting_peer_close_is_ignored() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    accept_input(&mut engine, test_helpers::logout(1), &mut storage);
-    drain_all_admin(&mut engine);
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    let _ = driver.step_input(test_helpers::logout(1));
 
-    engine.on_control_logout(None, None, false);
+    let out = driver.step_control(ControlMsg::Logout {
+        session_status: None,
+        text: None,
+        disconnect: false,
+    });
 
-    assert!(engine.take_admin_output().is_none());
-    assert!(engine.awaiting_peer_close().is_some());
-    assert!(engine.logout_deadline().is_none());
+    assert!(out.is_empty());
+    assert!(driver.deadline(TimeoutEvent::PeerClose).is_some());
+    assert!(driver.deadline(TimeoutEvent::Logout).is_none());
 }
 
 /// With `verify_logout` (the default) a peer Logout is a message like any
@@ -145,18 +162,13 @@ fn on_control_logout_while_awaiting_peer_close_is_ignored() {
 /// answered only once the gap closes (FIX Session Layer Section 4.6.3).
 #[test]
 fn on_logout_verified_parks_an_out_of_sequence_logout() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
 
-    let result = accept_input(&mut engine, test_helpers::logout(50), &mut storage);
+    let out = driver.step_input(test_helpers::logout(50));
 
-    assert_matches!(result, InputResult::Handled);
-    assert_resend_request(&mut engine, 1, 49);
-    assert!(
-        engine.take_admin_output().is_none(),
-        "no acknowledgement yet"
-    );
-    assert!(engine.awaiting_peer_close().is_none());
-    assert_eq!(engine.queued_count(), 1);
+    assert_single_resend_request(&out, 1, 49);
+    assert!(driver.deadline(TimeoutEvent::PeerClose).is_none());
+    assert!(driver.session_end().is_none());
 }
 
 /// `verify_logout = false` skips the header checks on a peer Logout: the
@@ -164,10 +176,10 @@ fn on_logout_verified_parks_an_out_of_sequence_logout() {
 /// on the spot - no `ResendRequest<2>`, no `Reject<3>`, no parking.
 #[test]
 fn on_logout_unverified_acknowledges_whatever_arrives() {
-    let (mut engine, mut storage) = EngineBuilder::new()
-        .verify_logout(false)
-        .logged_on()
-        .build();
+    let mut driver = EngineDriver::logged_on(SessionSettings {
+        verify_logout: false,
+        ..Default::default()
+    });
     let logout = Box::new(Message::from_admin(
         test_helpers::header(50, fix_str!("WRONG"), fix_str!("SENDER")),
         AdminBase::Logout(LogoutBase {
@@ -176,191 +188,219 @@ fn on_logout_unverified_acknowledges_whatever_arrives() {
         }),
     ));
 
-    let result = accept_input(&mut engine, logout, &mut storage);
+    let out = driver.step_input(logout);
 
-    assert_matches!(result, InputResult::Handled);
-    let ack = take_admin(&mut engine);
-    assert_msg_type(&ack, MsgTypeBase::Logout);
-    assert!(
-        engine.take_admin_output().is_none(),
-        "nothing but the acknowledgement"
-    );
-    assert!(engine.awaiting_peer_close().is_some());
-    assert_eq!(engine.queued_count(), 0);
+    assert_eq!(out.len(), 1, "nothing but the acknowledgement");
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
+    assert!(driver.deadline(TimeoutEvent::PeerClose).is_some());
 }
 
 #[test]
 fn on_logout_response() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    // Simulate having sent Logout first
-    engine.send_logout(None, None);
-    let _ = take_admin(&mut engine); // drain the outgoing Logout
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    let out = driver.step_control(ControlMsg::Logout {
+        session_status: None,
+        text: None,
+        disconnect: false,
+    });
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
 
-    let msg = test_helpers::logout(1);
-    let result = accept_input(&mut engine, msg, &mut storage);
-    assert_matches!(result, InputResult::Handled);
+    // No new Logout on wire (we already sent one).
+    let out = driver.step_input(test_helpers::logout(1));
+    assert!(out.is_empty());
     assert_eq!(
-        engine.session_end().map(|end| end.context),
+        driver.session_end().map(|end| end.context),
         Some(EndContext::LocalLogout)
     );
-    assert!(engine.should_disconnect());
-
-    // No new Logout in admin_output (we already sent one)
-    assert!(engine.take_admin_output().is_none());
 }
 
 /// Same as [`logon_deadline_is_unarmed_when_the_budget_overflows_the_clock`],
 /// for the Logout budget.
 #[test]
 fn logout_deadline_is_unarmed_when_the_budget_overflows_the_clock() {
-    let (mut engine, _store) = EngineBuilder::new()
-        .logged_on()
-        .auto_disconnect_after_no_logout(Duration::MAX)
-        .build();
-    engine.on_control_logout(None, None, false);
-    // The Logout went out, so the engine is in the state that arms the
-    // deadline whenever the budget is representable.
-    assert_msg_type(&take_admin(&mut engine), MsgTypeBase::Logout);
-    engine.mark_logout_written();
-    assert!(engine.logout_deadline().is_none());
+    let mut driver = EngineDriver::logged_on(SessionSettings {
+        auto_disconnect_after_no_logout: Duration::MAX,
+        ..Default::default()
+    });
+    let out = driver.step_control(ControlMsg::Logout {
+        session_status: None,
+        text: None,
+        disconnect: false,
+    });
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
+    assert!(driver.deadline(TimeoutEvent::Logout).is_none());
 }
 
 #[test]
 fn on_logout_timeout_sets_disconnect_no_messages() {
-    let (mut engine, _store) = EngineBuilder::new().logged_on().build();
-    assert!(!engine.should_disconnect());
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    assert!(driver.session_end().is_none());
 
-    engine.on_logout_timeout();
+    let out = driver.step_timeout(TimeoutEvent::Logout);
 
-    assert!(engine.should_disconnect());
-    assert!(engine.take_admin_output().is_none());
+    assert!(driver.session_end().is_some());
+    assert!(out.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
-async fn on_control_logout_arms_deadline_only_after_write() {
-    let (mut engine, _store) = EngineBuilder::new().logged_on().build();
-    assert!(engine.logout_deadline().is_none());
+async fn on_control_logout_arms_deadline_when_written() {
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    let budget = SessionSettings::default().auto_disconnect_after_no_logout;
+    assert!(driver.deadline(TimeoutEvent::Logout).is_none());
 
-    engine.on_control_logout(
-        Some(SessionStatusBase::SessionLogoutComplete.into()),
-        Some(Cow::Borrowed(fix_str!("Shutting down"))),
-        false,
-    );
+    advance(budget).await;
+    let sent_at = driver.now();
+    let out = driver.step_control(ControlMsg::Logout {
+        session_status: Some(SessionStatusBase::SessionLogoutComplete.into()),
+        text: Some(Cow::Borrowed(fix_str!("Shutting down"))),
+        disconnect: false,
+    });
 
-    // Logout in admin_output
-    let msg = take_admin(&mut engine);
-    assert_msg_type(&msg, MsgTypeBase::Logout);
-    let AdminBase::Logout(logout) = as_admin(&msg) else {
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
+    let AdminBase::Logout(logout) = as_admin(&out[0]) else {
         panic!("expected Logout");
     };
     assert_eq!(logout.text.as_deref(), Some(fix_str!("Shutting down")));
-
-    let budget = engine.session_settings().auto_disconnect_after_no_logout;
-    advance(budget * 2).await;
-    assert!(engine.logout_deadline().is_none());
-    let sent_at = engine.timer_backend().now();
-    engine.mark_logout_written();
-    assert_eq!(engine.logout_deadline(), sent_at.checked_add(budget));
+    assert_eq!(
+        driver.deadline(TimeoutEvent::Logout),
+        sent_at.checked_add(budget)
+    );
 }
 
 #[test]
 fn on_control_disconnect_sets_disconnect_no_messages() {
-    let (mut engine, _store) = EngineBuilder::new().logged_on().build();
-    assert!(!engine.should_disconnect());
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    driver.stage_app(test_helpers::new_order_single_with_empty_header());
+    assert!(driver.session_end().is_none());
 
-    engine.on_control_disconnect();
+    let out = driver.step_control(ControlMsg::Disconnect);
 
     assert_eq!(
-        engine.session_end().map(|end| end.context),
+        driver.session_end().map(|end| end.context),
         Some(EndContext::Closing(
             SessionEndReason::ApplicationForcedDisconnect
         ))
     );
-    assert!(engine.take_admin_output().is_none());
-    assert!(!engine.drains_app_sends_before_disconnect());
+    // Disconnect emits neither staged app messages nor a Logout.
+    assert!(out.is_empty());
 }
 
 #[rstest]
 fn accepts_app_sends_is_disabled_after_send_logout_from_any_state(
     #[values(
-        LogonState::Idle,
-        LogonState::LogonSent,
-        LogonState::Established,
-        LogonState::ResetProbe
+        PreLogoutState::Idle,
+        PreLogoutState::LogonSent,
+        PreLogoutState::Established,
+        PreLogoutState::ResetProbe
     )]
-    state: LogonState,
+    state: PreLogoutState,
 ) {
-    let builder = EngineBuilder::new();
-    let (mut engine, mut storage) =
-        if matches!(state, LogonState::Established | LogonState::ResetProbe) {
-            builder.logged_on().build()
-        } else {
-            builder.build()
-        };
+    let mut driver = match state {
+        PreLogoutState::Established | PreLogoutState::ResetProbe => {
+            EngineDriver::logged_on(SessionSettings::default())
+        }
+        PreLogoutState::Idle | PreLogoutState::LogonSent => {
+            EngineDriver::new(SessionSettings::default())
+        }
+    };
     match state {
-        LogonState::LogonSent => {
-            engine
-                .send_logon_request(&mut storage, SessionStart::Resume)
-                .unwrap();
-            drain_all_admin(&mut engine);
+        PreLogoutState::LogonSent => {
+            let _ = driver.open_initiator(SessionStart::Resume);
         }
-        LogonState::ResetProbe => {
-            engine.request_running_session_reset(true, &storage);
-            drain_all_admin(&mut engine);
+        PreLogoutState::ResetProbe => {
+            let _ = driver.step_control(ControlMsg::ResetRunningSession);
         }
-        _ => {}
+        PreLogoutState::Idle | PreLogoutState::Established => {}
     }
 
-    engine.on_control_logout(None, None, false);
-    assert!(!engine.accepts_app_sends());
-    assert!(!engine.drains_app_sends_before_disconnect());
+    let out = driver.step_control(ControlMsg::Logout {
+        session_status: None,
+        text: None,
+        disconnect: false,
+    });
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
+
+    // Outbound app sends are refused after Logout is sent.
+    assert!(
+        driver
+            .step_send(test_helpers::new_order_single_with_empty_header())
+            .is_empty()
+    );
+    assert_eq!(driver.handler().app_out_count(), 0);
 }
 
 #[test]
 fn drains_app_sends_before_disconnect_only_for_fresh_established_logout() {
-    // Fresh disconnecting Logout in Established allows pre-Logout app drain.
-    let (mut engine, _store) = EngineBuilder::new().logged_on().build();
-    engine.on_control_logout(None, None, true);
-    assert!(engine.drains_app_sends_before_disconnect());
-
-    // Any subsequent transport / serialize failure clears the drain flag.
-    engine.end_logout_serialize_error(SerializeError::EmptyValue);
-    assert!(!engine.drains_app_sends_before_disconnect());
-    assert!(!engine.has_admin_output());
+    // Fresh disconnecting Logout in Established drains staged app sends before Logout.
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    driver.stage_app(test_helpers::new_order_single_with_empty_header());
+    let out = driver.step_control(ControlMsg::Logout {
+        session_status: None,
+        text: None,
+        disconnect: true,
+    });
+    assert_eq!(out.len(), 2);
+    assert_msg_type(&out[1], MsgTypeBase::Logout);
+    assert_eq!(driver.handler().app_out_count(), 1);
 
     // Disconnecting Logout after already entering LogoutSent does not drain.
-    let (mut engine, _store) = EngineBuilder::new().logged_on().build();
-    engine.on_control_logout(None, None, false);
-    engine.on_control_logout(None, None, true);
-    assert!(!engine.drains_app_sends_before_disconnect());
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    let _ = driver.step_control(ControlMsg::Logout {
+        session_status: None,
+        text: None,
+        disconnect: false,
+    });
+    driver.stage_app(test_helpers::new_order_single_with_empty_header());
+    let out = driver.step_control(ControlMsg::Logout {
+        session_status: None,
+        text: None,
+        disconnect: true,
+    });
+    assert!(out.is_empty());
+    assert_eq!(driver.handler().app_out_count(), 0);
 
     // Pre-Logon disconnecting Logout does not drain.
-    let (mut engine, mut storage) = EngineBuilder::new().build();
-    engine
-        .send_logon_request(&mut storage, SessionStart::Resume)
-        .unwrap();
-    drain_all_admin(&mut engine);
-    engine.on_control_logout(None, None, true);
-    assert!(!engine.drains_app_sends_before_disconnect());
+    let mut driver = EngineDriver::new(SessionSettings::default());
+    let _ = driver.open_initiator(SessionStart::Resume);
+    driver.stage_app(test_helpers::new_order_single_with_empty_header());
+    let out = driver.step_control(ControlMsg::Logout {
+        session_status: None,
+        text: None,
+        disconnect: true,
+    });
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
+    assert_eq!(driver.handler().app_out_count(), 0);
 
     // HeartbeatTimeout does not drain.
-    let (mut engine, _store) = EngineBuilder::new().logged_on().build();
-    engine.on_input_timeout();
-    engine.on_input_timeout();
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    let _ = driver.step_timeout(TimeoutEvent::Input);
+    driver.stage_app(test_helpers::new_order_single_with_empty_header());
+    let out = driver.step_timeout(TimeoutEvent::Input);
     assert_eq!(
-        engine.session_end().map(|end| end.context),
+        driver.session_end().map(|end| end.context),
         Some(EndContext::Closing(SessionEndReason::HeartbeatTimeout))
     );
-    assert!(!engine.drains_app_sends_before_disconnect());
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
+    assert_eq!(driver.handler().app_out_count(), 0);
 
     // ResetPreparationAborted from Established does not drain.
-    let (mut engine, storage) = EngineBuilder::new().logged_on().build();
-    engine.request_running_session_reset(false, &storage);
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    let _ = driver.step_timeout(TimeoutEvent::Input);
+    driver.stage_app(test_helpers::new_order_single_with_empty_header());
+    let out = driver.step_control(ControlMsg::ResetRunningSession);
     assert_eq!(
-        engine.session_end().map(|end| end.context),
+        driver.session_end().map(|end| end.context),
         Some(EndContext::Closing(
             SessionEndReason::ResetPreparationAborted
         ))
     );
-    assert!(!engine.drains_app_sends_before_disconnect());
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logout);
+    assert_eq!(driver.handler().app_out_count(), 0);
 }

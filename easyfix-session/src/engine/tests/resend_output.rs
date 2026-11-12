@@ -3,23 +3,20 @@ use std::assert_matches;
 use easyfix_core::{
     base_messages::{AdminBase, MsgTypeBase},
     basic_types::{TimePrecision, Utc},
-    deserializer::raw_message,
     fix_str,
     message::{HeaderAccess, SessionMessage},
 };
 use easyfix_test_messages::{Body, Message};
 use rstest::rstest;
 
-use super::support::{assert_msg_type, limit};
+use super::support::{EngineDriver, assert_msg_type};
 use crate::{
     application::{EndContext, SessionEndReason},
-    engine::{PendingOutput, SessionEngine, validate_gap_fill_fits},
-    messages_storage::MessagesStorage,
-    test_helpers,
-    test_helpers::{EngineBuilder, as_admin, serialize_message, timestamp_offset_secs},
+    engine::validate_gap_fill_fits,
+    messages_storage::{InMemoryStorage, MessagesStorage},
+    settings::SessionSettings,
+    test_helpers::{self, as_admin, nz_len, nz_seq, serialize_message, timestamp_offset_secs},
 };
-
-// --- resend_as_gap_fill (should message be resent as gap fill?) ---
 
 /// Session Layer Section 4.8.5: Logon, Logout, ResendRequest, Heartbeat,
 /// TestRequest and SequenceReset are never retransmitted - each is gap
@@ -40,88 +37,109 @@ fn resend_as_gap_fill_covers_every_admin_message_but_reject(
     #[case] msg: Box<Message>,
     #[case] gap_fill: bool,
 ) {
-    let (engine, _store) = EngineBuilder::new().logged_on().build();
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    let expected_type = SessionMessage::msg_type(&*msg);
+    let raw = serialize_message(&msg);
+    driver
+        .storage_mut()
+        .store(nz_seq(1), |buf| {
+            buf[..raw.len()].copy_from_slice(&raw);
+            Ok(raw.len())
+        })
+        .unwrap();
+    driver
+        .storage_mut()
+        .set_next_sender_msg_seq_num(nz_seq(2))
+        .unwrap();
 
-    assert_eq!(
-        engine.resend_as_gap_fill(&msg),
-        gap_fill,
-        "{name}: gap-fill on resend"
-    );
-}
-
-// --- flush_resend_gap with no accumulated gap ---
-
-#[test]
-fn flush_resend_gap_no_gap_no_output() {
-    let (mut engine, _store) = EngineBuilder::new().logged_on().build();
-    engine.flush_resend_gap().unwrap();
-    assert!(engine.take_pending().is_none());
+    let out = driver.step_input(test_helpers::resend_request(1, 1, 1));
+    assert_eq!(out.len(), 1, "{name}");
+    if gap_fill {
+        assert_msg_type(&out[0], MsgTypeBase::SequenceReset);
+        let AdminBase::SequenceReset(sr) = as_admin(&out[0]) else {
+            panic!("{name}: expected SequenceReset-GapFill");
+        };
+        assert_eq!(sr.gap_fill_flag, Some(true), "{name}");
+        assert_eq!(sr.new_seq_no, 2, "{name}");
+        assert_eq!(out[0].msg_seq_num(), 1, "{name}");
+        assert_eq!(out[0].poss_dup_flag(), Some(true), "{name}");
+    } else {
+        assert_eq!(SessionMessage::msg_type(&out[0]), expected_type, "{name}");
+        assert_eq!(out[0].msg_seq_num(), 1, "{name}");
+        assert_eq!(out[0].poss_dup_flag(), Some(true), "{name}");
+    }
 }
 
 #[test]
 fn corrupt_history_is_fatal_without_gap_fill() {
-    let (mut engine, _) = EngineBuilder::new().logged_on().build();
-    assert!(engine.process_resend_message(1, b"corrupt record").is_err());
-    assert!(engine.has_fatal_error());
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    driver
+        .storage_mut()
+        .store(nz_seq(1), |buf| {
+            let corrupt = b"corrupt record";
+            buf[..corrupt.len()].copy_from_slice(corrupt);
+            Ok(corrupt.len())
+        })
+        .unwrap();
+    driver
+        .storage_mut()
+        .set_next_sender_msg_seq_num(nz_seq(2))
+        .unwrap();
+
+    let out = driver.step_input(test_helpers::resend_request(1, 1, 1));
+    assert!(out.is_empty());
     assert_eq!(
-        engine.session_end().map(|end| end.context),
+        driver.session_end().map(|end| end.context),
         Some(EndContext::Closing(SessionEndReason::StorageError))
     );
-    assert!(!engine.has_accumulated_resend_gap());
-    assert!(engine.take_pending().is_none());
 }
 
 #[test]
 fn replay_serialization_failure_is_fatal_without_gap_fill() {
-    let (mut source, mut storage) = EngineBuilder::new().logged_on().build();
-    let bytes = serialized_new_order_single(&mut source, &mut storage);
-    let (mut engine, _) = EngineBuilder::new()
-        .max_message_size(limit(140))
-        .logged_on()
-        .build();
-    assert!(engine.process_resend_message(1, &bytes).is_err());
-    assert!(engine.has_fatal_error());
+    let mut source = EngineDriver::logged_on(SessionSettings::default());
+    let sent = source.step_send(test_helpers::new_order_single_with_empty_header());
+    assert_eq!(sent.len(), 1);
+    let storage: InMemoryStorage = source.into_storage();
+
+    // Replay into a driver with max_message_size too small for the stored order.
+    let mut driver = EngineDriver::logged_on_with_storage(
+        SessionSettings {
+            max_message_size: const { nz_len(140) },
+            ..Default::default()
+        },
+        storage,
+    );
+    let out = driver.step_input(test_helpers::resend_request(1, 1, 1));
+    assert!(out.is_empty());
     assert_eq!(
-        engine.session_end().map(|end| end.context),
+        driver.session_end().map(|end| end.context),
         Some(EndContext::Closing(SessionEndReason::StorageError))
     );
-    assert!(!engine.has_accumulated_resend_gap());
-    assert!(engine.take_pending().is_none());
 }
 
-// --- accumulate + flush ---
-
 #[test]
-fn accumulate_then_flush_single_gap_fill() {
-    let (mut engine, _store) = EngineBuilder::new().logged_on().build();
-    engine.accumulate_resend_gap(3);
-    engine.accumulate_resend_gap(4);
-    engine.flush_resend_gap().unwrap();
+fn consecutive_admin_messages_collapse_into_single_gap_fill() {
+    let mut driver = EngineDriver::logged_on(SessionSettings {
+        persist_messages: false,
+        ..Default::default()
+    });
+    driver
+        .storage_mut()
+        .set_next_sender_msg_seq_num(nz_seq(5))
+        .unwrap();
 
-    // Single Transient output
-    let pending = engine.take_pending().expect("expected pending output");
-    let len = match pending {
-        PendingOutput::Transient { len } => len,
-        PendingOutput::Stored(_) => panic!("expected Transient, got Stored"),
-    };
+    let out = driver.step_input(test_helpers::resend_request(1, 3, 4));
 
-    // Deserialize the gap-fill from scratch to verify content
-    let bytes = &engine.scratch()[..len];
-    let (_, raw) = raw_message(bytes).expect("valid message");
-    let msg = Message::from_raw_message(raw).expect("valid deserialization");
-    assert_msg_type(&msg, MsgTypeBase::SequenceReset);
-    let AdminBase::SequenceReset(sr) = as_admin(&msg) else {
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::SequenceReset);
+    let AdminBase::SequenceReset(sr) = as_admin(&out[0]) else {
         panic!("expected SequenceReset");
     };
     assert_eq!(sr.gap_fill_flag, Some(true));
     assert_eq!(sr.new_seq_no, 5); // end(4) + 1
-    assert_eq!(msg.msg_seq_num(), 3); // begin
-    assert_eq!(msg.poss_dup_flag(), Some(true));
-
-    assert!(engine.take_pending().is_none());
+    assert_eq!(out[0].msg_seq_num(), 3); // begin
+    assert_eq!(out[0].poss_dup_flag(), Some(true));
 }
-
-// --- process_resend_message sets correct headers ---
 
 /// A retransmission goes out with `PossDupFlag(43)=Y`, the original
 /// `SendingTime(52)` moved into `OrigSendingTime(122)`, and a fresh
@@ -129,26 +147,17 @@ fn accumulate_then_flush_single_gap_fill() {
 /// in the past so that a retransmission that kept it would fail - at equal
 /// stamps a `>=` proves nothing.
 #[test]
-fn process_resend_message_sets_poss_dup_and_orig_sending_time() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
+fn resend_sets_poss_dup_and_orig_sending_time() {
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
     let original_sending_time = timestamp_offset_secs(-60);
-    let mut original = test_helpers::new_order_single(1);
+    let mut original = test_helpers::new_order_single_with_empty_header();
     original.set_sending_time(original_sending_time);
-    engine.fill_header(&mut original, &mut storage).unwrap();
-    let bytes = serialize_message(&original);
+    let sent = driver.step_send(original);
+    assert_eq!(sent.len(), 1);
 
-    engine.process_resend_message(1, &bytes).unwrap();
-
-    let pending = engine.take_pending().expect("expected pending");
-    let len = match pending {
-        PendingOutput::Transient { len } => len,
-        PendingOutput::Stored(_) => panic!("expected Transient"),
-    };
-
-    // Deserialize the resent message from scratch
-    let resent_bytes = &engine.scratch()[..len];
-    let (_, raw) = raw_message(resent_bytes).expect("valid");
-    let resent = Message::from_raw_message(raw).expect("valid");
+    let out = driver.step_input(test_helpers::resend_request(1, 1, 1));
+    assert_eq!(out.len(), 1);
+    let resent = &out[0];
 
     // PossDupFlag=Y
     assert_eq!(resent.poss_dup_flag(), Some(true));
@@ -175,116 +184,70 @@ fn process_resend_message_sets_poss_dup_and_orig_sending_time() {
 }
 
 #[rstest]
-fn process_resend_message_preserves_poss_resend(
+fn resend_preserves_poss_resend(
     #[values(None, Some(false), Some(true))] poss_resend: Option<bool>,
 ) {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    let mut original = test_helpers::new_order_single(7);
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    let mut original = test_helpers::new_order_single_with_empty_header();
     original.header.poss_resend = poss_resend;
-    engine.fill_header(&mut original, &mut storage).unwrap();
-    let bytes = serialize_message(&original);
+    let sent = driver.step_send(original);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].msg_seq_num(), 1);
 
-    engine.process_resend_message(7, &bytes).unwrap();
-    let resent = drain_transient(&mut engine);
+    let out = driver.step_input(test_helpers::resend_request(1, 1, 1));
+    assert_eq!(out.len(), 1);
+    let resent = &out[0];
 
     assert_matches!(&*resent.body, Body::NewOrderSingle(_));
-    assert_eq!(resent.msg_seq_num(), 7);
+    assert_eq!(resent.msg_seq_num(), 1);
     assert_eq!(resent.header.poss_resend, poss_resend);
     assert_eq!(resent.poss_dup_flag(), Some(true));
 }
 
-// Simulates the IO loop pattern: flush gap -> drain -> process resend -> drain.
-// Sequence: gap(3), flush+drain, resend(4)+drain, gap(5), gap(6),
-//           flush+drain, resend(7)+drain, final flush (no-op).
+// Sequence: gap(3), resend(4), gap(5..=6), resend(7).
 #[test]
 fn multiple_non_consecutive_gaps() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    let app_bytes_4 = serialized_new_order_single(&mut engine, &mut storage);
-    let app_bytes_7 = serialized_new_order_single(&mut engine, &mut storage);
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    // Send 1..=7: 1,2,3 = Heartbeat, 4 = NewOrderSingle, 5,6 = Heartbeat, 7 = NewOrderSingle.
+    for is_app in [false, false, false, true, false, false, true] {
+        let msg = if is_app {
+            test_helpers::new_order_single_with_empty_header()
+        } else {
+            test_helpers::heartbeat_with_empty_header()
+        };
+        assert_eq!(driver.step_send(msg).len(), 1);
+    }
 
-    // Step 1: gap(3)
-    engine.accumulate_resend_gap(3);
+    let out = driver.step_input(test_helpers::resend_request(1, 3, 7));
+    assert_eq!(out.len(), 4);
 
-    // Step 2: flush gap before resend(4), drain
-    engine.flush_resend_gap().unwrap();
-    let gf1 = drain_transient(&mut engine);
-    assert_msg_type(&gf1, MsgTypeBase::SequenceReset);
-    let AdminBase::SequenceReset(sr1) = as_admin(&gf1) else {
+    // 1. GapFill 3 -> 4
+    assert_msg_type(&out[0], MsgTypeBase::SequenceReset);
+    let AdminBase::SequenceReset(sr1) = as_admin(&out[0]) else {
         panic!("expected SequenceReset");
     };
-    assert_eq!(gf1.msg_seq_num(), 3);
+    assert_eq!(out[0].msg_seq_num(), 3);
+    assert_eq!(sr1.gap_fill_flag, Some(true));
     assert_eq!(sr1.new_seq_no, 4);
 
-    // Step 3: resend(4), drain
-    engine.process_resend_message(4, &app_bytes_4).unwrap();
-    let resent4 = drain_transient(&mut engine);
-    assert_eq!(resent4.poss_dup_flag(), Some(true));
+    // 2. Resent app message at 4
+    assert_eq!(out[1].msg_seq_num(), 4);
+    assert_eq!(out[1].poss_dup_flag(), Some(true));
+    assert_matches!(&*out[1].body, Body::NewOrderSingle(_));
 
-    // Step 4: gap(5), gap(6)
-    engine.accumulate_resend_gap(5);
-    engine.accumulate_resend_gap(6);
-
-    // Step 5: flush gap before resend(7), drain
-    engine.flush_resend_gap().unwrap();
-    let gf2 = drain_transient(&mut engine);
-    assert_msg_type(&gf2, MsgTypeBase::SequenceReset);
-    let AdminBase::SequenceReset(sr2) = as_admin(&gf2) else {
+    // 3. GapFill 5 -> 7
+    assert_msg_type(&out[2], MsgTypeBase::SequenceReset);
+    let AdminBase::SequenceReset(sr2) = as_admin(&out[2]) else {
         panic!("expected SequenceReset");
     };
-    assert_eq!(gf2.msg_seq_num(), 5);
+    assert_eq!(out[2].msg_seq_num(), 5);
+    assert_eq!(sr2.gap_fill_flag, Some(true));
     assert_eq!(sr2.new_seq_no, 7);
 
-    // Step 6: resend(7), drain
-    engine.process_resend_message(7, &app_bytes_7).unwrap();
-    let resent7 = drain_transient(&mut engine);
-    assert_eq!(resent7.poss_dup_flag(), Some(true));
-
-    // Step 7: final flush - no accumulated gap
-    engine.flush_resend_gap().unwrap();
-    assert!(engine.take_pending().is_none());
-}
-
-// Active only under `#[cfg(debug_assertions)]`. Guard the invariant that
-// the shared `scratch` buffer must be flushed before a second serialize:
-// otherwise the second write would alias bytes from the first that are
-// still queued for TCP transmission.
-
-#[cfg(debug_assertions)]
-#[test]
-#[should_panic(expected = "scratch")]
-fn double_process_resend_message_without_drain_panics() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    let bytes = serialized_new_order_single(&mut engine, &mut storage);
-
-    engine.process_resend_message(1, &bytes).unwrap();
-    // No take_pending() / write between - second call must panic.
-    engine.process_resend_message(2, &bytes).unwrap();
-}
-
-#[cfg(debug_assertions)]
-#[test]
-#[should_panic(expected = "scratch")]
-fn double_flush_resend_gap_without_drain_panics() {
-    let (mut engine, _store) = EngineBuilder::new().logged_on().build();
-
-    engine.accumulate_resend_gap(3);
-    engine.flush_resend_gap().unwrap();
-    // No take_pending() between - second flush must panic.
-    engine.accumulate_resend_gap(5);
-    engine.flush_resend_gap().unwrap();
-}
-
-#[cfg(debug_assertions)]
-#[test]
-#[should_panic(expected = "scratch")]
-fn process_resend_then_flush_resend_gap_without_drain_panics() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    let bytes = serialized_new_order_single(&mut engine, &mut storage);
-
-    engine.process_resend_message(1, &bytes).unwrap();
-    // No take_pending() between.
-    engine.accumulate_resend_gap(2);
-    engine.flush_resend_gap().unwrap();
+    // 4. Resent app message at 7
+    assert_eq!(out[3].msg_seq_num(), 7);
+    assert_eq!(out[3].poss_dup_flag(), Some(true));
+    assert_matches!(&*out[3].body, Body::NewOrderSingle(_));
 }
 
 #[test]
@@ -328,29 +291,4 @@ fn gap_fill_probe_size_tracks_time_precision() {
     // A fraction adds the period plus its digits.
     assert_eq!(millis, secs + 4, "millis = secs + '.' + 3 digits");
     assert_eq!(nanos, secs + 10, "nanos = secs + '.' + 9 digits");
-}
-
-/// Helper: build a filled+serialized NewOrderSingle for resend tests.
-fn serialized_new_order_single(
-    engine: &mut SessionEngine<Message>,
-    storage: &mut impl MessagesStorage,
-) -> Vec<u8> {
-    let mut msg = test_helpers::new_order_single(1);
-    engine.fill_header(&mut msg, storage).unwrap();
-    let mut buf = vec![0u8; 4096];
-    let len = msg.serialize(&mut buf).expect("serialize failed");
-    buf.truncate(len);
-    buf
-}
-
-/// Helper: drain one Transient from pending output and deserialize from scratch.
-fn drain_transient(engine: &mut SessionEngine<Message>) -> Box<Message> {
-    let pending = engine.take_pending().expect("expected pending output");
-    let len = match pending {
-        PendingOutput::Transient { len } => len,
-        PendingOutput::Stored(_) => panic!("expected Transient, got Stored"),
-    };
-    let bytes = &engine.scratch()[..len];
-    let (_, raw) = raw_message(bytes).expect("valid message");
-    Message::from_raw_message(raw).expect("valid deserialization")
 }
