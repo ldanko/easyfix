@@ -56,7 +56,7 @@ impl Default for AcceptorSettings {
 /// use easyfix_session::SessionSettings;
 ///
 /// let settings = SessionSettings {
-///     manages_admin_output: true,
+///     persist_messages: false,
 ///     ..SessionSettings::default()
 /// };
 /// ```
@@ -122,8 +122,6 @@ pub struct SessionSettings {
     /// Test Cases Scenario 13(b) allows 10 seconds for the latter.
     /// The local Logout reply budget starts after the complete message is
     /// written, excluding queueing and replay time (Test Cases Scenario 12).
-    /// With [`manages_admin_output`](Self::manages_admin_output), it starts
-    /// when `on_admin_msg_out` returns and delivery belongs to the application.
     ///
     /// A value too large for the clock to represent (such as
     /// [`Duration::MAX`]) means no limit.
@@ -316,13 +314,6 @@ pub struct SessionSettings {
     /// `TestReqID(112)`, regardless of this setting.
     pub verify_test_request_id: bool,
 
-    /// If true, engine-produced admin messages are NOT sent to TCP.
-    /// The application takes ownership of their delivery and, with history
-    /// enabled, must supply their records for recovery. Alternatively, disable
-    /// `persist_messages` to gap-fill recovery ranges without an archive.
-    /// Admin messages submitted through `Sender` still use the normal send path.
-    pub manages_admin_output: bool,
-
     /// Retain outgoing message history for replay. Defaults to `true`.
     /// When disabled, recovery ranges are gap-filled without reading history
     /// or calling [`SessionHandler::should_gap_fill`](crate::SessionHandler::should_gap_fill).
@@ -434,7 +425,6 @@ impl Default for SessionSettings {
             preserve_seq_num_on_logon_refusal: false,
             verify_logout: true,
             verify_test_request_id: true,
-            manages_admin_output: false,
             persist_messages: true,
             max_outbound_queued_messages: None,
             max_outbound_lag: None,

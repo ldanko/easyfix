@@ -168,8 +168,7 @@ where
                 bytes_written |= flush_output(writer, storage, engine).await?;
                 // Session Test Cases Scenario 12: wait for the reply after
                 // sending Logout, not while it is queued behind replay or a
-                // blocked write. Managed output is handed to the application
-                // by the callback.
+                // blocked write.
                 engine.mark_admin_written();
             }
         }

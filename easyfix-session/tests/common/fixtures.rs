@@ -135,10 +135,7 @@ pub const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 pub const TEST_PEER_ADDR: SocketAddr =
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 9876);
 
-/// Baseline session settings for the test harnesses. Sets
-/// `manages_admin_output = false`; the managed-admin-output tests flip that
-/// field on the returned value so the flag-under-test stays visible at the
-/// call site.
+/// Baseline session settings for the test harnesses.
 // Deliberately a full struct literal (no `..Default::default()`): adding a
 // settings field forces the compiler to demand a decision here - and this
 // is the only such literal in the test code, so it demands it once.
@@ -163,7 +160,6 @@ pub fn build_session_settings(heartbeat_secs: u16) -> SessionSettings {
         preserve_seq_num_on_logon_refusal: false,
         verify_logout: true,
         verify_test_request_id: true,
-        manages_admin_output: false,
         persist_messages: true,
         max_outbound_queued_messages: None,
         max_outbound_lag: None,

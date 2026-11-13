@@ -155,16 +155,12 @@ async fn producer_number_collision_preserves_original_and_ends_task() {
     );
 }
 
-#[rstest]
 #[tokio::test]
-async fn no_history_sends_admin_and_app_but_never_calls_message_storage(
-    #[values(false, true)] manages_admin: bool,
-) {
+async fn no_history_sends_admin_and_app_but_never_calls_message_storage() {
     let (mut engine, _) = EngineBuilder::new()
         .logged_on()
         .persist_messages(false)
         .build();
-    engine.session_settings_mut().manages_admin_output = manages_admin;
     let mut storage = FailingStorage::new();
     storage.fail_on(StorageOp::Store, 1, FailureTiming::Before);
     let mut handler = TestHandler::standalone();
@@ -188,10 +184,7 @@ async fn no_history_sends_admin_and_app_but_never_calls_message_storage(
     .unwrap();
     let bytes = wire_bytes(writer, reader).await;
     let text = String::from_utf8(bytes).unwrap();
-    assert_eq!(
-        text.matches("\x0135=0\x01").count(),
-        usize::from(!manages_admin) + 1
-    );
+    assert_eq!(text.matches("\x0135=0\x01").count(), 2);
     assert_eq!(text.matches("\x0135=D\x01").count(), 1);
     assert_eq!(handler.log().admin_out().len(), 2);
     assert_eq!(handler.log().app_out().len(), 1);

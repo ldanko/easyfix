@@ -25,9 +25,8 @@ use crate::{
 pub(crate) enum AdminStep {
     /// No admin message was queued.
     Empty,
-    /// One admin message was prepared (queued for transport or handed to the
-    /// handler under `manages_admin_output`). Flush pending output, then call
-    /// [`SessionEngine::mark_admin_written`].
+    /// One admin message was prepared and queued for transport. Flush pending
+    /// output, then call [`SessionEngine::mark_admin_written`].
     Prepared,
     /// A non-critical admin message failed serialization and was reported to
     /// `SessionHandler::on_output_error`; continue draining remaining admin
@@ -191,9 +190,8 @@ impl<M: SessionMessage> SessionEngine<M> {
     }
 
     /// Pop the next queued engine admin message, stamp its header, invoke
-    /// `on_admin_msg_out`, serialize/store it (unless `manages_admin_output`),
-    /// commit the sender sequence number on success, and queue its
-    /// [`PendingOutput`].
+    /// `on_admin_msg_out`, serialize/store it, commit the sender sequence
+    /// number on success, and queue its [`PendingOutput`].
     pub(crate) fn prepare_next_admin<S: MessagesStorage, H: SessionHandler<M>>(
         &mut self,
         storage: &mut S,
@@ -369,9 +367,6 @@ impl<M: SessionMessage> SessionEngine<M> {
         mode: OutboundMode,
         storage: &mut S,
     ) -> Result<Option<PendingOutput>, StoreError<FatalError>> {
-        if matches!(mode, OutboundMode::Admin) && self.session_settings.manages_admin_output {
-            return Ok(None);
-        }
         if self.session_settings.persist_messages || matches!(mode, OutboundMode::UserArchive) {
             match storage.store(seq_num, |buf| msg.serialize(buf)) {
                 Ok(()) => Ok(matches!(mode, OutboundMode::Admin | OutboundMode::UserLive)

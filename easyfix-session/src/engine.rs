@@ -448,19 +448,13 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// the session is established - never before `Logon` acknowledgement
     /// (FIX Session Layer §4.3.10), during a running reset, after our own
     /// `Logout<5>` (FIX Transport §5.7), or after a `Logon` serialization
-    /// failure. With `manages_admin_output`, `Sender` remains open in
-    /// `LogoutSent` so the application can re-submit its intercepted
-    /// `Logout<5>`.
+    /// failure.
     fn accepts_app_sends(&self) -> bool {
         !matches!(
             self.closing_mode(),
             Some(ClosingMode::LogonAborted | ClosingMode::FatalStorage)
         ) && self.state.pending_local_reset.is_none()
-            && match self.state.logon_state {
-                LogonState::Established => true,
-                LogonState::LogoutSent => self.session_settings.manages_admin_output,
-                _ => false,
-            }
+            && self.state.logon_state == LogonState::Established
     }
 
     /// Decide how the IO loop's event select should poll staged application
@@ -548,7 +542,7 @@ impl<M: SessionMessage> SessionEngine<M> {
     }
 
     /// Mark the most recently dequeued admin message as delivered to the
-    /// transport (or handed to the application under `manages_admin_output`).
+    /// transport.
     pub(crate) fn mark_admin_written(&mut self) {
         if mem::take(&mut self.state.in_flight_admin) == AdminOutputKind::Logout {
             self.mark_logout_written();
