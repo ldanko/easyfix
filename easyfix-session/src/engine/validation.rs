@@ -1,11 +1,25 @@
 //! Inbound message validation and the session's response to failures.
+//!
+//! All inbound traffic - decoded messages from [`SessionEngine::on_input`],
+//! deferred messages drained by [`SessionEngine::next_queued_message`], and
+//! recoverable body/trailer decode errors in
+//! [`SessionEngine::on_deserialize_error`] - flows through one linear
+//! precedence pipeline:
+//! 1. Framing / Envelope (`Garbled`, `MsgSeqNumMissing`, `BeginStringMismatch`)
+//! 2. Session-state gate (`LogonState` x `MsgType` x `ResetSeqNumFlag`)
+//! 3. `CompID` (`49` / `56`)
+//! 4. Sequence ceiling, `TooHigh`, `PossDupFlag`/`OrigSendingTime`, `TooLow`
+//!    (governed by [`SeqPolicy`], FIX Session Layer §4.8.8 Table 3)
+//! 5. `SendingTime(52)` accuracy
+//! 6. Body / Admin semantics (or body-level decode `Reject<3>`)
+//! 7. Application callback handoff or synchronous refusal tail
 
 use std::borrow::Cow;
 
 use chrono::Utc;
 use easyfix_core::{
     base_messages::{
-        HeaderBase, MsgTypeBase, ResendRequestBase, SequenceResetBase, SessionStatusBase,
+        AdminBase, HeaderBase, MsgTypeBase, ResendRequestBase, SequenceResetBase, SessionStatusBase,
     },
     basic_types::{
         FixStr, FixString, MsgTypeField, SeqNum, SessionStatusField, TagNum, UtcTimestamp,
@@ -26,211 +40,237 @@ use crate::{
 const TAG_SENDER_COMP_ID: TagNum = 49;
 const TAG_TARGET_COMP_ID: TagNum = 56;
 
-/// Sequence-check and reset-mode flags for header validation.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct HeaderCheck {
-    pub(super) too_high: bool,
-    pub(super) too_low: bool,
-    pub(super) reset_pending: bool,
+/// Envelope and classification inputs for Stages 2-5 of inbound validation,
+/// constructed identically from a decoded message or a recoverable decode error.
+pub(super) struct InboundEnvelope<'a> {
+    /// Raw `MsgType(35)` text when parsed from the wire, even if unknown to the
+    /// dictionary (e.g. `"ZZ"`). `None` only when tag 35 itself failed string
+    /// parsing.
+    pub(super) raw_msg_type: Option<&'a FixStr>,
+    /// Compact 1-2 byte `MsgType(35)` when `raw_msg_type` is valid ASCII
+    /// alphanumeric of length `1..=2`.
+    pub(super) msg_type: Option<MsgTypeField>,
+    /// Parsed `HeaderBase` when both `msg_type` and the standard header parsed.
+    pub(super) header: Option<&'a HeaderBase<'a>>,
+    /// Decoded `Logon` carrying `ResetSeqNumFlag(141)=Y`. Always `false` on
+    /// decode errors, where the body did not parse.
+    pub(super) reset_seq_num_flag: bool,
+    /// Decoded `SequenceReset` `GapFillFlag(123)`, or `None` when absent or
+    /// when the body failed to decode.
+    pub(super) gap_fill_flag: Option<bool>,
 }
 
-impl HeaderCheck {
-    /// Skip both sequence-number checks (e.g. SequenceReset-Reset or Logout
-    /// during an unconfirmed reset).
-    pub(super) const NO_SEQ: Self = Self {
-        too_high: false,
-        too_low: false,
-        reset_pending: false,
-    };
-    /// Enforce both too-high and too-low sequence checks outside a reset.
-    pub(super) const STRICT: Self = Self {
-        too_high: true,
-        too_low: true,
-        reset_pending: false,
-    };
-}
+impl<'a> InboundEnvelope<'a> {
+    pub(super) fn from_decoded(
+        msg_type: MsgTypeField,
+        header: &'a HeaderBase<'a>,
+        admin: Option<&AdminBase<'_>>,
+    ) -> Self {
+        Self {
+            raw_msg_type: None,
+            msg_type: Some(msg_type),
+            header: Some(header),
+            reset_seq_num_flag: matches!(
+                admin,
+                Some(AdminBase::Logon(lg)) if lg.reset_seq_num_flag == Some(true)
+            ),
+            gap_fill_flag: match admin {
+                Some(AdminBase::SequenceReset(sr)) => sr.gap_fill_flag,
+                _ => None,
+            },
+        }
+    }
 
-/// Deliver a validation refusal to the handler when a complete decoded
-/// message is present.
-pub(super) fn notify_validation_error<M: SessionMessage, H: SessionHandler<M>>(
-    notify: Option<(&M, &mut H)>,
-    error: &ValidationError,
-) {
-    if let Some((msg, handler)) = notify {
-        handler.on_input_error(InputError::Validation { msg, error });
+    pub(super) fn from_reject_error(
+        raw_msg_type: Option<&'a FixStr>,
+        header: Option<&'a HeaderBase<'a>>,
+    ) -> Self {
+        let msg_type = raw_msg_type.and_then(|mt| MsgTypeField::from_bytes(mt.as_bytes()).ok());
+        Self {
+            raw_msg_type,
+            msg_type,
+            header: msg_type.and(header),
+            reset_seq_num_flag: false,
+            gap_fill_flag: None,
+        }
+    }
+
+    fn display_msg_type(&self) -> Option<&FixStr> {
+        self.raw_msg_type
+            .or_else(|| self.msg_type.as_ref().map(MsgTypeField::as_fix_str))
     }
 }
 
-/// Failure of header verification.
+/// Declarative header and sequence-number validation policy per message type
+/// and reset state (FIX Session Layer §4.8.8 Table 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeqPolicy {
+    /// `Logout` outside an unconfirmed local reset when `!verify_logout`: skip
+    /// Stages 3-5 (`CompID`, sequence/PossDup, and `SendingTime`).
+    BypassHeader,
+    /// Decoded `Logon` with `ResetSeqNumFlag(141)=Y` outside an unconfirmed
+    /// local reset: validate `CompID`, `PossDup`/`122`, and `SendingTime`; skip
+    /// `SeqNum::MAX`, `TooHigh`, and `TooLow` so Stage 6 distinguishes
+    /// retransmitted resets from fresh `34=1` resets.
+    PeerReset,
+    /// `Logon` while `local_reset_unconfirmed`: validate `CompID`,
+    /// `PossDup`/`122`, and `SendingTime`; skip `SeqNum::MAX`, `TooHigh`, and
+    /// `TooLow` so Stage 6 checks `!poss_dup && 141=Y && 34=1`.
+    LocalResetAck,
+    /// `SequenceReset` without `GapFillFlag(123)=Y` (Reset mode or unparsed
+    /// body) and `Logout` during `local_reset_unconfirmed`: validate `CompID`,
+    /// `SeqNum::MAX`, `PossDup`/`122`, and `SendingTime`; skip `TooHigh` and
+    /// `TooLow`.
+    IgnoreSeq,
+    /// `Reject`, `ResendRequest`, and non-reset `Logon`: validate `CompID`,
+    /// `SeqNum::MAX`, `PossDup`/`122`, `TooLow`, and `SendingTime`; skip Stage
+    /// 4 `TooHigh` (`Reject` never triggers resend; `Logon` and `ResendRequest`
+    /// enqueue `QueuedEntry::AlreadyProcessed` on a gap).
+    SkipTooHigh,
+    /// `Heartbeat`, `TestRequest`, `SequenceReset-GapFill` (`123=Y`), verified
+    /// `Logout`, and all application messages: enforce every header and
+    /// sequence check.
+    Strict,
+}
+
+impl SeqPolicy {
+    fn checks_ceiling(self) -> bool {
+        !matches!(
+            self,
+            Self::BypassHeader | Self::PeerReset | Self::LocalResetAck
+        )
+    }
+
+    fn checks_too_high(self) -> bool {
+        matches!(self, Self::Strict)
+    }
+
+    fn checks_too_low(self) -> bool {
+        matches!(self, Self::SkipTooHigh | Self::Strict)
+    }
+}
+
+/// Failure observed in Stages 2-5 of inbound validation.
 ///
-/// Pure observation - no message ownership, no state mutation. Each
-/// variant is a specific check that did not pass; the downstream policy
-/// (silent ignore, recovery, reject, disconnect) is the caller's
-/// concern via [`SessionEngine::validate`].
+/// Pure observation - no message ownership, no state mutation. Downstream
+/// reactions are applied by [`SessionEngine::validate_envelope`].
 #[derive(Debug)]
-pub(super) enum VerifyError {
-    /// Sequence number too high - caller enqueues the message and sends
-    /// ResendRequest.
+enum VerifyError {
+    /// Sequence number too high - enqueue or request resend through failed seq.
     TooHigh,
-    /// Duplicate (PossDupFlag=Y, seq < expected). Silently ignored
-    /// downstream - but still a failed seq-num check at this layer.
+    /// Duplicate (`PossDupFlag=Y`, `seq < expected`) - silently ignored.
     Duplicate,
-    /// Reject the message (CompID mismatch, SendingTime invalid, etc.).
+    /// Reject the message (`CompID` mismatch, `OrigSendingTime`, `SendingTime`).
     Reject {
+        msg_type: MsgTypeField,
+        seq_num: SeqNum,
         error: ValidationError,
         text: Cow<'static, FixStr>,
     },
-    /// Sequence number too low without PossDupFlag - caller sends Logout
-    /// carrying `text` and disconnects.
-    TooLow { text: Cow<'static, FixStr> },
+    /// Sequence number too low without `PossDupFlag` - send `Logout` and disconnect.
+    TooLow {
+        msg_type: MsgTypeField,
+        seq_num: SeqNum,
+        text: Cow<'static, FixStr>,
+    },
     /// The persisted incoming counter has reached the implementation limit.
     SeqNumExhausted,
-    /// Message not allowed in current logon state - caller disconnects.
+    /// Message not allowed in current logon state - silent disconnect.
     InvalidLogonState,
-    /// Traffic other than the acknowledgement or refusal during a reset.
-    UnexpectedMessageDuringReset { msg_type: MsgTypeField },
+    /// Traffic other than `Logon` or `Logout` while awaiting reset confirmation.
+    UnexpectedMessageDuringReset,
 }
 
 impl<M: SessionMessage> SessionEngine<M> {
-    /// Verify an incoming message's header fields.
-    ///
-    /// Checks (in order): logon state, CompID, sequence numbers and
-    /// duplicate metadata, SendingTime accuracy. Pure observation: returns
-    /// `Result<(), VerifyError>`; queueing the message and sending
-    /// ResendRequest/Reject/Logout are the caller's responsibility
-    /// (via [`SessionEngine::validate`]).
-    ///
-    /// `reset_pending` is set by [`Self::validate_logon`] when the incoming
-    /// Logon carries `ResetSeqNumFlag=Y` - it bypasses the seq-num
-    /// checks (the peer is legitimately renumbering) and tells
-    /// [`Self::check_logon_state`] to permit a re-Logon while
-    /// established. All other callers pass `false`.
-    pub(super) fn verify_header(
+    /// Select the header and sequence-number validation policy for `msg_type`
+    /// (FIX Session Layer §4.8.8 Table 3).
+    fn seq_policy(
         &self,
-        header: &HeaderBase<'_>,
         msg_type: MsgTypeField,
+        reset_seq_num_flag: bool,
+        gap_fill_flag: Option<bool>,
+    ) -> SeqPolicy {
+        match MsgTypeBase::from_field(msg_type) {
+            Some(MsgTypeBase::Logout) if self.state.local_reset_unconfirmed => SeqPolicy::IgnoreSeq,
+            Some(MsgTypeBase::Logout) if !self.session_settings.verify_logout => {
+                SeqPolicy::BypassHeader
+            }
+            Some(MsgTypeBase::Logout) => SeqPolicy::Strict,
+            Some(MsgTypeBase::Logon) if self.state.local_reset_unconfirmed => {
+                SeqPolicy::LocalResetAck
+            }
+            Some(MsgTypeBase::Logon) if reset_seq_num_flag => SeqPolicy::PeerReset,
+            Some(MsgTypeBase::Logon) => SeqPolicy::SkipTooHigh,
+            Some(MsgTypeBase::SequenceReset) if gap_fill_flag == Some(true) => SeqPolicy::Strict,
+            Some(MsgTypeBase::SequenceReset) => SeqPolicy::IgnoreSeq,
+            Some(MsgTypeBase::Reject | MsgTypeBase::ResendRequest) => SeqPolicy::SkipTooHigh,
+            Some(MsgTypeBase::Heartbeat | MsgTypeBase::TestRequest) | None => SeqPolicy::Strict,
+        }
+    }
+
+    /// Pure verification across Stages 2-5 (`LogonState` -> `CompID` ->
+    /// `SeqPolicy`/`PossDup` -> `SendingTime`).
+    fn verify_envelope(
+        &self,
+        env: &InboundEnvelope<'_>,
         storage: &impl MessagesStorage,
-        check: HeaderCheck,
     ) -> Result<(), VerifyError> {
-        let sending_time = header.sending_time;
-        let msg_seq_num = header.msg_seq_num;
+        // Stage 2: Session-state gate (`LogonState` x `MsgType` x `ResetSeqNumFlag`).
+        self.check_session_state(env)?;
 
-        // 1. Logon state check
-        self.check_logon_state(msg_type, check.reset_pending)?;
+        // Without a recovered header, Stages 3-5 cannot run; Stage 6 applies
+        // the conservative header-less Reject handling.
+        let (Some(msg_type), Some(header)) = (env.msg_type, env.header) else {
+            return Ok(());
+        };
 
-        // 2. CompID validation
-        self.check_comp_id(&header.sender_comp_id, &header.target_comp_id)?;
+        let policy = self.seq_policy(msg_type, env.reset_seq_num_flag, env.gap_fill_flag);
+        if policy == SeqPolicy::BypassHeader {
+            return Ok(());
+        }
 
+        // Stage 3: CompID validation (49 / 56).
+        self.check_comp_id(
+            msg_type,
+            header.msg_seq_num,
+            &header.sender_comp_id,
+            &header.target_comp_id,
+        )?;
+
+        // Stage 4: Sequence ceiling, TooHigh, PossDup/OrigSendingTime, TooLow.
         let next_target = storage.next_target_msg_seq_num().get();
-
-        // An authorized reset Logon may start new numbering. Ordinary input,
+        // An authorized reset Logon may start new numbering; ordinary input,
         // including SequenceReset, cannot resume an exhausted direction.
-        if !check.reset_pending && next_target == SeqNum::MAX {
+        if policy.checks_ceiling() && next_target == SeqNum::MAX {
             return Err(VerifyError::SeqNumExhausted);
         }
-
-        // 3. Sequence number too high
-        if check.too_high && !check.reset_pending && msg_seq_num > next_target {
-            warn!("Target MsgSeqNum too high, expected {next_target}, got {msg_seq_num}");
+        if policy.checks_too_high() && header.msg_seq_num > next_target {
+            warn!(
+                "Target MsgSeqNum too high, expected {next_target}, got {}",
+                header.msg_seq_num
+            );
             return Err(VerifyError::TooHigh);
         }
-
-        // 4. PossDupFlag / OrigSendingTime
         Self::check_poss_dup(header, msg_type)?;
-
-        // 5. Sequence number too low
-        if check.too_low && !check.reset_pending {
-            Self::check_seq_num_too_low(header, next_target)?;
+        if policy.checks_too_low() {
+            Self::check_seq_num_too_low(header, msg_type, next_target)?;
         }
 
-        // 6. SendingTime accuracy
-        self.check_sending_time(sending_time)?;
-
-        Ok(())
+        // Stage 5: SendingTime(52) accuracy.
+        self.check_sending_time(msg_type, header.msg_seq_num, header.sending_time)
     }
 
-    /// Validate the `OrigSendingTime(122)` that must accompany
-    /// `PossDupFlag(43)=Y`: present (Test Cases §4.5.1 Scenario 2(g),
-    /// `SessionRejectReason(373)=1`) and not after `SendingTime(52)`
-    /// (Scenario 2(f), `373=10`). `SequenceReset<4>` is exempt - a gap fill
-    /// carries `43=Y` without an original send to name.
-    //
-    // Ordered between the too-high and too-low checks in `verify_header`,
-    // and that placement is the point of the function existing:
-    //
-    // - After too-high, because a PossDup message that opens a gap has to
-    //   draw a ResendRequest. Rejecting it would leave the gap unrecovered,
-    //   and the Reject would not even advance NextNumIn - the message is not
-    //   in sequence. It is revalidated in sequence when the queue drains.
-    // - Before too-low, so the duplicate path of Scenario 2(e) still decides
-    //   on an OrigSendingTime that has been checked.
-    //
-    // Neither scenario qualifies the sequence number (2(f) says "MsgSeqNum
-    // as expected", 2(g) says nothing at all), which is why this cannot stay
-    // inside the too-low branch: a PossDup message in sequence never
-    // reached it.
-    fn check_poss_dup(header: &HeaderBase<'_>, msg_type: MsgTypeField) -> Result<(), VerifyError> {
-        if !header.poss_dup_flag.unwrap_or(false) || msg_type == MsgTypeBase::SequenceReset {
-            return Ok(());
-        }
-        let Some(orig_sending_time) = header.orig_sending_time else {
-            warn!("PossDupFlag<43>=Y without OrigSendingTime<122>");
-            return Err(VerifyError::Reject {
-                error: ValidationError::MissingOrigSendingTime,
-                text: Cow::Borrowed(fix_str!("Required tag missing: OrigSendingTime(122)")),
-            });
-        };
-        if orig_sending_time.timestamp() > header.sending_time.timestamp() {
-            error!("OrigSendingTime<122> after SendingTime<52>");
-            return Err(VerifyError::Reject {
-                error: ValidationError::OrigSendingTimeAfterSendingTime,
-                text: Cow::Borrowed(fix_str!("OrigSendingTime(122) after SendingTime(52)")),
-            });
-        }
-        Ok(())
-    }
+    /// Stage 2: Check if the message type is allowed in the current logon state.
+    fn check_session_state(&self, env: &InboundEnvelope<'_>) -> Result<(), VerifyError> {
+        let admin_type = env.msg_type.and_then(MsgTypeBase::from_field);
 
-    /// Check for a sequence number below `next_target`.
-    /// A message marked `PossDupFlag(43)=Y` is a legitimate
-    /// retransmission and yields [`VerifyError::Duplicate`]; anything else is
-    /// [`VerifyError::TooLow`]. Its `OrigSendingTime(122)` was already judged
-    /// by [`Self::check_poss_dup`].
-    pub(super) fn check_seq_num_too_low(
-        header: &HeaderBase<'_>,
-        next_target: SeqNum,
-    ) -> Result<(), VerifyError> {
-        let msg_seq_num = header.msg_seq_num;
-        if msg_seq_num >= next_target {
-            return Ok(());
-        }
-        if header.poss_dup_flag.unwrap_or(false) {
-            warn!("Target too low (duplicate)");
-            return Err(VerifyError::Duplicate);
-        }
-        error!(next_target, "Target MsgSeqNum too low, got {msg_seq_num}");
-        let text = format!("MsgSeqNum too low, expected {next_target}, got {msg_seq_num}");
-        Err(VerifyError::TooLow {
-            text: Cow::Owned(FixString::from_ascii_lossy(text.into_bytes())),
-        })
-    }
-
-    /// Check if the message type is allowed in the current logon state.
-    ///
-    /// `reset_pending` is forwarded from [`Self::verify_header`] - true
-    /// only when [`Self::validate_logon`] is processing a Logon with
-    /// `ResetSeqNumFlag=Y`. It permits a re-Logon over an already
-    /// established session.
-    fn check_logon_state(
-        &self,
-        msg_type: MsgTypeField,
-        reset_pending: bool,
-    ) -> Result<(), VerifyError> {
+        // Unconditional priority in ResetSent ahead of InvalidMsgType: any
+        // traffic other than Logon(A) or Logout(5) ends the reset with Logout.
         if self.state.local_reset_unconfirmed
             && self.state.logon_state == LogonState::ResetSent
-            && msg_type != MsgTypeBase::Logon
-            && msg_type != MsgTypeBase::Logout
+            && !matches!(admin_type, Some(MsgTypeBase::Logon | MsgTypeBase::Logout))
         {
-            return Err(VerifyError::UnexpectedMessageDuringReset { msg_type });
+            return Err(VerifyError::UnexpectedMessageDuringReset);
         }
         // No message type is exempt from the pre-logon gate below. In
         // particular SequenceReset<4> is not: processing it "without regard
@@ -241,39 +281,28 @@ impl<M: SessionMessage> SessionEngine<M> {
         // persisted store.
         let allowed = match self.state.logon_state {
             // Pre-logon: only the initial Logon is permitted. FIX Session
-            // Layer §4.3.1: "If the acceptor receives anything other than
-            // a valid Logon(35=A) request message, an error should be
-            // logged and the transport layer connection terminated
-            // without Logout(35=5) processing." (Test Cases §4.4.2
-            // Scenario 2S.) `InvalidLogonState` is that silent
-            // disconnect.
-            LogonState::Idle => msg_type == MsgTypeBase::Logon,
+            // Layer §4.3.1: terminate without Logout(35=5) processing
+            // (Test Cases §4.4.2 Scenario 2S).
+            LogonState::Idle => admin_type == Some(MsgTypeBase::Logon),
             // Awaiting peer's Logon acknowledgement: only Logon and Logout are
-            // permitted before Established. On initial Logon (`LogonSent`),
-            // Test Cases §4.3.1 Scenario 1B(e) puts non-Logon traffic on the
-            // disconnect path (Reject and Logout are optional there, so
-            // disconnecting silently conforms). On a running reset
-            // (`ResetSent`, either role per §4.4.2), non-Logon/non-Logout
-            // traffic while `local_reset_unconfirmed` is already intercepted
-            // above with `UnexpectedMessageDuringReset` (sending Logout).
+            // permitted before Established (Test Cases §4.3.1 Scenario 1B(e);
+            // §4.4.2). Non-Logon/Logout traffic in ResetSent was already
+            // intercepted above with `UnexpectedMessageDuringReset`.
             LogonState::LogonSent | LogonState::ResetSent => {
-                msg_type == MsgTypeBase::Logon || msg_type == MsgTypeBase::Logout
+                matches!(admin_type, Some(MsgTypeBase::Logon | MsgTypeBase::Logout))
             }
             // Established: anything except a spurious second Logon without
             // ResetSeqNumFlag=Y. A crossing reset Logon(141=Y) while a local
             // reset barrier is pending is refused by `check_peer_reset` with
             // Logout.
-            LogonState::Established => msg_type != MsgTypeBase::Logon || reset_pending,
-            // Logout in flight: keep accepting messages already on the wire -
-            // heartbeats, app messages, the peer's Logout response, and any
-            // ResendRequest or resend response expected before disconnect
-            // (FIX Session Layer §4.10 row 16, §4.10.2). A Logon is never
-            // admitted: §4.10.2 leaves Logout Pending only through resend
-            // handling or disconnect, never back into an active session.
-            LogonState::LogoutSent => msg_type != MsgTypeBase::Logon,
+            LogonState::Established => {
+                admin_type != Some(MsgTypeBase::Logon) || env.reset_seq_num_flag
+            }
+            // Logout in flight: keep accepting messages already on the wire
+            // (FIX Session Layer §4.10 row 16, §4.10.2), never a Logon.
+            LogonState::LogoutSent => admin_type != Some(MsgTypeBase::Logon),
             // The exchange is complete once our acknowledgement is out
-            // (FIX Session Layer §4.6); the IO loop reads nothing more, so
-            // this arm only keeps the match total.
+            // (FIX Session Layer §4.6); the IO loop reads nothing more.
             LogonState::LogoutAcknowledged => false,
         };
         if allowed {
@@ -281,52 +310,88 @@ impl<M: SessionMessage> SessionEngine<M> {
         } else {
             warn!(
                 state = ?self.state.logon_state,
-                reset_pending,
+                reset_seq_num_flag = env.reset_seq_num_flag,
                 "Not allowed: Invalid session state",
             );
             Err(VerifyError::InvalidLogonState)
         }
     }
 
-    /// [`Self::check_logon_state`] for a message that failed to decode, where
-    /// the MsgType may not have been recovered at all.
-    ///
-    /// An unresolvable MsgType cannot be the `Logon<A>` the pre-logon states
-    /// require, so it fails the gate there and passes once established.
-    pub(super) fn check_failed_decode_logon_state(
-        &self,
-        msg_type: Option<MsgTypeField>,
-    ) -> Result<(), VerifyError> {
-        match msg_type {
-            Some(msg_type) => self.check_logon_state(msg_type, false),
-            None if matches!(
-                self.state.logon_state,
-                LogonState::Idle
-                    | LogonState::LogonSent
-                    | LogonState::ResetSent
-                    | LogonState::LogoutAcknowledged
-            ) =>
-            {
-                Err(VerifyError::InvalidLogonState)
-            }
-            None => Ok(()),
+    /// Validate `OrigSendingTime(122)` accompanying `PossDupFlag(43)=Y`:
+    /// present (Test Cases §4.5.1 Scenario 2(g), `373=1`) and not after
+    /// `SendingTime(52)` (Scenario 2(f), `373=10`). `SequenceReset<4>` is
+    /// exempt - a gap fill carries `43=Y` without an original send to name.
+    //
+    // Ordered between the too-high and too-low checks:
+    // - After too-high, so a PossDup message opening a gap draws ResendRequest
+    //   and is revalidated in sequence when the queue drains.
+    // - Before too-low, so Scenario 2(e)'s duplicate path only ignores a
+    //   duplicate whose OrigSendingTime was checked.
+    fn check_poss_dup(header: &HeaderBase<'_>, msg_type: MsgTypeField) -> Result<(), VerifyError> {
+        if !header.poss_dup_flag.unwrap_or(false) || msg_type == MsgTypeBase::SequenceReset {
+            return Ok(());
         }
+        let seq_num = header.msg_seq_num;
+        let Some(orig_sending_time) = header.orig_sending_time else {
+            warn!("PossDupFlag<43>=Y without OrigSendingTime<122>");
+            return Err(VerifyError::Reject {
+                msg_type,
+                seq_num,
+                error: ValidationError::MissingOrigSendingTime,
+                text: Cow::Borrowed(fix_str!("Required tag missing: OrigSendingTime(122)")),
+            });
+        };
+        if orig_sending_time.timestamp() > header.sending_time.timestamp() {
+            error!("OrigSendingTime<122> after SendingTime<52>");
+            return Err(VerifyError::Reject {
+                msg_type,
+                seq_num,
+                error: ValidationError::OrigSendingTimeAfterSendingTime,
+                text: Cow::Borrowed(fix_str!("OrigSendingTime(122) after SendingTime(52)")),
+            });
+        }
+        Ok(())
     }
 
-    /// Check SendingTime accuracy against max_latency.
-    fn check_sending_time(&self, sending_time: UtcTimestamp) -> Result<(), VerifyError> {
+    /// Check for a sequence number below `next_target`.
+    fn check_seq_num_too_low(
+        header: &HeaderBase<'_>,
+        msg_type: MsgTypeField,
+        next_target: SeqNum,
+    ) -> Result<(), VerifyError> {
+        let seq_num = header.msg_seq_num;
+        if seq_num >= next_target {
+            return Ok(());
+        }
+        if header.poss_dup_flag.unwrap_or(false) {
+            warn!("Target too low (duplicate)");
+            return Err(VerifyError::Duplicate);
+        }
+        error!(next_target, "Target MsgSeqNum too low, got {seq_num}");
+        let text = format!("MsgSeqNum too low, expected {next_target}, got {seq_num}");
+        Err(VerifyError::TooLow {
+            msg_type,
+            seq_num,
+            text: Cow::Owned(FixString::from_ascii_lossy(text.into_bytes())),
+        })
+    }
+
+    /// Check `SendingTime(52)` accuracy against `max_latency`.
+    fn check_sending_time(
+        &self,
+        msg_type: MsgTypeField,
+        seq_num: SeqNum,
+        sending_time: UtcTimestamp,
+    ) -> Result<(), VerifyError> {
         let Some(max_latency) = self.session_settings.max_latency else {
             return Ok(());
         };
-        // If max_latency is too large for chrono::Duration, treat it as
-        // "no limit" - skip the check rather than panicking.
         let Ok(threshold) = chrono::Duration::from_std(max_latency) else {
             return Ok(());
         };
 
         let now = Utc::now();
-        let sending_timestamp = sending_time.timestamp();
-        let abs_time_diff = (now - sending_timestamp).abs();
+        let abs_time_diff = (now - sending_time.timestamp()).abs();
         if abs_time_diff > threshold {
             warn!(
                 ?abs_time_diff,
@@ -334,6 +399,8 @@ impl<M: SessionMessage> SessionEngine<M> {
                 "SendingTime<52> verification failed"
             );
             Err(VerifyError::Reject {
+                msg_type,
+                seq_num,
                 error: ValidationError::SendingTimeAccuracy { max_latency },
                 text: Cow::Borrowed(fix_str!("SendingTime accuracy problem")),
             })
@@ -342,9 +409,11 @@ impl<M: SessionMessage> SessionEngine<M> {
         }
     }
 
-    /// Validate SenderCompID and TargetCompID against the session identity.
+    /// Validate `SenderCompID(49)` and `TargetCompID(56)` against session identity.
     fn check_comp_id(
         &self,
+        msg_type: MsgTypeField,
+        seq_num: SeqNum,
         sender_comp_id: &FixStr,
         target_comp_id: &FixStr,
     ) -> Result<(), VerifyError> {
@@ -353,6 +422,8 @@ impl<M: SessionMessage> SessionEngine<M> {
         }
         if self.session_id.sender_comp_id() != target_comp_id {
             Err(VerifyError::Reject {
+                msg_type,
+                seq_num,
                 error: ValidationError::CompIdMismatch {
                     tag: TAG_TARGET_COMP_ID,
                     expected: self.session_id.sender_comp_id().to_owned(),
@@ -361,6 +432,8 @@ impl<M: SessionMessage> SessionEngine<M> {
             })
         } else if self.session_id.target_comp_id() != sender_comp_id {
             Err(VerifyError::Reject {
+                msg_type,
+                seq_num,
                 error: ValidationError::CompIdMismatch {
                     tag: TAG_SENDER_COMP_ID,
                     expected: self.session_id.target_comp_id().to_owned(),
@@ -409,23 +482,22 @@ impl<M: SessionMessage> SessionEngine<M> {
         HandlerResult::Disconnect(reason)
     }
 
-    /// Check the header, notify `notify` (when a complete message is present)
-    /// and apply any protocol refusal synchronously. Returns `Ok(None)` when
-    /// message-specific validation can continue.
-    pub(super) fn validate<S: MessagesStorage, H: SessionHandler<M>>(
+    /// Run Stages 2-5 on `env`, notifying `handler` when `msg` is present and
+    /// staging any synchronous refusal reply. Returns `Ok(None)` when Stage 6
+    /// can proceed.
+    pub(super) fn validate_envelope<S: MessagesStorage, H: SessionHandler<M>>(
         &mut self,
-        header: &HeaderBase<'_>,
-        msg_type: MsgTypeField,
+        env: &InboundEnvelope<'_>,
         storage: &mut S,
-        notify: Option<(&M, &mut H)>,
-        check: HeaderCheck,
+        msg: Option<&M>,
+        handler: &mut H,
     ) -> Result<Option<HandlerResult>, FatalError> {
-        let Some(error) = self.verify_header(header, msg_type, storage, check).err() else {
+        let Some(error) = self.verify_envelope(env, storage).err() else {
             return Ok(None);
         };
 
         Ok(Some(match error {
-            VerifyError::TooHigh => HandlerResult::Enqueue,
+            VerifyError::TooHigh => HandlerResult::EnqueueDeferred,
 
             VerifyError::Duplicate => HandlerResult::Handled,
 
@@ -434,9 +506,16 @@ impl<M: SessionMessage> SessionEngine<M> {
                 HandlerResult::Handled
             }
 
-            VerifyError::Reject { error, text } => {
-                notify_validation_error(notify, &error);
-                self.consume_seq_num(msg_type, header.msg_seq_num, storage)?;
+            VerifyError::Reject {
+                msg_type,
+                seq_num,
+                error,
+                text,
+            } => {
+                if let Some(msg) = msg {
+                    handler.on_input_error(InputError::Validation { msg, error: &error });
+                }
+                self.consume_seq_num(msg_type, seq_num, storage)?;
                 let disconnect = match &error {
                     ValidationError::CompIdMismatch { .. } => Some(SessionEndReason::InvalidCompId),
                     ValidationError::SendingTimeAccuracy { .. } => {
@@ -453,28 +532,27 @@ impl<M: SessionMessage> SessionEngine<M> {
                     _ => None,
                 };
                 if let Some(reason) = disconnect {
-                    self.refuse_with_logout(
-                        msg_type,
-                        header.msg_seq_num,
-                        &error,
-                        text,
-                        None,
-                        reason,
-                    )
+                    self.refuse_with_logout(msg_type, seq_num, &error, text, None, reason)
                 } else {
-                    self.reject_validation(msg_type, header.msg_seq_num, &error, text);
+                    self.reject_validation(msg_type, seq_num, &error, text);
                     HandlerResult::Handled
                 }
             }
 
-            VerifyError::TooLow { text } => {
+            VerifyError::TooLow {
+                msg_type,
+                seq_num,
+                text,
+            } => {
                 let error = ValidationError::MsgSeqNumTooLow {
                     expected: storage.next_target_msg_seq_num().get(),
                 };
-                notify_validation_error(notify, &error);
+                if let Some(msg) = msg {
+                    handler.on_input_error(InputError::Validation { msg, error: &error });
+                }
                 self.refuse_with_logout(
                     msg_type,
-                    header.msg_seq_num,
+                    seq_num,
                     &error,
                     text,
                     Some(SessionStatusBase::ReceivedMsgSeqNumTooLow.into()),
@@ -483,47 +561,43 @@ impl<M: SessionMessage> SessionEngine<M> {
             }
 
             VerifyError::InvalidLogonState => {
-                notify_validation_error(notify, &ValidationError::UnexpectedMessage);
+                if let Some(msg) = msg {
+                    handler.on_input_error(InputError::Validation {
+                        msg,
+                        error: &ValidationError::UnexpectedMessage,
+                    });
+                }
                 HandlerResult::Disconnect(SessionEndReason::InvalidLogonState)
             }
 
-            VerifyError::UnexpectedMessageDuringReset { msg_type: actual } => {
-                let error = ValidationError::UnexpectedMessage;
-                notify_validation_error(notify, &error);
-                self.refuse_with_logout(
-                    msg_type,
-                    header.msg_seq_num,
-                    &error,
-                    Cow::Owned(unexpected_reset_logout_text(actual)),
+            VerifyError::UnexpectedMessageDuringReset => {
+                if let Some(msg) = msg {
+                    handler.on_input_error(InputError::Validation {
+                        msg,
+                        error: &ValidationError::UnexpectedMessage,
+                    });
+                }
+                self.push_logout(
                     None,
-                    SessionEndReason::InvalidLogonState,
-                )
+                    Some(unexpected_reset_logout_text(env.display_msg_type())),
+                );
+                HandlerResult::Disconnect(SessionEndReason::InvalidLogonState)
             }
         }))
     }
 
-    /// Validate the header and NewSeqNo before delivering a SequenceReset.
-    /// A Reset ignores its own MsgSeqNum; a GapFill follows normal ordering.
+    /// Stage 6: Validate `NewSeqNo(36)` on a `SequenceReset<4>` after Stages
+    /// 2-5 have passed.
     pub(super) fn validate_sequence_reset<S: MessagesStorage, H: SessionHandler<M>>(
         &mut self,
         msg: &M,
         header: &HeaderBase<'_>,
         sequence_reset: SequenceResetBase,
-        storage: &mut S,
+        storage: &S,
         handler: &mut H,
-    ) -> Result<Option<HandlerResult>, FatalError> {
+    ) -> Option<HandlerResult> {
         let gap_fill_flag = sequence_reset.gap_fill_flag.unwrap_or(false);
         const MSG_TYPE: MsgTypeField = MsgTypeBase::SequenceReset.raw_value();
-        let check = if gap_fill_flag {
-            HeaderCheck::STRICT
-        } else {
-            HeaderCheck::NO_SEQ
-        };
-        if let Some(result) =
-            self.validate(header, MSG_TYPE, storage, Some((msg, handler)), check)?
-        {
-            return Ok(Some(result));
-        }
 
         // A GapFill reaches this check in sequence. Equality is invalid
         // there (Test Cases Scenario 10(e)), but a Reset with the same
@@ -535,7 +609,7 @@ impl<M: SessionMessage> SessionEngine<M> {
             let error = ValidationError::InvalidNewSeqNo {
                 expected: next_target,
             };
-            notify_validation_error(Some((msg, handler)), &error);
+            handler.on_input_error(InputError::Validation { msg, error: &error });
             self.reject_validation(
                 MSG_TYPE,
                 header.msg_seq_num,
@@ -544,14 +618,14 @@ impl<M: SessionMessage> SessionEngine<M> {
                     "ValueIsIncorrect (tag=36) - attempt to lower sequence number"
                 )),
             );
-            return Ok(Some(HandlerResult::Handled));
+            return Some(HandlerResult::Handled);
         }
 
-        Ok(None)
+        None
     }
 
-    /// Validate the header and requested range before delivering a ResendRequest.
-    /// A valid request's too-high MsgSeqNum is handled after application acceptance.
+    /// Stage 6: Validate requested range on a `ResendRequest<2>` after Stages
+    /// 2-5 have passed.
     pub(super) fn validate_resend_request<S: MessagesStorage, H: SessionHandler<M>>(
         &mut self,
         msg: &M,
@@ -561,19 +635,6 @@ impl<M: SessionMessage> SessionEngine<M> {
         handler: &mut H,
     ) -> Result<Option<HandlerResult>, FatalError> {
         const MSG_TYPE: MsgTypeField = MsgTypeBase::ResendRequest.raw_value();
-        if let Some(result) = self.validate(
-            header,
-            MSG_TYPE,
-            storage,
-            Some((msg, handler)),
-            HeaderCheck {
-                too_high: false,
-                too_low: true,
-                reset_pending: false,
-            },
-        )? {
-            return Ok(Some(result));
-        }
 
         let begin_seq_no = resend_request.begin_seq_no;
         let end_seq_no = resend_request.end_seq_no;
@@ -583,7 +644,7 @@ impl<M: SessionMessage> SessionEngine<M> {
         // a queued ResendRequest is not processed again after gap recovery.
         if begin_seq_no == 0 || (end_seq_no != 0 && begin_seq_no > end_seq_no) {
             let error = ValidationError::InvalidResendRange;
-            notify_validation_error(Some((msg, handler)), &error);
+            handler.on_input_error(InputError::Validation { msg, error: &error });
             let text = Cow::Owned(FixString::from_ascii_lossy(
                 format!(
                     "ValueIsIncorrect (tag=7) - invalid resend range {begin_seq_no}..{end_seq_no}"
@@ -596,7 +657,7 @@ impl<M: SessionMessage> SessionEngine<M> {
             }
             self.reject_validation(MSG_TYPE, header.msg_seq_num, &error, text);
             return Ok(Some(if too_high {
-                HandlerResult::Enqueue
+                HandlerResult::EnqueueProcessed
             } else {
                 HandlerResult::Handled
             }));

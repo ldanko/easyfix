@@ -288,7 +288,7 @@ fn unexpected_message_during_reset_sent_emits_logout_and_unexpected_message_erro
 
 #[test]
 fn undecodable_messages_during_reset_sent_preserve_state_and_unknown_type_rules() {
-    // Known non-Logon/Logout type with recovered header -> Logout with diagnostic text, no Reject.
+    // Known non-Logon/Logout type with recovered header -> Stage 2 Logout only, no Reject.
     let mut driver = start_running_reset_sent(SessionSettings::default());
     let err = test_helpers::body_reject_error(
         fix_str!("D"),
@@ -297,15 +297,23 @@ fn undecodable_messages_during_reset_sent_preserve_state_and_unknown_type_rules(
         SessionRejectReasonBase::RequiredTagMissing,
     );
     let out = driver.step_deserialize_error(err);
+    assert!(driver.handler().input_errors().is_empty());
     assert_eq!(out.len(), 1);
     assert_matches!(
         as_admin(&out[0]),
         AdminBase::Logout(l)
             if l.text.as_deref() == Some(fix_str!("Unexpected MsgType(D) during sequence number reset"))
     );
-    assert!(driver.session_end().unwrap().reset_unconfirmed);
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 1);
+    let end = driver.session_end().unwrap();
+    assert_eq!(
+        end.context,
+        EndContext::Closing(SessionEndReason::InvalidLogonState)
+    );
+    assert!(end.reset_unconfirmed);
 
-    // Unknown MsgType without recovered header retains decoder Reject followed by Logout.
+    // Unknown MsgType without recovered header ALSO fails Stage 2 unconditionally:
+    // single Logout naming MsgType(ZZ), no Reject<3>, no callback notification.
     let mut driver = start_running_reset_sent(SessionSettings::default());
     let err = DeserializeError {
         kind: DeserializeErrorKind::Reject {
@@ -317,10 +325,138 @@ fn undecodable_messages_during_reset_sent_preserve_state_and_unknown_type_rules(
         header: None,
     };
     let out = driver.step_deserialize_error(err);
-    assert_eq!(out.len(), 2);
-    assert_msg_type(&out[0], MsgTypeBase::Reject);
-    assert_msg_type(&out[1], MsgTypeBase::Logout);
-    assert!(driver.session_end().unwrap().reset_unconfirmed);
+    assert!(driver.handler().input_errors().is_empty());
+    assert_eq!(out.len(), 1);
+    assert_matches!(
+        as_admin(&out[0]),
+        AdminBase::Logout(l)
+            if l.text.as_deref() == Some(fix_str!("Unexpected MsgType(ZZ) during sequence number reset"))
+    );
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 1);
+    let end = driver.session_end().unwrap();
+    assert_eq!(
+        end.context,
+        EndContext::Closing(SessionEndReason::InvalidLogonState)
+    );
+    assert!(end.reset_unconfirmed);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UnknownMsgTypeState {
+    Idle,
+    LogonSentResume,
+    LogonSentReset,
+    ResetSent,
+    Established,
+    LogoutSent,
+}
+
+#[rstest]
+fn unknown_msg_type_zz_follows_stage_two_gate_across_session_states(
+    #[values(
+        UnknownMsgTypeState::Idle,
+        UnknownMsgTypeState::LogonSentResume,
+        UnknownMsgTypeState::LogonSentReset,
+        UnknownMsgTypeState::ResetSent,
+        UnknownMsgTypeState::Established,
+        UnknownMsgTypeState::LogoutSent
+    )]
+    state: UnknownMsgTypeState,
+) {
+    let mut driver = match state {
+        UnknownMsgTypeState::Idle => EngineDriver::new(SessionSettings::default()),
+        UnknownMsgTypeState::LogonSentResume => {
+            let mut d = EngineDriver::new(SessionSettings::default());
+            let _ = d.open_initiator(SessionStart::Resume);
+            d
+        }
+        UnknownMsgTypeState::LogonSentReset => {
+            let mut d = EngineDriver::new(SessionSettings::default());
+            let _ = d.open_initiator(SessionStart::Reset);
+            d
+        }
+        UnknownMsgTypeState::ResetSent => start_running_reset_sent(SessionSettings::default()),
+        UnknownMsgTypeState::Established => EngineDriver::logged_on(SessionSettings::default()),
+        UnknownMsgTypeState::LogoutSent => {
+            let mut d = EngineDriver::logged_on(SessionSettings::default());
+            let _ = d.step_control(ControlMsg::Logout {
+                session_status: None,
+                text: None,
+                disconnect: false,
+            });
+            d
+        }
+    };
+
+    let out = driver.step_deserialize_error(DeserializeError {
+        kind: DeserializeErrorKind::Reject {
+            msg_type: Some(fix_str!("ZZ").to_owned()),
+            seq_num: 1,
+            tag: Some(35),
+            reason: SessionRejectReasonBase::InvalidMsgType.into(),
+        },
+        header: None,
+    });
+
+    match state {
+        UnknownMsgTypeState::Idle
+        | UnknownMsgTypeState::LogonSentResume
+        | UnknownMsgTypeState::LogonSentReset => {
+            assert!(out.is_empty(), "{state:?}");
+            assert!(driver.handler().input_errors().is_empty(), "{state:?}");
+            assert_eq!(
+                driver.storage().next_target_msg_seq_num().get(),
+                1,
+                "{state:?}"
+            );
+            assert_eq!(
+                driver.session_end().map(|e| e.context),
+                Some(EndContext::Closing(SessionEndReason::InvalidLogonState)),
+                "{state:?}"
+            );
+        }
+        UnknownMsgTypeState::ResetSent => {
+            assert_eq!(out.len(), 1, "{state:?}");
+            assert_matches!(
+                as_admin(&out[0]),
+                AdminBase::Logout(l)
+                    if l.text.as_deref() == Some(fix_str!("Unexpected MsgType(ZZ) during sequence number reset"))
+            );
+            assert!(driver.handler().input_errors().is_empty(), "{state:?}");
+            assert_eq!(driver.storage().next_target_msg_seq_num().get(), 1);
+            let end = driver.session_end().unwrap();
+            assert_eq!(
+                end.context,
+                EndContext::Closing(SessionEndReason::InvalidLogonState)
+            );
+            assert!(end.reset_unconfirmed);
+        }
+        UnknownMsgTypeState::Established | UnknownMsgTypeState::LogoutSent => {
+            // Scenario 2(q): Reject(373=11) + NextNumIn increment, session remains open.
+            assert_eq!(out.len(), 1, "{state:?}");
+            assert_matches!(
+                as_admin(&out[0]),
+                AdminBase::Reject(r)
+                    if r.ref_seq_num == 1
+                        && r.ref_tag_id == Some(35)
+                        && r.session_reject_reason == Some(SessionRejectReasonBase::InvalidMsgType.into())
+            );
+            assert_matches!(
+                driver.handler().input_errors(),
+                [RecordedInputError::Deserialize {
+                    has_header: false,
+                    ..
+                }],
+                "{state:?}"
+            );
+            assert_eq!(
+                driver.storage().next_target_msg_seq_num().get(),
+                2,
+                "{state:?}"
+            );
+            assert!(driver.session_end().is_none(), "{state:?}");
+        }
+    }
 }
 
 #[rstest]

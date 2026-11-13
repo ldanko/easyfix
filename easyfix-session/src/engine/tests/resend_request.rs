@@ -892,3 +892,76 @@ fn disconnect_after_queued_input_does_not_request_the_next_gap() {
     assert!(out.is_empty(), "Disconnect must not produce a response");
     assert!(driver.deadline(TimeoutEvent::InboundRecovery).is_none());
 }
+
+#[test]
+fn interleaved_deferred_and_already_processed_entries_drain_in_exact_order() {
+    let mut driver = EngineDriver::logged_on(SessionSettings {
+        accept_reset_in_session: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        driver
+            .step_send(test_helpers::new_order_single_with_empty_header())
+            .len(),
+        1
+    );
+
+    // seq 2: Deferred app message -> requests missing seq 1.
+    let out = driver.step_input(test_helpers::new_order_single(2));
+    assert_single_resend_request(&out, 1, 1);
+
+    // seq 3: Accepted out-of-order ResendRequest(1..=1) -> replays 1, parks AlreadyProcessed.
+    let out = driver.step_input(test_helpers::resend_request(3, 1, 1));
+    assert_replayed_seq_nums(&out, [1]);
+
+    // seq 4: Invalid-range out-of-order ResendRequest(0..=0) -> Rejects once, parks AlreadyProcessed.
+    let out = driver.step_input(test_helpers::resend_request(4, 0, 0));
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Reject);
+
+    // seq 5: Retransmitted peer reset Logon(141=Y, 43=Y) -> ignored body, parks AlreadyProcessed.
+    let mut dup_reset = test_helpers::logon_with_options(
+        5,
+        fix_str!("TARGET"),
+        fix_str!("SENDER"),
+        30,
+        Some(true),
+        None,
+    );
+    dup_reset.set_poss_dup_flag(Some(true));
+    dup_reset.set_orig_sending_time(Some(dup_reset.sending_time()));
+    assert!(driver.step_input(dup_reset).is_empty());
+
+    // seq 6: Deferred app message.
+    assert!(
+        driver
+            .step_input(test_helpers::new_order_single(6))
+            .is_empty()
+    );
+    assert!(driver.handler().app_in().is_empty());
+    assert_eq!(
+        driver.handler().admin_in(),
+        &[(3, MsgTypeBase::ResendRequest.into())]
+    );
+
+    // Closing missing seq 1 drains 2 (Deferred), 3..=5 (AlreadyProcessed), and 6 (Deferred)
+    // without re-running ResendRequest replay, Reject, or reset Logon side effects.
+    let out = driver.step_input(test_helpers::heartbeat(1, None));
+    assert!(out.is_empty());
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 7);
+    let app_seqs: Vec<SeqNum> = driver
+        .handler()
+        .app_in()
+        .iter()
+        .map(|msg| msg.msg_seq_num())
+        .collect();
+    assert_eq!(app_seqs, vec![2, 6]);
+    assert_eq!(
+        driver.handler().admin_in(),
+        &[
+            (3, MsgTypeBase::ResendRequest.into()),
+            (1, MsgTypeBase::Heartbeat.into()),
+        ]
+    );
+    assert_eq!(driver.handler().input_errors().len(), 1);
+}

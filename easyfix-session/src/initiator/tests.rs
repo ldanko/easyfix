@@ -1067,9 +1067,12 @@ async fn consumed_reset_ack_number_stops_the_next_input(
     };
     input.extend_from_slice(&start_ack(true));
     peer.write_all(&input).await.unwrap();
-    let expected: &[MsgTypeBase] = match first {
-        0..=2 => &[MsgTypeBase::Reject, MsgTypeBase::Logout],
-        _ => &[MsgTypeBase::Logout],
+    let expected: &[MsgTypeBase] = match (first, in_session) {
+        // Stage 2 disconnects silently on unknown MsgType in LogonSent, and
+        // emits only the unexpected-message Logout in ResetSent.
+        (0, false) => &[],
+        (0, true) | (3, _) => &[MsgTypeBase::Logout],
+        _ => &[MsgTypeBase::Reject, MsgTypeBase::Logout],
     };
     let mut next_out = 2;
     for msg_type in expected {
@@ -1085,10 +1088,12 @@ async fn consumed_reset_ack_number_stops_the_next_input(
         if *msg_type == MsgTypeBase::Reject {
             assert_matches!(reply.try_as_admin(), Some(AdminBase::Reject(reject))
             if reject.session_reject_reason == Some(match first {
-                0 => SessionRejectReasonBase::InvalidMsgType,
                 1 => SessionRejectReasonBase::RequiredTagMissing,
                 _ => SessionRejectReasonBase::ValueIsIncorrect,
             }.into()));
+        } else if first == 0 {
+            assert_matches!(reply.try_as_admin(), Some(AdminBase::Logout(logout))
+            if logout.text.as_deref() == Some(fix_str!("Unexpected MsgType(ZZ) during sequence number reset")));
         }
     }
     assert!(buf.is_empty());
@@ -1130,7 +1135,10 @@ async fn consumed_reset_ack_number_stops_the_next_input(
     let saved = initiator.inner.storage.borrow();
     let storage = saved.as_ref().unwrap();
     assert_eq!(storage.next_sender_msg_seq_num().get(), next_out);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
+    assert_eq!(
+        storage.next_target_msg_seq_num().get(),
+        if first == 0 { 1 } else { 2 }
+    );
 }
 
 #[tokio::test(flavor = "local")]

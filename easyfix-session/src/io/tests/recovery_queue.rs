@@ -955,3 +955,78 @@ async fn queued_message_drain_yields_to_other_local_tasks_between_batches() {
     control_tx.send(ControlMsg::Disconnect).await.unwrap();
     session_task.await.unwrap();
 }
+
+/// Draining `QueuedEntry::Deferred` messages after a gap closes must not call
+/// `timers.on_input_received()` - inbound keep-alive tracks wire arrivals, not
+/// delayed local queue drains.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn draining_deferred_queued_messages_does_not_reset_inbound_keep_alive() {
+    let mut harness = build_harness();
+    // Gate the second Heartbeat callback (`seq = 3`, drained from `Deferred`)
+    // so time can advance before the remaining queued message (`seq = 4`) drains.
+    let (mut entered_rx, release) = harness.handler.gate_admin_in(MsgTypeBase::Heartbeat, 1);
+
+    let (server_io, mut client_io) = io::duplex(8192);
+    let (server_reader, server_writer) = io::split(server_io);
+    let (session_task, mut events_rx, control_tx) =
+        harness.spawn_acceptor(server_reader, server_writer, build_peer_logon(1, 10));
+
+    logon_handshake(&mut client_io, &mut events_rx).await;
+
+    // Park seq 3 (Heartbeat) and seq 4 (NewOrderSingle) behind missing seq 2.
+    client_io
+        .write_all(&test_helpers::heartbeat_bytes(3))
+        .await
+        .unwrap();
+    client_io
+        .write_all(&test_helpers::serialize_message(
+            &test_helpers::new_order_single(4),
+        ))
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    let rr = read_one_message(&mut client_io, &mut buf).await;
+    assert_eq!(SessionMessage::msg_type(&*rr), MsgTypeBase::ResendRequest);
+    for _ in 0..4 {
+        task::yield_now().await;
+    }
+
+    // At t = 1s, wire arrival of seq 2 sets the 1.2x (12s) input deadline to t = 13s,
+    // then begins draining `Deferred(3)`, pausing inside `on_admin_msg_in`.
+    time::advance(Duration::from_secs(1)).await;
+    client_io
+        .write_all(&test_helpers::heartbeat_bytes(2))
+        .await
+        .unwrap();
+    entered_rx.recv().await.unwrap();
+
+    // Advance to t = 6s before releasing `Deferred(3)` so `Deferred(4)` is popped
+    // from the queue at t = 6s without any new wire input.
+    time::advance(Duration::from_secs(5)).await;
+    release.send(InputAction::Accept).unwrap();
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::Heartbeat)
+    );
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::Heartbeat)
+    );
+    assert_matches!(events_rx.recv().await.unwrap(), TestEvent::AppMsgIn);
+
+    // At t = 10s, the outbound keep-alive Heartbeat goes out; no TestRequest yet at t = 12s.
+    time::advance(Duration::from_secs(6)).await;
+    let out_hb = read_one_message(&mut client_io, &mut buf).await;
+    assert_eq!(SessionMessage::msg_type(&*out_hb), MsgTypeBase::Heartbeat);
+    task::yield_now().await;
+    assert!(buf.is_empty());
+
+    // At t = 13s (12s after the last wire input at t = 1s, NOT 12s after draining at t = 6s),
+    // the input-timeout TestRequest fires.
+    time::advance(Duration::from_secs(1)).await;
+    let probe = read_one_message(&mut client_io, &mut buf).await;
+    assert_eq!(SessionMessage::msg_type(&*probe), MsgTypeBase::TestRequest);
+
+    control_tx.send(ControlMsg::Disconnect).await.unwrap();
+    session_task.await.unwrap();
+}

@@ -8,21 +8,15 @@ use std::{
 
 use chrono::Utc;
 use easyfix_core::{
-    base_messages::{AdminBase, HeaderBase, HeartbeatBase, MsgTypeBase, TestRequestBase},
+    base_messages::{AdminBase, HeartbeatBase, TestRequestBase},
     basic_types::{FixStr, FixString, Int, NonZeroSeqNum, SeqNum},
     fix_str,
     message::SessionMessage,
 };
 use tracing::warn;
 
-use super::{
-    FatalError, HandlerResult, LogonState, PendingLocalReset, SessionEngine,
-    validation::HeaderCheck,
-};
-use crate::{
-    application::{SessionEndReason, SessionHandler},
-    messages_storage::MessagesStorage,
-};
+use super::{FatalError, HandlerResult, LogonState, PendingLocalReset, SessionEngine};
+use crate::{application::SessionEndReason, messages_storage::MessagesStorage};
 
 impl<M: SessionMessage> SessionEngine<M> {
     /// Hold new keep-alive TestRequests throughout preparation and ACK wait.
@@ -59,22 +53,6 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// Push a TestRequest to admin_output.
     pub(super) fn send_test_request(&mut self, test_req_id: Cow<'static, FixStr>) {
         self.push_admin(AdminBase::TestRequest(TestRequestBase { test_req_id }));
-    }
-
-    pub(super) fn on_heartbeat<S: MessagesStorage, H: SessionHandler<M>>(
-        &mut self,
-        msg: &M,
-        header: &HeaderBase<'_>,
-        storage: &mut S,
-        handler: &mut H,
-    ) -> Result<Option<HandlerResult>, FatalError> {
-        self.validate(
-            header,
-            MsgTypeBase::Heartbeat.into(),
-            storage,
-            Some((msg, handler)),
-            HeaderCheck::STRICT,
-        )
     }
 
     pub(super) fn process_heartbeat<S: MessagesStorage>(
@@ -161,22 +139,6 @@ impl<M: SessionMessage> SessionEngine<M> {
                 .auto_disconnect_after_no_logon_response,
         );
         Ok(true)
-    }
-
-    pub(super) fn on_test_request<S: MessagesStorage, H: SessionHandler<M>>(
-        &mut self,
-        msg: &M,
-        header: &HeaderBase<'_>,
-        storage: &mut S,
-        handler: &mut H,
-    ) -> Result<Option<HandlerResult>, FatalError> {
-        self.validate(
-            header,
-            MsgTypeBase::TestRequest.into(),
-            storage,
-            Some((msg, handler)),
-            HeaderCheck::STRICT,
-        )
     }
 
     pub(super) fn process_test_request<S: MessagesStorage>(

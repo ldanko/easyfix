@@ -26,6 +26,26 @@ fn on_reject_normal() {
     assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
 }
 
+/// `SeqPolicy::SkipTooHigh` on `Reject<3>`: an out-of-sequence `Reject` must
+/// neither trigger a `ResendRequest` cascade nor advance `NextNumIn` past the
+/// missing sequence numbers below it.
+#[test]
+fn on_reject_too_high_skips_resend_without_advancing_target() {
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    let out = driver.step_input(test_helpers::reject(4, 1));
+    assert!(out.is_empty());
+    assert_eq!(driver.handler().admin_in().len(), 1);
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 1);
+
+    // Next normal message above the gap still requests the missing prefix from 1.
+    let out = driver.step_input(test_helpers::heartbeat(5, None));
+    assert_eq!(out.len(), 1);
+    assert_matches!(
+        as_admin(&out[0]),
+        AdminBase::ResendRequest(rr) if rr.begin_seq_no == 1 && rr.end_seq_no == 4
+    );
+}
+
 #[rstest]
 fn target_counter_failures_stop_admin_processing_and_future_dispatch(
     #[values(FailureTiming::Before, FailureTiming::After)] timing: FailureTiming,

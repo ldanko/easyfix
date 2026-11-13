@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 use std::ops::RangeInclusive;
-use std::{borrow::Cow, mem, ops::Range};
+use std::{borrow::Cow, collections::BTreeMap, mem, ops::Range};
 
 use easyfix_core::{
     base_messages::{AdminBase, HeaderBase, MsgTypeBase, ResendRequestBase, SequenceResetBase},
@@ -11,7 +11,7 @@ use easyfix_core::{
 };
 use tracing::{debug, error, info, warn};
 
-use super::{FatalError, HandlerResult, InputResult, PendingOutput, SessionEngine};
+use super::{FatalError, HandlerResult, InputResult, PendingOutput, QueuedEntry, SessionEngine};
 use crate::{
     application::{SessionHandler, TimeoutKind},
     messages_storage::MessagesStorage,
@@ -239,18 +239,16 @@ impl<M: SessionMessage> SessionEngine<M> {
         // again - it would only pin memory and defeat the clamp in
         // `request_resend`, which reads the lowest key in the queue.
         //
-        // Reaching this with a non-empty cut means the peer's SequenceReset
+        // Reaching this with deferred messages means the peer's SequenceReset
         // skipped over numbers it had already transmitted, and those
         // messages are lost to the application. The spec still mandates
         // honouring the jump (Session Test Cases Scenario 10b / 11a), so
         // reporting it is the only lever left.
         let kept = self.state.queue.split_off(&next_target);
         let discarded = mem::replace(&mut self.state.queue, kept);
-        if let (Some((&first, _)), Some((&last, _))) =
-            (discarded.first_key_value(), discarded.last_key_value())
-        {
+        if let Some((count, first, last)) = deferred_discard_summary(&discarded) {
             error!(
-                count = discarded.len(),
+                count,
                 first,
                 last,
                 next_target,
@@ -280,17 +278,15 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.state.inbound_recovery_target = None;
         self.timers.disarm_inbound_recovery();
 
-        // Parked messages were received and are now lost to the application.
-        // The peer was supposed to close its gaps before resetting (4.4.2
-        // suggests a TestRequest/Heartbeat round trip for exactly that), so
-        // a non-empty cut is the peer's doing and worth reporting, as in
-        // `discard_queued_below`.
+        // Parked deferred messages were received and are now lost to the
+        // application. The peer was supposed to close its gaps before
+        // resetting (4.4.2 suggests a TestRequest/Heartbeat round trip for
+        // exactly that), so a non-empty cut is the peer's doing and worth
+        // reporting, as in `discard_queued_below`.
         let discarded = mem::take(&mut self.state.queue);
-        if let (Some((&first, _)), Some((&last, _))) =
-            (discarded.first_key_value(), discarded.last_key_value())
-        {
+        if let Some((count, first, last)) = deferred_discard_summary(&discarded) {
             error!(
-                count = discarded.len(),
+                count,
                 first,
                 last,
                 "Discarding parked out-of-order messages on sequence reset; they \
@@ -388,17 +384,6 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.track_inbound_recovery(begin_seq_no);
     }
 
-    pub(super) fn on_resend_request<S: MessagesStorage, H: SessionHandler<M>>(
-        &mut self,
-        msg: &M,
-        header: &HeaderBase<'_>,
-        resend_request: ResendRequestBase,
-        storage: &mut S,
-        handler: &mut H,
-    ) -> Result<Option<HandlerResult>, FatalError> {
-        self.validate_resend_request(msg, header, resend_request, storage, handler)
-    }
-
     pub(super) fn process_resend_request<S: MessagesStorage>(
         &mut self,
         msg_seq_num: SeqNum,
@@ -435,13 +420,11 @@ impl<M: SessionMessage> SessionEngine<M> {
             self.pending_resends.push_back(begin_seq_no..=adjusted_end);
         }
 
-        // Manual too-high check - `validate_resend_request` skipped it during
-        // the validation phase. `apply_processing_outcome` handles enqueue
-        // and ResendRequest
-        // for the gap.
+        // `SeqPolicy::SkipTooHigh` deferred gap detection so replay executes
+        // first (§4.8.8); park `QueuedEntry::AlreadyProcessed` on a gap.
         let next_target = storage.next_target_msg_seq_num().get();
         if msg_seq_num > next_target {
-            return Ok(HandlerResult::Enqueue);
+            return Ok(HandlerResult::EnqueueProcessed);
         }
 
         if next_target == msg_seq_num {
@@ -449,17 +432,6 @@ impl<M: SessionMessage> SessionEngine<M> {
         }
 
         Ok(HandlerResult::Handled)
-    }
-
-    pub(super) fn on_sequence_reset<S: MessagesStorage, H: SessionHandler<M>>(
-        &mut self,
-        msg: &M,
-        header: &HeaderBase<'_>,
-        sequence_reset: SequenceResetBase,
-        storage: &mut S,
-        handler: &mut H,
-    ) -> Result<Option<HandlerResult>, FatalError> {
-        self.validate_sequence_reset(msg, header, sequence_reset, storage, handler)
     }
 
     pub(super) fn process_sequence_reset<S: MessagesStorage>(
@@ -666,7 +638,7 @@ impl<M: SessionMessage> SessionEngine<M> {
     }
 
     /// Take the next queued out-of-order message after gap recovery.
-    /// Returns None when the queue is empty or the next message's
+    /// Returns `None` when the queue is empty or the next message's
     /// seq num hasn't been reached yet.
     pub(crate) fn next_queued_message<S: MessagesStorage, H: SessionHandler<M>>(
         &mut self,
@@ -679,20 +651,37 @@ impl<M: SessionMessage> SessionEngine<M> {
         }
 
         let next_target = storage.next_target_msg_seq_num().get();
-        let Some(msg) = self.state.queue.remove(&next_target) else {
+        let Some(entry) = self.state.queue.remove(&next_target) else {
             return Ok(None);
         };
 
-        // Logon and ResendRequest were processed or deliberately ignored at
-        // initial receipt (a replayed reset Logon) - just consume the number.
-        let msg_type = msg.msg_type();
-        if msg_type == MsgTypeBase::Logon || msg_type == MsgTypeBase::ResendRequest {
-            self.advance_target(storage)?;
-            self.finish_input_step(storage);
-            return Ok(Some(InputResult::Handled));
+        match entry {
+            QueuedEntry::AlreadyProcessed => {
+                self.advance_target(storage)?;
+                self.finish_input_step(storage);
+                Ok(Some(InputResult::Handled))
+            }
+            // Re-validate and dispatch in sequence without resetting inbound
+            // keep-alive tracking: wire receipt happened when first parked.
+            QueuedEntry::Deferred(msg) => {
+                self.dispatch_decoded_input(msg, storage, handler).map(Some)
+            }
         }
-
-        // All other messages: re-dispatch through on_input.
-        Ok(Some(self.on_input(msg, storage, handler)?))
     }
+}
+
+fn deferred_discard_summary<M>(
+    discarded: &BTreeMap<SeqNum, QueuedEntry<M>>,
+) -> Option<(usize, SeqNum, SeqNum)> {
+    let mut count = 0;
+    let mut first = None;
+    let mut last = 0;
+    for (&seq, entry) in discarded {
+        if matches!(entry, QueuedEntry::Deferred(_)) {
+            count += 1;
+            first.get_or_insert(seq);
+            last = seq;
+        }
+    }
+    first.map(|first| (count, first, last))
 }

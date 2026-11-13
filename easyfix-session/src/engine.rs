@@ -46,7 +46,6 @@ pub(crate) use output::AdminStep;
 pub(crate) use recovery::{ResendStep, validate_gap_fill_fits};
 use timers::SessionTimers;
 use transient_arena::TransientArena;
-use validation::VerifyError;
 
 /// Validated session startup parameters produced before constructing storage.
 #[derive(Debug, Clone, Copy)]
@@ -103,15 +102,28 @@ pub(crate) enum AppSendMode {
     Drain,
 }
 
+/// Entry parked in the out-of-order inbound sequence queue.
+#[derive(Debug)]
+enum QueuedEntry<M> {
+    /// Message whose validation and delivery wait until the preceding gap closes.
+    Deferred(Box<M>),
+    /// Sequence slot of a too-high `Logon` or `ResendRequest` whose protocol
+    /// action ran on receipt; draining only advances `NextNumIn`.
+    AlreadyProcessed,
+}
+
 /// Remaining work after processing an accepted message or a validation refusal.
 #[derive(Debug)]
 enum HandlerResult {
     /// Engine handled the message internally; nothing more to do.
     Handled,
-    /// Sequence number was too high. Dispatcher enqueues the original
-    /// message into the out-of-order queue and sends a ResendRequest
-    /// for the gap.
-    Enqueue,
+    /// Sequence number was too high before body processing: park the original
+    /// message as [`QueuedEntry::Deferred`] and send a `ResendRequest` for the gap.
+    EnqueueDeferred,
+    /// Sequence number was too high on a message already processed or refused
+    /// at receipt: park [`QueuedEntry::AlreadyProcessed`] and send a
+    /// `ResendRequest` for the gap.
+    EnqueueProcessed,
     /// End the session by latching the reason via [`SessionEngine::begin_disconnect`].
     Disconnect(SessionEndReason),
 }
@@ -130,13 +142,20 @@ pub(crate) enum PendingOutput {
 /// `on_admin_msg_in` callback into [`SessionEngine::process_admin_input`].
 #[derive(Debug)]
 pub(crate) enum ValidatedAdmin {
-    Heartbeat { test_req_id: Option<FixString> },
-    TestRequest { test_req_id: FixString },
+    Heartbeat {
+        test_req_id: Option<FixString>,
+    },
+    TestRequest {
+        test_req_id: FixString,
+    },
     ResendRequest(ResendRequestBase),
     Reject,
     SequenceReset(SequenceResetBase),
     Logout,
-    Logon(LogonBase),
+    Logon {
+        logon: LogonBase,
+        confirms_local_reset: bool,
+    },
 }
 
 pub(super) fn msg_span(dir: &'static str, msg_type: MsgTypeField, seq_num: SeqNum) -> Span {
@@ -283,9 +302,9 @@ struct SessionState<M> {
     resend_range: Option<RangeInclusive<SeqNum>>,
     /// Next expected `MsgSeqNum` tracked for inbound recovery progress.
     inbound_recovery_target: Option<SeqNum>,
-    /// Messages received out of sequence, held until the gap is filled.
-    /// Keyed by MsgSeqNum for retrieval by sequence number.
-    queue: BTreeMap<SeqNum, Box<M>>,
+    /// Out-of-sequence entries held until the preceding gap is filled, keyed by
+    /// `MsgSeqNum`.
+    queue: BTreeMap<SeqNum, QueuedEntry<M>>,
 }
 
 impl<M> SessionState<M> {

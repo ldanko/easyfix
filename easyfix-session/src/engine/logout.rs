@@ -3,31 +3,29 @@
 use std::borrow::Cow;
 
 use easyfix_core::{
-    base_messages::{AdminBase, HeaderBase, LogoutBase, MsgTypeBase, SessionStatusBase},
-    basic_types::{FixStr, FixString, MsgTypeField, SessionStatusField},
+    base_messages::{AdminBase, LogoutBase, MsgTypeBase, SessionStatusBase},
+    basic_types::{FixStr, FixString, SessionStatusField},
     fix_str,
     message::SessionMessage,
 };
 use tracing::{info, warn};
 
-use super::{
-    FatalError, HandlerResult, LogonState, SessionEngine, output::text_field,
-    validation::HeaderCheck,
-};
+use super::{FatalError, HandlerResult, LogonState, SessionEngine, output::text_field};
 use crate::{
-    application::{SessionEndReason, SessionHandler, Termination, TimeoutKind},
+    application::{SessionEndReason, Termination, TimeoutKind},
     messages_storage::MessagesStorage,
 };
 
 /// Describe a message that cannot acknowledge or refuse the pending reset.
-pub(super) fn unexpected_reset_logout_text(msg_type: MsgTypeField) -> FixString {
-    let name = MsgTypeBase::ALL
-        .iter()
-        .find(|&&kind| kind == msg_type)
+pub(super) fn unexpected_reset_logout_text(msg_type: Option<&FixStr>) -> Cow<'static, FixStr> {
+    let Some(raw) = msg_type else {
+        return Cow::Borrowed(fix_str!("Unexpected message during sequence number reset"));
+    };
+    let name = MsgTypeBase::from_bytes(raw.as_bytes())
         .map_or_else(|| "MsgType".to_owned(), |kind| format!("{kind:?}"));
-    FixString::from_ascii_lossy(
-        format!("Unexpected {name}({msg_type}) during sequence number reset").into_bytes(),
-    )
+    Cow::Owned(FixString::from_ascii_lossy(
+        format!("Unexpected {name}({raw}) during sequence number reset").into_bytes(),
+    ))
 }
 
 impl<M: SessionMessage> SessionEngine<M> {
@@ -105,35 +103,6 @@ impl<M: SessionMessage> SessionEngine<M> {
             text: text_field(text, MsgTypeBase::Logout),
         }));
         true
-    }
-
-    pub(super) fn on_logout<S: MessagesStorage, H: SessionHandler<M>>(
-        &mut self,
-        msg: &M,
-        header: &HeaderBase<'_>,
-        storage: &mut S,
-        handler: &mut H,
-    ) -> Result<Option<HandlerResult>, FatalError> {
-        if self.state.local_reset_unconfirmed {
-            self.validate(
-                header,
-                MsgTypeBase::Logout.into(),
-                storage,
-                Some((msg, handler)),
-                HeaderCheck::NO_SEQ,
-            )
-        } else if self.session_settings.verify_logout {
-            const MSG_TYPE: MsgTypeField = MsgTypeBase::Logout.raw_value();
-            self.validate(
-                header,
-                MSG_TYPE,
-                storage,
-                Some((msg, handler)),
-                HeaderCheck::STRICT,
-            )
-        } else {
-            Ok(None)
-        }
     }
 
     pub(super) fn process_logout<S: MessagesStorage>(

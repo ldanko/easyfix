@@ -400,3 +400,90 @@ fn on_deserialize_error_with_header_invalid_logon_escalates_when_idle() {
         if logout.text.as_deref().unwrap().as_bytes() == expected_text.as_bytes());
     assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
 }
+
+/// `SeqPolicy::BypassHeader`: when `!verify_logout` outside an unconfirmed
+/// local reset, a broken-body `Logout<5>` with a recovered header skips Stages
+/// 3-5 (`CompID`, `TooHigh`, `SendingTime`) and goes straight to Stage 6's
+/// body `Reject<3>` without disconnecting or requesting a resend.
+#[test]
+fn on_deserialize_error_with_header_unverified_logout_bypasses_header_checks() {
+    let mut driver = EngineDriver::logged_on(SessionSettings {
+        verify_logout: false,
+        ..Default::default()
+    });
+    driver
+        .storage_mut()
+        .set_next_target_msg_seq_num(nz_seq(5))
+        .unwrap();
+    let error = test_helpers::body_reject_error(
+        fix_str!("5"),
+        test_helpers::header(50, fix_str!("WRONG"), fix_str!("SENDER")),
+        Some(1409),
+        SessionRejectReasonBase::ValueIsIncorrect,
+    );
+    let out = driver.step_deserialize_error(error);
+    assert_matches!(
+        driver.handler().input_errors(),
+        [RecordedInputError::Deserialize {
+            has_header: true,
+            ..
+        }]
+    );
+    assert_eq!(out.len(), 1, "Stage 6 Reject only: CompID/TooHigh bypassed");
+    assert_matches!(
+        as_admin(&out[0]),
+        AdminBase::Reject(r)
+            if r.ref_seq_num == 50
+                && r.ref_tag_id == Some(1409)
+                && r.session_reject_reason == Some(SessionRejectReasonBase::ValueIsIncorrect.into())
+    );
+    assert!(driver.session_end().is_none());
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 5);
+}
+
+/// `SeqPolicy::SkipTooHigh` on a broken-body `ResendRequest<2>`: Stage 4
+/// skips `TooHigh` so the malformed request is rejected immediately at Stage 6
+/// while its sequence slot is parked as `AlreadyProcessed` behind a
+/// `ResendRequest` for the preceding gap `1..=4`.
+#[test]
+fn on_deserialize_error_with_header_too_high_resend_request_rejects_and_parks_processed() {
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    let error = test_helpers::body_reject_error(
+        fix_str!("2"),
+        test_helpers::inbound_header(5),
+        Some(7),
+        SessionRejectReasonBase::IncorrectDataFormatForValue,
+    );
+    let out = driver.step_deserialize_error(error);
+    assert_matches!(
+        driver.handler().input_errors(),
+        [RecordedInputError::Deserialize {
+            has_header: true,
+            ..
+        }]
+    );
+    assert_eq!(out.len(), 2);
+    assert_matches!(
+        as_admin(&out[0]),
+        AdminBase::Reject(r)
+            if r.ref_seq_num == 5
+                && r.ref_tag_id == Some(7)
+                && r.session_reject_reason
+                    == Some(SessionRejectReasonBase::IncorrectDataFormatForValue.into())
+    );
+    assert_matches!(
+        as_admin(&out[1]),
+        AdminBase::ResendRequest(rr) if rr.begin_seq_no == 1 && rr.end_seq_no == 4
+    );
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 1);
+
+    // Filling 1..=4 drains the AlreadyProcessed slot at 5 without another Reject.
+    for seq in 1..=4 {
+        assert!(
+            driver
+                .step_input(test_helpers::heartbeat(seq, None))
+                .is_empty()
+        );
+    }
+    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 6);
+}

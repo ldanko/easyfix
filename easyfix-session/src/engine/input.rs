@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use easyfix_core::{
-    base_messages::{AdminBase, HeaderBase, MsgTypeBase, RejectBase, SessionRejectReasonBase},
+    base_messages::{AdminBase, HeaderBase, MsgTypeBase, RejectBase},
     basic_types::{FixStr, FixString, Int, MsgTypeField, SeqNum, SessionRejectReasonField, TagNum},
     deserializer::{DeserializeErrorKind, LogoutReason},
     fix_str,
@@ -12,8 +12,8 @@ use easyfix_core::{
 use tracing::{error, info, warn};
 
 use super::{
-    FatalError, HandlerResult, InputResult, LogonState, SessionEngine, ValidatedAdmin, VerifyError,
-    logout::unexpected_reset_logout_text, msg_span, output::text_field, validation::HeaderCheck,
+    FatalError, HandlerResult, InputResult, LogonState, QueuedEntry, SessionEngine, ValidatedAdmin,
+    msg_span, output::text_field, validation::InboundEnvelope,
 };
 use crate::{
     application::{InputAction, InputError, SessionEndReason, SessionHandler},
@@ -21,7 +21,7 @@ use crate::{
 };
 
 impl<M: SessionMessage> SessionEngine<M> {
-    /// Push a Reject<3> to admin_output.
+    /// Push a `Reject<3>` to `admin_output`.
     pub(super) fn send_reject(
         &mut self,
         ref_msg_type: Option<Cow<'static, FixStr>>,
@@ -40,32 +40,14 @@ impl<M: SessionMessage> SessionEngine<M> {
         }));
     }
 
-    fn on_reject<S: MessagesStorage, H: SessionHandler<M>>(
-        &mut self,
-        msg: &M,
-        header: &HeaderBase<'_>,
-        storage: &mut S,
-        handler: &mut H,
-    ) -> Result<Option<HandlerResult>, FatalError> {
-        // A Reject during gap recovery must not trigger another resend cycle.
-        self.validate(
-            header,
-            MsgTypeBase::Reject.into(),
-            storage,
-            Some((msg, handler)),
-            HeaderCheck {
-                too_high: false,
-                too_low: true,
-                reset_pending: false,
-            },
-        )
-    }
-
     fn process_reject<S: MessagesStorage>(
         &mut self,
+        msg_seq_num: SeqNum,
         storage: &mut S,
     ) -> Result<HandlerResult, FatalError> {
-        self.advance_target(storage)?;
+        if msg_seq_num == storage.next_target_msg_seq_num().get() {
+            self.advance_target(storage)?;
+        }
         Ok(HandlerResult::Handled)
     }
 
@@ -98,17 +80,12 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.begin_disconnect(SessionEndReason::MessageTooLarge);
     }
 
-    /// Process an incoming deserialized message. Top-level dispatcher.
+    /// Process an incoming deserialized message from the wire.
     ///
-    /// Validate the header and administrative body, synchronously notifying
-    /// `handler.on_input_error` and executing any refusal reaction, or routing
-    /// the original message to the async application callback.
-    ///
-    /// A delivered message has passed all applicable session validation.
+    /// Runs Stages 2-7 of the inbound validation funnel after expiring
+    /// terminating budgets and recording inbound keep-alive activity.
     /// Accepted-message processing is deferred to [`Self::process_admin_input`]
     /// / [`Self::process_app_input`] after the async callback returns.
-    /// Validation may already queue out-of-order input or confirm the peer's
-    /// acknowledgement of a local reset.
     pub(crate) fn on_input<S: MessagesStorage, H: SessionHandler<M>>(
         &mut self,
         msg: Box<M>,
@@ -120,7 +97,18 @@ impl<M: SessionMessage> SessionEngine<M> {
             return Ok(InputResult::Handled);
         }
         self.timers.on_input_received();
+        self.dispatch_decoded_input(msg, storage, handler)
+    }
 
+    /// Validate and route a decoded inbound message through Stages 2-7 without
+    /// touching keep-alive timers (shared by [`Self::on_input`] and queued
+    /// [`QueuedEntry::Deferred`] re-dispatch).
+    pub(super) fn dispatch_decoded_input<S: MessagesStorage, H: SessionHandler<M>>(
+        &mut self,
+        msg: Box<M>,
+        storage: &mut S,
+        handler: &mut H,
+    ) -> Result<InputResult<M>, FatalError> {
         let msg_type = msg.msg_type();
         let seq_num;
         let span;
@@ -130,66 +118,19 @@ impl<M: SessionMessage> SessionEngine<M> {
             seq_num = header.msg_seq_num;
             span = msg_span("in", msg_type, seq_num);
             entered = span.enter();
-            match msg.try_as_admin() {
-                Some(AdminBase::Heartbeat(hb)) => {
-                    match self.on_heartbeat(&msg, &header, storage, handler)? {
-                        Some(outcome) => Err(outcome),
-                        None => Ok(Some(ValidatedAdmin::Heartbeat {
-                            test_req_id: hb.test_req_id.map(Cow::into_owned),
-                        })),
-                    }
-                }
-                Some(AdminBase::TestRequest(tr)) => {
-                    match self.on_test_request(&msg, &header, storage, handler)? {
-                        Some(outcome) => Err(outcome),
-                        None => Ok(Some(ValidatedAdmin::TestRequest {
-                            test_req_id: tr.test_req_id.into_owned(),
-                        })),
-                    }
-                }
-                Some(AdminBase::ResendRequest(rr)) => {
-                    match self.on_resend_request(&msg, &header, rr, storage, handler)? {
-                        Some(outcome) => Err(outcome),
-                        None => Ok(Some(ValidatedAdmin::ResendRequest(rr))),
-                    }
-                }
-                Some(AdminBase::Reject(_)) => {
-                    match self.on_reject(&msg, &header, storage, handler)? {
-                        Some(outcome) => Err(outcome),
-                        None => Ok(Some(ValidatedAdmin::Reject)),
-                    }
-                }
-                Some(AdminBase::SequenceReset(sr)) => {
-                    match self.on_sequence_reset(&msg, &header, sr, storage, handler)? {
-                        Some(outcome) => Err(outcome),
-                        None => Ok(Some(ValidatedAdmin::SequenceReset(sr))),
-                    }
-                }
-                Some(AdminBase::Logout(_)) => {
-                    match self.on_logout(&msg, &header, storage, handler)? {
-                        Some(outcome) => Err(outcome),
-                        None => Ok(Some(ValidatedAdmin::Logout)),
-                    }
-                }
-                Some(AdminBase::Logon(lg)) => {
-                    match self.on_logon(&msg, &header, &lg, storage, handler)? {
-                        Some(outcome) => Err(outcome),
-                        None => Ok(Some(ValidatedAdmin::Logon(lg))),
-                    }
-                }
-                None => match self.validate(
-                    &header,
-                    msg_type,
-                    storage,
-                    Some((&*msg, handler)),
-                    HeaderCheck::STRICT,
-                )? {
-                    Some(outcome) => Err(outcome),
-                    None => Ok(None),
-                },
+            let admin = msg.try_as_admin();
+            let env = InboundEnvelope::from_decoded(msg_type, &header, admin.as_ref());
+
+            // Stages 2-5: Session-state gate, CompID, SeqPolicy/PossDup, SendingTime.
+            if let Some(outcome) = self.validate_envelope(&env, storage, Some(&*msg), handler)? {
+                Err(outcome)
+            } else {
+                // Stage 6: Admin body semantics.
+                self.validate_decoded_body(&msg, &header, admin, storage, handler)?
             }
         };
 
+        // Stage 7: Callback handoff or synchronous refusal tail.
         Ok(match validated {
             Ok(admin) => {
                 drop(entered);
@@ -202,18 +143,58 @@ impl<M: SessionMessage> SessionEngine<M> {
                 }
             }
             Err(result) => {
-                self.apply_processing_outcome(msg, result, storage);
+                self.apply_validation_outcome(msg, seq_num, result, storage);
                 self.finish_input_step(storage);
                 InputResult::Handled
             }
         })
     }
 
+    /// Stage 6: Validate administrative body semantics after Stages 2-5 pass.
+    fn validate_decoded_body<S: MessagesStorage, H: SessionHandler<M>>(
+        &mut self,
+        msg: &M,
+        header: &HeaderBase<'_>,
+        admin: Option<AdminBase<'_>>,
+        storage: &mut S,
+        handler: &mut H,
+    ) -> Result<Result<Option<ValidatedAdmin>, HandlerResult>, FatalError> {
+        Ok(match admin {
+            Some(AdminBase::Heartbeat(hb)) => Ok(Some(ValidatedAdmin::Heartbeat {
+                test_req_id: hb.test_req_id.map(Cow::into_owned),
+            })),
+            Some(AdminBase::TestRequest(tr)) => Ok(Some(ValidatedAdmin::TestRequest {
+                test_req_id: tr.test_req_id.into_owned(),
+            })),
+            Some(AdminBase::ResendRequest(rr)) => {
+                match self.validate_resend_request(msg, header, rr, storage, handler)? {
+                    Some(outcome) => Err(outcome),
+                    None => Ok(Some(ValidatedAdmin::ResendRequest(rr))),
+                }
+            }
+            Some(AdminBase::Reject(_)) => Ok(Some(ValidatedAdmin::Reject)),
+            Some(AdminBase::SequenceReset(sr)) => {
+                match self.validate_sequence_reset(msg, header, sr, storage, handler) {
+                    Some(outcome) => Err(outcome),
+                    None => Ok(Some(ValidatedAdmin::SequenceReset(sr))),
+                }
+            }
+            Some(AdminBase::Logout(_)) => Ok(Some(ValidatedAdmin::Logout)),
+            Some(AdminBase::Logon(logon)) => {
+                match self.validate_logon(msg, header, &logon, storage, handler)? {
+                    Ok(confirms_local_reset) => Ok(Some(ValidatedAdmin::Logon {
+                        logon,
+                        confirms_local_reset,
+                    })),
+                    Err(outcome) => Err(outcome),
+                }
+            }
+            None => Ok(None),
+        })
+    }
+
     /// Run the matching `process_X` post-callback handler for a validated admin
-    /// message. Mirror of [`Self::on_input`] for the second phase: the engine
-    /// has just returned from `on_admin_msg_in` with `InputAction::Accept`, so
-    /// it is now safe to mutate state (transition logon, send responses,
-    /// advance seq num, queue resend ranges).
+    /// message once `on_admin_msg_in` returns [`InputAction::Accept`].
     fn dispatch_process<S: MessagesStorage>(
         &mut self,
         msg_seq_num: SeqNum,
@@ -230,32 +211,43 @@ impl<M: SessionMessage> SessionEngine<M> {
             ValidatedAdmin::ResendRequest(rr) => {
                 self.process_resend_request(msg_seq_num, rr, storage)
             }
-            ValidatedAdmin::Reject => self.process_reject(storage),
+            ValidatedAdmin::Reject => self.process_reject(msg_seq_num, storage),
             ValidatedAdmin::SequenceReset(sr) => self.process_sequence_reset(sr, storage),
             ValidatedAdmin::Logout => self.process_logout(storage),
-            ValidatedAdmin::Logon(lg) => self.process_logon(msg_seq_num, lg, storage),
+            ValidatedAdmin::Logon { logon, .. } => self.process_logon(msg_seq_num, logon, storage),
         }
     }
 
-    /// Finish processing with ownership of the original message.
-    fn apply_processing_outcome<S: MessagesStorage>(
+    /// Finish pre-callback validation processing with ownership of `msg`.
+    fn apply_validation_outcome<S: MessagesStorage>(
         &mut self,
         msg: Box<M>,
+        seq_num: SeqNum,
         result: HandlerResult,
         storage: &mut S,
     ) {
         match result {
             HandlerResult::Handled => {}
-            HandlerResult::Enqueue => self.enqueue_input(msg, storage),
+            HandlerResult::EnqueueDeferred => {
+                self.enqueue_entry(seq_num, QueuedEntry::Deferred(msg), storage);
+            }
+            HandlerResult::EnqueueProcessed => {
+                drop(msg);
+                self.enqueue_entry(seq_num, QueuedEntry::AlreadyProcessed, storage);
+            }
             HandlerResult::Disconnect(reason) => {
                 self.begin_disconnect(reason);
             }
         }
     }
 
-    /// Park the original message and request the preceding sequence gap.
-    fn enqueue_input<S: MessagesStorage>(&mut self, msg: Box<M>, storage: &mut S) {
-        let seq = msg.msg_seq_num();
+    /// Park an out-of-order queue entry and request the preceding sequence gap.
+    fn enqueue_entry<S: MessagesStorage>(
+        &mut self,
+        seq: SeqNum,
+        entry: QueuedEntry<M>,
+        storage: &mut S,
+    ) {
         if let Some(limit) = self.session_settings.max_inbound_queued_messages
             && self.state.queue.len() >= limit.get()
             && !self.state.queue.contains_key(&seq)
@@ -276,23 +268,17 @@ impl<M: SessionMessage> SessionEngine<M> {
             self.begin_disconnect(SessionEndReason::InboundQueueLimitExceeded);
             return;
         }
-        // Most types are re-dispatched through `on_input` once the gap is
-        // filled. Logon and ResendRequest were processed or deliberately
-        // ignored at receipt; `next_queued_message` recognizes them by type
-        // and only advances the target counter. Keep the original message
-        // so the queue contents remain truthful in both cases.
-        self.state.queue.insert(seq, msg);
+        self.state.queue.insert(seq, entry);
         self.request_resend(seq, storage);
     }
 
     /// Feed back the application's response to an inbound admin message.
     ///
     /// Called by the IO loop after `on_admin_msg_in` returns. On
-    /// [`InputAction::Accept`] the engine runs the protocol logic
-    /// associated with `admin` via [`Self::dispatch_process`]; for
-    /// the other variants the engine emits a Reject<3> / Logout / sets
-    /// the disconnect flag without invoking `process_X`. `msg` flows back
-    /// solely for out-of-order queueing via [`Self::apply_processing_outcome`].
+    /// [`InputAction::Accept`] the engine runs the protocol logic associated
+    /// with `admin` via [`Self::dispatch_process`]; for the other variants the
+    /// engine emits a `Reject<3>` / `Logout<5>` or latches disconnect without
+    /// invoking `process_X`.
     pub(crate) fn process_admin_input<S: MessagesStorage>(
         &mut self,
         msg: Box<M>,
@@ -302,38 +288,42 @@ impl<M: SessionMessage> SessionEngine<M> {
         action: InputAction,
         storage: &mut S,
     ) -> Result<(), FatalError> {
+        drop(msg);
         self.ensure_healthy()?;
 
-        let rejected_reset_ack = matches!(action, InputAction::Reject { .. })
-            && !self.answers_logon()
-            && matches!(
-                &admin,
-                ValidatedAdmin::Logon(logon) if logon.reset_seq_num_flag == Some(true)
-            );
+        let confirms_local_reset = matches!(
+            &admin,
+            ValidatedAdmin::Logon {
+                confirms_local_reset: true,
+                ..
+            }
+        );
+        if confirms_local_reset {
+            self.confirm_local_reset_state();
+        }
         self.handle_input_action(
             action,
             ref_seq_num,
             ref_msg_type,
+            confirms_local_reset,
             storage,
             move |this, storage| {
-                let result = this.dispatch_process(ref_seq_num, admin, storage)?;
-                this.apply_processing_outcome(msg, result, storage);
+                match this.dispatch_process(ref_seq_num, admin, storage)? {
+                    HandlerResult::Handled => {}
+                    HandlerResult::EnqueueProcessed => {
+                        this.enqueue_entry(ref_seq_num, QueuedEntry::AlreadyProcessed, storage);
+                    }
+                    HandlerResult::EnqueueDeferred => {
+                        debug_assert!(
+                            false,
+                            "post-callback admin handler must not defer an unparsed message"
+                        );
+                    }
+                    HandlerResult::Disconnect(reason) => this.begin_disconnect(reason),
+                }
                 Ok(())
             },
         )?;
-        if rejected_reset_ack {
-            // The peer's renumbering was confirmed before the callback. A
-            // rejected acknowledgement cannot complete the exchange, so end
-            // it now without reporting an unconfirmed reset or waiting for
-            // another Logon.
-            self.push_logout(
-                None,
-                Some(Cow::Borrowed(fix_str!(
-                    "Reset Logon acknowledgement rejected by application"
-                ))),
-            );
-            self.begin_disconnect(SessionEndReason::ApplicationForcedDisconnect);
-        }
         self.finish_input_step(storage);
         Ok(())
     }
@@ -358,6 +348,7 @@ impl<M: SessionMessage> SessionEngine<M> {
             action,
             ref_seq_num,
             ref_msg_type,
+            false,
             storage,
             |this, storage| this.advance_target(storage),
         )?;
@@ -365,28 +356,13 @@ impl<M: SessionMessage> SessionEngine<M> {
         Ok(())
     }
 
-    /// Branch on the application's `InputAction` response. The caller
-    /// supplies an `on_accept` closure that owns the per-flow Accept
-    /// logic (admin: dispatch_process + apply_processing_outcome; app: increment
-    /// target seq num). Other actions consume the message's seq num via
-    /// [`Self::consume_seq_num`]. Immediate refusals of the acceptor's initial
-    /// Logon follow `preserve_seq_num_on_logon_refusal`.
-    ///
-    /// For `Reject`: emit a session-level Reject<3> referencing the
-    /// original message - consistent with the [`Self::validate`]
-    /// Reject path.
-    ///
-    /// For `Logout`: stage a Logout and enter `LogoutSent` when waiting, or
-    /// flag immediate disconnect when requested. In either ending state the
-    /// shared gate suppresses another Logout and preserves its deadline;
-    /// sequence consumption and the disconnect decision still apply.
-    ///
-    /// For `Disconnect`: set the disconnect flag without any outbound message.
+    /// Branch on the application's [`InputAction`] response.
     fn handle_input_action<S, F>(
         &mut self,
         action: InputAction,
         ref_seq_num: SeqNum,
         ref_msg_type: MsgTypeField,
+        confirms_local_reset: bool,
         storage: &mut S,
         on_accept: F,
     ) -> Result<(), FatalError>
@@ -412,6 +388,17 @@ impl<M: SessionMessage> SessionEngine<M> {
                     tag,
                     text,
                 );
+                if confirms_local_reset {
+                    // The peer proved it reset to 34=1, 141=Y, so end the
+                    // incomplete exchange now with reset_unconfirmed = false.
+                    self.push_logout(
+                        None,
+                        Some(Cow::Borrowed(fix_str!(
+                            "Reset Logon acknowledgement rejected by application"
+                        ))),
+                    );
+                    self.begin_disconnect(SessionEndReason::ApplicationForcedDisconnect);
+                }
             }
             InputAction::Logout {
                 session_status,
@@ -437,9 +424,9 @@ impl<M: SessionMessage> SessionEngine<M> {
         Ok(())
     }
 
-    /// Process a deserialization error, notifying `handler.on_input_error`
-    /// unless a recovered-header or logon-state verdict supersedes the body
-    /// error.
+    /// Process a deserialization error through the unified 7-stage funnel,
+    /// notifying `handler.on_input_error` unless a Stage 2-5 session-state or
+    /// recovered-header verdict supersedes the body error.
     pub(crate) fn on_deserialize_error<S: MessagesStorage, H: SessionHandler<M>>(
         &mut self,
         error: DeserializeError,
@@ -450,10 +437,9 @@ impl<M: SessionMessage> SessionEngine<M> {
         if self.expire_terminating_timeouts() {
             return Ok(());
         }
-        // A garbled message must be disregarded (FIX Session Layer §4.5.2) and
-        // must NOT reset inbound keep-alive detection (§4.5.1). A well-framed
-        // message that fails validation (Reject / Logout) was genuinely
-        // received and resets it.
+        // Stage 1 (Framing / Envelope): a garbled message must be disregarded
+        // (FIX Session Layer §4.5.2) and must NOT reset inbound keep-alive
+        // detection (§4.5.1). Well-framed messages (Reject / Logout) reset it.
         if !matches!(error.kind, DeserializeErrorKind::Garbled(_)) {
             self.timers.on_input_received();
         }
@@ -491,58 +477,34 @@ impl<M: SessionMessage> SessionEngine<M> {
                 tag,
                 reason,
             } => {
-                // Header verdicts take precedence over the body-level error
-                // (FIX Session Layer 4.8.1/4.8.2; Scenario 2): when the
-                // failed message's header was recovered, run the same
-                // validation as cleanly-parsed messages. Without a header,
-                // or with an unresolvable MsgType, fall back to the
-                // conservative header-less handling.
-                let msg_type_field = msg_type
-                    .as_deref()
-                    .and_then(|mt| MsgTypeField::from_bytes(mt.as_bytes()).ok());
-                let recovered_header = msg_type_field.zip(error.header.as_deref());
-                if let Some((msg_type, header)) = recovered_header {
-                    if let Some(result) =
-                        self.validate_failed_decode_header::<S, H>(header, msg_type, storage)?
-                    {
-                        match result {
-                            // The unparseable message cannot be queued. Request
-                            // its replacement along with the gap (4.8.2).
-                            HandlerResult::Enqueue => {
-                                self.request_resend_through(*seq_num, storage);
-                            }
-                            HandlerResult::Handled => {}
-                            HandlerResult::Disconnect(reason) => self.begin_disconnect(reason),
+                let env = InboundEnvelope::from_reject_error(
+                    msg_type.as_deref(),
+                    error.header.as_deref(),
+                );
+
+                // Stages 2-5: Session-state gate and recovered-header verdicts
+                // take precedence over body-level decode errors without
+                // invoking `on_input_error` (FIX Session Layer §4.8.1/§4.8.2;
+                // Scenario 2).
+                if let Some(outcome) = self.validate_envelope(&env, storage, None, handler)? {
+                    match outcome {
+                        HandlerResult::Handled => {}
+                        // The unparseable message cannot be queued; request its
+                        // replacement along with the gap (§4.8.2 Figure 12).
+                        HandlerResult::EnqueueDeferred | HandlerResult::EnqueueProcessed => {
+                            self.request_resend_through(*seq_num, storage);
                         }
-                        self.finish_input_step(storage);
-                        return Ok(());
+                        HandlerResult::Disconnect(reason) => self.begin_disconnect(reason),
                     }
-                    // Only a validated header gets the normal consumption
-                    // rule, including its SequenceReset exception.
-                    self.consume_seq_num(msg_type, *seq_num, storage)?;
-                } else {
-                    // Unknown types retain the decoder's Reject during a reset
-                    // (Scenario 2(q)), followed by the terminal response below.
-                    // A raw MsgType can be syntactically valid but absent from
-                    // the dictionary, so the reject reason matters too.
-                    let reject_unknown_type = self.state.local_reset_unconfirmed
-                        && (msg_type_field.is_none()
-                            || *reason == SessionRejectReasonBase::InvalidMsgType);
-                    // A decode failure does not waive the logon-state gate:
-                    // disallowed traffic gets the state verdict, not a Reject.
-                    if !reject_unknown_type
-                        && let Err(verdict) = self.check_failed_decode_logon_state(msg_type_field)
-                    {
-                        if let VerifyError::UnexpectedMessageDuringReset { msg_type } = verdict {
-                            self.push_logout(
-                                None,
-                                Some(Cow::Owned(unexpected_reset_logout_text(msg_type))),
-                            );
-                        }
-                        self.begin_disconnect(SessionEndReason::InvalidLogonState);
-                        self.finish_input_step(storage);
-                        return Ok(());
-                    }
+                    self.finish_input_step(storage);
+                    return Ok(());
+                }
+
+                // Stage 6: Body-level Reject, sequence consumption, and
+                // pre-established Logon / unconfirmed-reset Logout escalation.
+                let validated_type = env.msg_type.filter(|_| env.header.is_some());
+                if let Some(parsed_type) = validated_type {
+                    self.consume_seq_num(parsed_type, *seq_num, storage)?;
                 }
 
                 self.send_reject(
@@ -552,18 +514,25 @@ impl<M: SessionMessage> SessionEngine<M> {
                     *tag,
                     Some(text.clone()),
                 );
+
                 // Without a validated header, retain the conservative rule:
                 // advance only an expected number, after staging the Reject.
-                if recovered_header.is_none() && *seq_num == storage.next_target_msg_seq_num().get()
-                {
+                if validated_type.is_none() && *seq_num == storage.next_target_msg_seq_num().get() {
                     self.advance_target(storage)?;
                 }
+                if validated_type.and_then(MsgTypeBase::from_field)
+                    == Some(MsgTypeBase::ResendRequest)
+                    && *seq_num > storage.next_target_msg_seq_num().get()
+                {
+                    self.enqueue_entry(*seq_num, QueuedEntry::AlreadyProcessed, storage);
+                }
+
                 // Invalid Logon during establishment: Reject, then Logout
                 // naming the error and disconnect (Test Cases Scenarios
                 // 1S(d), 1B(d)). A failed response to our reset is terminal
                 // as well.
                 if self.state.local_reset_unconfirmed
-                    || (msg_type_field == Some(MsgTypeBase::Logon.into())
+                    || (env.msg_type.and_then(MsgTypeBase::from_field) == Some(MsgTypeBase::Logon)
                         && matches!(
                             self.state.logon_state,
                             LogonState::Idle | LogonState::LogonSent
@@ -575,42 +544,9 @@ impl<M: SessionMessage> SessionEngine<M> {
             }
         }
 
+        // Stage 7: Deserialization error callback and dispatch tail.
         handler.on_input_error(InputError::Deserialize(&error));
         self.finish_input_step(storage);
         Ok(())
-    }
-
-    /// Validate a recovered header before responding to its body error.
-    /// `None` permits the body-level Reject; `Some` replaces it with the
-    /// header verdict (FIX Session Layer 4.8.1/4.8.2; Scenario 2(b)/(c)/(e)).
-    fn validate_failed_decode_header<S: MessagesStorage, H: SessionHandler<M>>(
-        &mut self,
-        header: &HeaderBase<'_>,
-        msg_type: MsgTypeField,
-        storage: &mut S,
-    ) -> Result<Option<HandlerResult>, FatalError> {
-        // Seq-num check gating mirrors the clean-path role wrappers:
-        // Logon skips too-high (the tag-789 logic needs the parsed body;
-        // the caller escalates a broken Logon before establishment) and
-        // SequenceReset skips both (Reset mode ignores its own MsgSeqNum,
-        // 4.8.8, and the GapFillFlag is unknowable from a broken body).
-        let check = if msg_type == MsgTypeBase::Logon {
-            HeaderCheck {
-                too_high: false,
-                too_low: !self.state.local_reset_unconfirmed,
-                reset_pending: false,
-            }
-        } else if msg_type == MsgTypeBase::SequenceReset
-            || (msg_type == MsgTypeBase::Logout && self.state.local_reset_unconfirmed)
-        {
-            HeaderCheck::NO_SEQ
-        } else {
-            HeaderCheck::STRICT
-        };
-
-        // A failed decode has no complete message to deliver: apply the same
-        // refusal immediately without invoking `on_input_error(Validation)`;
-        // it supersedes the body error and its deserialization notification.
-        self.validate::<S, H>(header, msg_type, storage, None, check)
     }
 }
