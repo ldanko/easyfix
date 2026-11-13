@@ -14,6 +14,7 @@ mod reset_recovery;
 mod reset_timeout;
 mod reset_transport;
 mod seqnum_ceiling;
+mod slow_consumer;
 mod storage_errors;
 mod validation_callback;
 mod wire;

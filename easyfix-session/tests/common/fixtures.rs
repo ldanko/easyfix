@@ -12,18 +12,19 @@
 //! module-wide.
 //!
 //! This module holds *preparation* only - session settings, message/wire
-//! fixtures, and frame I/O. Assertions and per-test verdicts (e.g.
-//! `is_new_order_single`, `has_data_on_wire`, the event/app harnesses) stay in
-//! each test file so each test keeps owning what it verifies.
+//! fixtures, frame I/O, and the shared `Initiator <-> Acceptor` duplex pair
+//! harness. Assertions and per-test verdicts (e.g. `is_new_order_single`)
+//! stay in each test file so each test keeps owning what it verifies.
 #![allow(
     dead_code,
     reason = "every consumer compiles its own copy and uses a different subset"
 )]
 
 use std::{
-    borrow::Cow,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
+    error::Error as StdError,
+    fmt,
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     num::{NonZeroU8, NonZeroU16, NonZeroUsize},
@@ -32,24 +33,27 @@ use std::{
 };
 
 use easyfix_core::{
-    base_messages::{
-        AdminBase, EncryptMethodBase, HeaderBase, HeartbeatBase, LogonBase, LogoutBase,
-        TestRequestBase,
-    },
-    basic_types::{
-        ApplVerId, FixStr, Int, NonZeroLength, NonZeroSeqNum, SeqNum, TimePrecision, UtcTimestamp,
-    },
+    base_messages::AdminBase,
+    basic_types::{ApplVerId, FixStr, NonZeroLength, NonZeroSeqNum, TimePrecision, UtcTimestamp},
     deserializer::{RawMessageError, raw_message},
     fix_str,
     message::SessionMessage,
+    version::Version,
 };
 use easyfix_session::{
-    ConnectionDropReason, ConnectionEnd, ConnectionEndContext, ConnectionObserver, EndContext,
-    InMemoryStorage, InMemoryStorageError, IoOperation, MessagesStorage, SerializeError,
-    SessionEnd, SessionEndReason, SessionId, SessionSettings, StoreError, Termination, TimeoutKind,
+    Acceptor, ConnectionDropReason, ConnectionEnd, ConnectionEndContext, ConnectionObserver,
+    EndContext, InMemoryStorage, InMemoryStorageError, Initiator, InitiatorError, InputAction,
+    IoOperation, MessagesStorage, Sender, SerializeError, SessionContext, SessionEnd,
+    SessionEndReason, SessionHandler, SessionId, SessionSettings, StoreError, Termination,
+    TimeoutKind,
 };
 use easyfix_test_messages::{Body, Header, Message, NewOrderSingle, Trailer};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::{
+    io::{self, AsyncRead, AsyncReadExt, split},
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+    time::timeout,
+};
 
 /// Comparable copy of the session-end report for event assertions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,72 +200,6 @@ pub fn serialize_message(msg: &Message) -> Vec<u8> {
     let len = msg.serialize(&mut buf).expect("serialize failed");
     buf.truncate(len);
     buf
-}
-
-/// Build a header from the peer's perspective. `peer_sid` must already be
-/// reversed relative to the local side (i.e. `local.reverse_route()`).
-pub fn peer_header(peer_sid: &SessionId, seq: SeqNum) -> HeaderBase<'static> {
-    HeaderBase {
-        sender_comp_id: Cow::Owned(peer_sid.sender_comp_id().to_owned()),
-        target_comp_id: Cow::Owned(peer_sid.target_comp_id().to_owned()),
-        msg_seq_num: seq,
-        sending_time: UtcTimestamp::now(TimePrecision::Nanos),
-        poss_dup_flag: None,
-        orig_sending_time: None,
-        appl_ver_id: None,
-    }
-}
-
-pub fn peer_logon_bytes(peer_sid: &SessionId, seq: SeqNum, heart_bt_int: Int) -> Vec<u8> {
-    serialize_message(&Message::from_admin(
-        peer_header(peer_sid, seq),
-        AdminBase::Logon(LogonBase {
-            encrypt_method: EncryptMethodBase::None,
-            encrypt_method_raw: 0,
-            heart_bt_int,
-            reset_seq_num_flag: None,
-            max_message_size: None,
-            next_expected_msg_seq_num: None,
-            default_appl_ver_id: Some(ApplVerId::Fix50Sp2),
-            session_status: None,
-        }),
-    ))
-}
-
-pub fn peer_test_request_bytes(
-    peer_sid: &SessionId,
-    seq: SeqNum,
-    test_req_id: &'static FixStr,
-) -> Vec<u8> {
-    serialize_message(&Message::from_admin(
-        peer_header(peer_sid, seq),
-        AdminBase::TestRequest(TestRequestBase {
-            test_req_id: Cow::Borrowed(test_req_id),
-        }),
-    ))
-}
-
-pub fn peer_heartbeat_bytes(
-    peer_sid: &SessionId,
-    seq: SeqNum,
-    test_req_id: Option<&'static FixStr>,
-) -> Vec<u8> {
-    serialize_message(&Message::from_admin(
-        peer_header(peer_sid, seq),
-        AdminBase::Heartbeat(HeartbeatBase {
-            test_req_id: test_req_id.map(Cow::Borrowed),
-        }),
-    ))
-}
-
-pub fn peer_logout_bytes(peer_sid: &SessionId, seq: SeqNum) -> Vec<u8> {
-    serialize_message(&Message::from_admin(
-        peer_header(peer_sid, seq),
-        AdminBase::Logout(LogoutBase {
-            session_status: None,
-            text: None,
-        }),
-    ))
 }
 
 /// [`ConnectionObserver`] that records every drop it is told about.
@@ -455,5 +393,433 @@ impl MessagesStorage for ObservedStorage {
         snapshot.target = NonZeroSeqNum::new(1).unwrap();
         snapshot.messages.clear();
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Initiator <-> Acceptor duplex pair fixtures
+// ---------------------------------------------------------------------------
+
+/// Acceptor-side session id with configurable TargetCompID (`SENDER -> target`).
+pub fn acceptor_session_id_for(target: &'static FixStr) -> SessionId {
+    SessionId::new(
+        Version::FIXT11,
+        fix_str!("SENDER").to_owned(),
+        target.to_owned(),
+    )
+}
+
+/// Initiator-side session id mirrored to [`acceptor_session_id_for`].
+pub fn initiator_session_id_for(own_sender: &'static FixStr) -> SessionId {
+    SessionId::new(
+        Version::FIXT11,
+        own_sender.to_owned(),
+        fix_str!("SENDER").to_owned(),
+    )
+}
+
+pub fn acceptor_session_id() -> SessionId {
+    acceptor_session_id_for(fix_str!("TARGET"))
+}
+
+pub fn initiator_session_id() -> SessionId {
+    initiator_session_id_for(fix_str!("TARGET"))
+}
+
+pub enum DuplexEvent {
+    SessionReady(SessionId, Sender<Message>),
+    SessionEnd(SessionId, SessionEndSnapshot),
+    AppMsgIn(SessionId, Box<Message>),
+    AdminMsgIn(SessionId, Box<Message>),
+}
+
+impl fmt::Debug for DuplexEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DuplexEvent::SessionReady(id, _) => f.debug_tuple("SessionReady").field(id).finish(),
+            DuplexEvent::SessionEnd(id, reason) => {
+                f.debug_tuple("SessionEnd").field(id).field(reason).finish()
+            }
+            DuplexEvent::AppMsgIn(id, msg) => f
+                .debug_tuple("AppMsgIn")
+                .field(id)
+                .field(&SessionMessage::name(msg.as_ref()))
+                .finish(),
+            DuplexEvent::AdminMsgIn(id, msg) => f
+                .debug_tuple("AdminMsgIn")
+                .field(id)
+                .field(&SessionMessage::name(msg.as_ref()))
+                .finish(),
+        }
+    }
+}
+
+/// Optional test-side hooks for pausing inbound callbacks or injecting a panic.
+#[derive(Clone, Default)]
+pub struct HandlerControls {
+    panic_next_app_in: Rc<Cell<bool>>,
+    app_in_gate: Rc<RefCell<Option<oneshot::Receiver<()>>>>,
+    logout_in_gate: Rc<RefCell<Option<oneshot::Receiver<()>>>>,
+}
+
+impl HandlerControls {
+    pub fn arm_panic_once(&self) {
+        self.panic_next_app_in.set(true);
+    }
+
+    pub fn is_panic_armed(&self) -> bool {
+        self.panic_next_app_in.get()
+    }
+
+    /// Block the next `on_app_msg_in` until the returned sender fires.
+    pub fn gate_app_in(&self) -> oneshot::Sender<()> {
+        let (tx, rx) = oneshot::channel();
+        *self.app_in_gate.borrow_mut() = Some(rx);
+        tx
+    }
+
+    /// Block the next inbound `Logout` in `on_admin_msg_in` (after recording
+    /// `DuplexEvent::AdminMsgIn`) until the returned sender fires.
+    pub fn gate_logout_in(&self) -> oneshot::Sender<()> {
+        let (tx, rx) = oneshot::channel();
+        *self.logout_in_gate.borrow_mut() = Some(rx);
+        tx
+    }
+}
+
+pub struct DuplexHandler {
+    session_id: SessionId,
+    events_tx: mpsc::UnboundedSender<DuplexEvent>,
+    controls: HandlerControls,
+}
+
+impl SessionHandler<Message> for DuplexHandler {
+    fn on_output_error(&mut self, _msg: Box<Message>, _error: &SerializeError) {}
+
+    async fn on_session_ready(&mut self, session_id: &SessionId, sender: Sender<Message>) {
+        let _ = self
+            .events_tx
+            .send(DuplexEvent::SessionReady(session_id.clone(), sender));
+    }
+
+    async fn on_session_end(&mut self, session_id: &SessionId, reason: SessionEnd) {
+        let _ = self.events_tx.send(DuplexEvent::SessionEnd(
+            session_id.clone(),
+            SessionEndSnapshot::from(&reason),
+        ));
+    }
+
+    async fn on_app_msg_in(&mut self, msg: Box<Message>) -> InputAction {
+        if self.controls.panic_next_app_in.replace(false) {
+            panic!("injected application panic");
+        }
+        let gate = self.controls.app_in_gate.borrow_mut().take();
+        if let Some(gate) = gate {
+            let _ = gate.await;
+        }
+        let _ = self
+            .events_tx
+            .send(DuplexEvent::AppMsgIn(self.session_id.clone(), msg));
+        InputAction::Accept
+    }
+
+    async fn on_admin_msg_in(&mut self, msg: &Message) -> InputAction {
+        let _ = self.events_tx.send(DuplexEvent::AdminMsgIn(
+            self.session_id.clone(),
+            Box::new(msg.clone()),
+        ));
+        if matches!(msg.try_as_admin(), Some(AdminBase::Logout(_))) {
+            let gate = self.controls.logout_in_gate.borrow_mut().take();
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
+        }
+        InputAction::Accept
+    }
+}
+
+pub type DuplexHandlerResult = Result<DuplexHandler, Box<dyn StdError>>;
+
+pub fn duplex_handler(
+    events_tx: mpsc::UnboundedSender<DuplexEvent>,
+    controls: HandlerControls,
+) -> impl AsyncFn(&SessionContext<'_>) -> DuplexHandlerResult {
+    async move |ctx: &SessionContext<'_>| {
+        Ok(DuplexHandler {
+            session_id: ctx.session_id().clone(),
+            events_tx: events_tx.clone(),
+            controls: controls.clone(),
+        })
+    }
+}
+
+pub fn register_in_memory_session<A, H>(
+    acceptor: &Acceptor<Message, InMemoryStorage, A>,
+    sid: SessionId,
+    settings: SessionSettings,
+) where
+    A: AsyncFn(&SessionContext<'_>) -> Result<H, Box<dyn StdError>> + 'static,
+    H: SessionHandler<Message> + 'static,
+{
+    acceptor
+        .register_session(sid, settings, |_id, max_message_size| {
+            Ok(InMemoryStorage::new(max_message_size))
+        })
+        .expect("register session");
+}
+
+pub struct DuplexConnection {
+    pub acc_handle: JoinHandle<()>,
+    pub ini_handle: JoinHandle<Result<(), InitiatorError>>,
+    pub acc_sender: Sender<Message>,
+    pub ini_sender: Sender<Message>,
+}
+
+impl DuplexConnection {
+    pub async fn join(self) {
+        self.acc_handle.await.expect("acceptor task");
+        self.ini_handle
+            .await
+            .expect("initiator task")
+            .expect("handler initialization");
+    }
+}
+
+pub struct DuplexPair<F, S: MessagesStorage = InMemoryStorage> {
+    pub acceptor: Acceptor<Message, S, F>,
+    pub initiator: Initiator<Message, S, F>,
+    pub acc_events: mpsc::UnboundedReceiver<DuplexEvent>,
+    pub ini_events: mpsc::UnboundedReceiver<DuplexEvent>,
+    pub acc_controls: HandlerControls,
+    pub ini_controls: HandlerControls,
+}
+
+pub fn duplex_pair(
+    acc_settings: SessionSettings,
+    ini_settings: SessionSettings,
+) -> DuplexPair<impl AsyncFn(&SessionContext<'_>) -> DuplexHandlerResult> {
+    let (acc_tx, acc_events) = mpsc::unbounded_channel();
+    let (ini_tx, ini_events) = mpsc::unbounded_channel();
+    let acc_controls = HandlerControls::default();
+    let ini_controls = HandlerControls::default();
+    let acceptor = Acceptor::new(duplex_handler(acc_tx, acc_controls.clone()));
+    register_in_memory_session(&acceptor, acceptor_session_id(), acc_settings);
+    let initiator = Initiator::new(
+        initiator_session_id(),
+        ini_settings,
+        duplex_handler(ini_tx, ini_controls.clone()),
+        |_id, max_message_size| Ok(InMemoryStorage::new(max_message_size)),
+    )
+    .expect("initiator settings valid");
+    DuplexPair {
+        acceptor,
+        initiator,
+        acc_events,
+        ini_events,
+        acc_controls,
+        ini_controls,
+    }
+}
+
+pub fn duplex_pair_with_storage<S: MessagesStorage + 'static>(
+    acc_settings: SessionSettings,
+    ini_settings: SessionSettings,
+    acc_storage: S,
+    ini_storage: S,
+) -> DuplexPair<impl AsyncFn(&SessionContext<'_>) -> DuplexHandlerResult, S> {
+    let (acc_tx, acc_events) = mpsc::unbounded_channel();
+    let (ini_tx, ini_events) = mpsc::unbounded_channel();
+    let acc_controls = HandlerControls::default();
+    let ini_controls = HandlerControls::default();
+    let acceptor = Acceptor::new(duplex_handler(acc_tx, acc_controls.clone()));
+    acceptor
+        .register_session(acceptor_session_id(), acc_settings, |_, _| Ok(acc_storage))
+        .expect("register session");
+    let initiator = Initiator::new(
+        initiator_session_id(),
+        ini_settings,
+        duplex_handler(ini_tx, ini_controls.clone()),
+        |_, _| Ok(ini_storage),
+    )
+    .expect("initiator settings valid");
+    DuplexPair {
+        acceptor,
+        initiator,
+        acc_events,
+        ini_events,
+        acc_controls,
+        ini_controls,
+    }
+}
+
+impl<F, S> DuplexPair<F, S>
+where
+    S: MessagesStorage + 'static,
+    F: AsyncFn(&SessionContext<'_>) -> DuplexHandlerResult + 'static,
+{
+    pub fn spawn(
+        &self,
+        pipe_size: usize,
+    ) -> (JoinHandle<()>, JoinHandle<Result<(), InitiatorError>>) {
+        let (acc_stream, ini_stream) = io::duplex(pipe_size);
+        let (acc_r, acc_w) = split(acc_stream);
+        let (ini_r, ini_w) = split(ini_stream);
+        let acc_handle = self.acceptor.run_session(acc_r, acc_w, TEST_PEER_ADDR);
+        let ini_handle = self.initiator.run_session(ini_r, ini_w, None);
+        (acc_handle, ini_handle)
+    }
+
+    pub async fn connect(&mut self, pipe_size: usize) -> DuplexConnection {
+        let (acc_handle, ini_handle) = self.spawn(pipe_size);
+        let ini_sender = wait_for_session_ready(&mut self.ini_events).await;
+        let acc_sender = wait_for_session_ready(&mut self.acc_events).await;
+        // Wait for the initiator to process the Logon ACK so both sides are
+        // fully Established and both event queues are empty on return.
+        wait_until(
+            &mut self.ini_events,
+            |e| matches!(e, DuplexEvent::AdminMsgIn(_, m) if matches!(m.try_as_admin(), Some(AdminBase::Logon(_)))),
+        )
+        .await;
+        DuplexConnection {
+            acc_handle,
+            ini_handle,
+            acc_sender,
+            ini_sender,
+        }
+    }
+}
+
+/// One named `Initiator <-> Acceptor` session registered on a shared acceptor.
+pub struct NamedInitiator<FI> {
+    pub acc_sid: SessionId,
+    pub initiator: Initiator<Message, InMemoryStorage, FI>,
+    pub ini_events: mpsc::UnboundedReceiver<DuplexEvent>,
+    pub ini_controls: HandlerControls,
+    pub acc_handle: JoinHandle<()>,
+    pub ini_handle: JoinHandle<Result<(), InitiatorError>>,
+    pub ini_sender: Sender<Message>,
+}
+
+impl<FI> NamedInitiator<FI> {
+    pub async fn join(self) {
+        self.acc_handle.await.expect("acceptor task");
+        self.ini_handle
+            .await
+            .expect("initiator task")
+            .expect("handler initialization");
+    }
+}
+
+/// Register `target` on `acceptor`, build a matching `Initiator`, connect them
+/// over a duplex pipe, and wait until both sides emit `SessionReady`.
+pub async fn connect_named_initiator<FA>(
+    acceptor: &Acceptor<Message, InMemoryStorage, FA>,
+    acc_events: &mut mpsc::UnboundedReceiver<DuplexEvent>,
+    target: &'static FixStr,
+    settings: SessionSettings,
+    pipe_size: usize,
+) -> NamedInitiator<impl AsyncFn(&SessionContext<'_>) -> DuplexHandlerResult + use<FA>>
+where
+    FA: AsyncFn(&SessionContext<'_>) -> DuplexHandlerResult + 'static,
+{
+    let acc_sid = acceptor_session_id_for(target);
+    register_in_memory_session(acceptor, acc_sid.clone(), settings.clone());
+    let (ini_tx, mut ini_events) = mpsc::unbounded_channel();
+    let ini_controls = HandlerControls::default();
+    let initiator = Initiator::new(
+        initiator_session_id_for(target),
+        settings,
+        duplex_handler(ini_tx, ini_controls.clone()),
+        |_id, max_message_size| Ok(InMemoryStorage::new(max_message_size)),
+    )
+    .expect("initiator settings valid");
+    let (acc_stream, ini_stream) = io::duplex(pipe_size);
+    let (acc_r, acc_w) = split(acc_stream);
+    let (ini_r, ini_w) = split(ini_stream);
+    let acc_handle = acceptor.run_session(acc_r, acc_w, TEST_PEER_ADDR);
+    let ini_handle = initiator.run_session(ini_r, ini_w, None);
+    let ini_sender = wait_for_session_ready(&mut ini_events).await;
+    let _ = wait_for_session_ready_of(acc_events, &acc_sid).await;
+    wait_until(
+        &mut ini_events,
+        |e| matches!(e, DuplexEvent::AdminMsgIn(_, m) if matches!(m.try_as_admin(), Some(AdminBase::Logon(_)))),
+    )
+    .await;
+    NamedInitiator {
+        acc_sid,
+        initiator,
+        ini_events,
+        ini_controls,
+        acc_handle,
+        ini_handle,
+        ini_sender,
+    }
+}
+
+pub async fn recv_event(rx: &mut mpsc::UnboundedReceiver<DuplexEvent>) -> DuplexEvent {
+    timeout(TEST_TIMEOUT, rx.recv())
+        .await
+        .expect("timeout waiting for DuplexEvent")
+        .expect("events channel closed")
+}
+
+pub async fn wait_until<F>(
+    rx: &mut mpsc::UnboundedReceiver<DuplexEvent>,
+    mut predicate: F,
+) -> DuplexEvent
+where
+    F: FnMut(&DuplexEvent) -> bool,
+{
+    loop {
+        let event = recv_event(rx).await;
+        if predicate(&event) {
+            return event;
+        }
+    }
+}
+
+pub async fn wait_for_session_ready(
+    rx: &mut mpsc::UnboundedReceiver<DuplexEvent>,
+) -> Sender<Message> {
+    match wait_until(rx, |e| matches!(e, DuplexEvent::SessionReady(..))).await {
+        DuplexEvent::SessionReady(_, sender) => sender,
+        _ => unreachable!(),
+    }
+}
+
+pub async fn wait_for_session_end(
+    rx: &mut mpsc::UnboundedReceiver<DuplexEvent>,
+) -> SessionEndSnapshot {
+    match wait_until(rx, |e| matches!(e, DuplexEvent::SessionEnd(..))).await {
+        DuplexEvent::SessionEnd(_, reason) => reason,
+        _ => unreachable!(),
+    }
+}
+
+pub async fn wait_for_session_ready_of(
+    rx: &mut mpsc::UnboundedReceiver<DuplexEvent>,
+    expected: &SessionId,
+) -> Sender<Message> {
+    loop {
+        let event = recv_event(rx).await;
+        if let DuplexEvent::SessionReady(sid, sender) = event
+            && sid == *expected
+        {
+            return sender;
+        }
+    }
+}
+
+pub async fn wait_for_session_end_of(
+    rx: &mut mpsc::UnboundedReceiver<DuplexEvent>,
+    expected: &SessionId,
+) -> SessionEndSnapshot {
+    loop {
+        let event = recv_event(rx).await;
+        if let DuplexEvent::SessionEnd(sid, reason) = event
+            && sid == *expected
+        {
+            return reason;
+        }
     }
 }

@@ -2,11 +2,12 @@ use std::{assert_matches, num::NonZeroUsize, time::Duration};
 
 use easyfix_core::{
     base_messages::{AdminBase, MsgTypeBase},
+    basic_types::SeqNum,
     deserializer::raw_message,
     fix_str,
     message::{HeaderAccess, MsgCat, SessionMessage},
 };
-use easyfix_test_messages::Message;
+use easyfix_test_messages::{Body, Message};
 use rstest::rstest;
 use tokio::{
     io::{self, AsyncReadExt, AsyncWriteExt},
@@ -14,7 +15,7 @@ use tokio::{
 };
 
 use super::{
-    harness::{TestEvent, build_harness_with_settings},
+    harness::{TestEvent, build_harness_with_settings, build_harness_with_storage},
     reset_peer::running_reset_peer,
     reset_transport::gated_reset_peer,
     wire::{build_peer_logon, logon_handshake, wire_bytes},
@@ -495,4 +496,177 @@ async fn resend_range_ending_on_gap_fill_flushes_trailing_gap(#[case] resend_bat
 
     control_tx.send(ControlMsg::Disconnect).await.unwrap();
     session_task.await.unwrap();
+}
+
+/// Inbound `ResendRequest` covering a large stored range replays every
+/// message across multiple batches with `PossDupFlag=Y` and original seq nums.
+#[tokio::test(flavor = "local")]
+async fn resend_request_large_gap() {
+    const N: SeqNum = 25;
+
+    let mut peer = running_reset_peer(test_helpers::default_session_settings()).await;
+
+    for _ in 0..N {
+        peer.sender
+            .send(test_helpers::new_order_single_with_empty_header())
+            .expect("sender.send");
+    }
+
+    for expected in 2..=(N + 1) {
+        let msg = peer.read().await;
+        assert_matches!(&*msg.body, Body::NewOrderSingle(_));
+        assert_eq!(msg.msg_seq_num(), expected);
+        assert_ne!(
+            msg.poss_dup_flag(),
+            Some(true),
+            "first-send message at seq {expected} must not have PossDupFlag=Y"
+        );
+    }
+
+    peer.send(&test_helpers::resend_request(2, 2, N + 1)).await;
+
+    for expected in 2..=(N + 1) {
+        let msg = peer.read().await;
+        assert_matches!(&*msg.body, Body::NewOrderSingle(_));
+        assert_eq!(msg.msg_seq_num(), expected);
+        assert_eq!(
+            msg.poss_dup_flag(),
+            Some(true),
+            "resend message at seq {expected} must have PossDupFlag=Y"
+        );
+    }
+
+    peer.control.send(ControlMsg::Disconnect).await.unwrap();
+    assert_matches!(
+        peer.events.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::ResendRequest)
+    );
+    assert_matches!(
+        peer.events.recv().await.unwrap(),
+        TestEvent::SessionEnd(SessionEndSnapshot {
+            context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
+            termination: TerminationSnapshot::LocalClose,
+            reset_unconfirmed: false,
+        })
+    );
+    peer.task.await.unwrap();
+}
+
+/// Test Cases Scenario 9 (peer disaster recovery): after losing its session
+/// state the peer reconnects with a far-ahead seq num, advances `NextNumIn`
+/// via `SequenceReset-Reset` (`GapFillFlag=N`), and recovers old traffic via
+/// `ResendRequest` (Logon gap-filled, orders replayed as `PossDupFlag=Y`).
+#[tokio::test(flavor = "local")]
+async fn peer_resynchronizes_after_losing_its_session_state() {
+    let settings = test_helpers::default_session_settings();
+
+    // --- Session 1: three orders go out (our seq 2..=4), then the peer drops. ---
+    let mut peer = running_reset_peer(settings.clone()).await;
+    for _ in 0..3 {
+        peer.sender
+            .send(test_helpers::new_order_single_with_empty_header())
+            .expect("send");
+    }
+    for expected in 2..=4 {
+        let msg = peer.read().await;
+        assert_eq!(msg.msg_seq_num(), expected);
+    }
+
+    peer.wire.shutdown().await.expect("peer close");
+    assert_matches!(
+        peer.events.recv().await.unwrap(),
+        TestEvent::SessionEnd(SessionEndSnapshot {
+            context: EndContext::Established,
+            termination: TerminationSnapshot::PeerClose,
+            reset_unconfirmed: false,
+        })
+    );
+    let storage = peer.task.await.unwrap();
+
+    // --- Session 2: reconnect reusing storage; peer numbers from 1000. ---
+    let harness = build_harness_with_storage(settings, storage);
+    let (server_io, mut client_io) = io::duplex(8192);
+    let (server_reader, server_writer) = io::split(server_io);
+    let (task, mut events_rx, control_tx) =
+        harness.spawn_acceptor(server_reader, server_writer, build_peer_logon(1000, 30));
+
+    let mut buf = Vec::new();
+    let logon_resp = read_one_message(&mut client_io, &mut buf).await;
+    assert_eq!(SessionMessage::msg_type(&*logon_resp), MsgTypeBase::Logon);
+    assert_eq!(logon_resp.msg_seq_num(), 5);
+    let request = read_one_message(&mut client_io, &mut buf).await;
+    assert_matches!(
+        SessionMessage::try_as_admin(&*request),
+        Some(AdminBase::ResendRequest(rr)) if rr.begin_seq_no == 2 && rr.end_seq_no == 999
+    );
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::Logon)
+    );
+    assert_matches!(events_rx.recv().await.unwrap(), TestEvent::SessionReady);
+
+    // Peer resets our NextNumIn past the parked gap and asks for 1..=4.
+    client_io
+        .write_all(&test_helpers::serialize_message(
+            &test_helpers::sequence_reset(1001, 1002, false),
+        ))
+        .await
+        .unwrap();
+    client_io
+        .write_all(&test_helpers::serialize_message(
+            &test_helpers::resend_request(1002, 1, 4),
+        ))
+        .await
+        .unwrap();
+
+    let gap = read_one_message(&mut client_io, &mut buf).await;
+    assert_eq!(gap.msg_seq_num(), 1);
+    assert_eq!(gap.poss_dup_flag(), Some(true));
+    assert_matches!(
+        SessionMessage::try_as_admin(&*gap),
+        Some(AdminBase::SequenceReset(sr)) if sr.gap_fill_flag == Some(true) && sr.new_seq_no == 2
+    );
+    for expected in 2..=4 {
+        let msg = read_one_message(&mut client_io, &mut buf).await;
+        assert_eq!(msg.msg_seq_num(), expected);
+        assert_eq!(msg.poss_dup_flag(), Some(true));
+        assert_matches!(&*msg.body, Body::NewOrderSingle(_));
+    }
+
+    // In step: next peer message is answered with seq 7.
+    client_io
+        .write_all(&test_helpers::serialize_message(
+            &test_helpers::test_request(1003, fix_str!("sync")),
+        ))
+        .await
+        .unwrap();
+    let hb = read_one_message(&mut client_io, &mut buf).await;
+    assert_eq!(hb.msg_seq_num(), 7);
+    assert_matches!(
+        SessionMessage::try_as_admin(&*hb),
+        Some(AdminBase::Heartbeat(hb)) if hb.test_req_id.as_deref() == Some(fix_str!("sync"))
+    );
+
+    control_tx.send(ControlMsg::Disconnect).await.unwrap();
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::SequenceReset)
+    );
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::ResendRequest)
+    );
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::TestRequest)
+    );
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::SessionEnd(SessionEndSnapshot {
+            context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
+            termination: TerminationSnapshot::LocalClose,
+            reset_unconfirmed: false,
+        })
+    );
+    task.await.unwrap();
 }
