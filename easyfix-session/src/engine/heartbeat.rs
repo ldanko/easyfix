@@ -46,8 +46,14 @@ impl<M: SessionMessage> SessionEngine<M> {
     }
 
     /// Push a Heartbeat to admin_output.
-    pub(crate) fn send_heartbeat(&mut self, test_req_id: Option<Cow<'static, FixStr>>) {
+    pub(super) fn send_heartbeat(&mut self, test_req_id: Option<Cow<'static, FixStr>>) {
         self.push_admin(AdminBase::Heartbeat(HeartbeatBase { test_req_id }));
+    }
+
+    /// Queue an outbound `Heartbeat<0>` directly for IO-layer drain/flush unit tests.
+    #[cfg(test)]
+    pub(crate) fn stage_heartbeat(&mut self) {
+        self.send_heartbeat(None);
     }
 
     /// Push a TestRequest to admin_output.
@@ -103,7 +109,7 @@ impl<M: SessionMessage> SessionEngine<M> {
         storage: &mut S,
     ) -> Result<bool, FatalError> {
         self.ensure_healthy()?;
-        if self.should_leave_loop()
+        if self.loop_exit().is_some()
             || self.state.logon_state != LogonState::Established
             || !matches!(
                 self.state.pending_local_reset,

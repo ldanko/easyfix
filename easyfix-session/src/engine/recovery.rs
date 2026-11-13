@@ -91,7 +91,7 @@ fn build_gap_fill<M: SessionMessage>(
 /// On failure returns the approximate number of bytes required (measured
 /// with a wider BodyLength placeholder, so it may overcount by a few
 /// bytes).
-pub(crate) fn validate_gap_fill_fits<M: SessionMessage>(
+pub(super) fn validate_gap_fill_fits<M: SessionMessage>(
     session_id: &SessionId,
     max_message_size: usize,
     time_precision: TimePrecision,
@@ -138,7 +138,7 @@ impl<M: SessionMessage> SessionEngine<M> {
     }
 
     pub(super) fn on_inbound_recovery_timeout(&mut self) {
-        if self.should_leave_loop() {
+        if self.loop_exit().is_some() {
             return;
         }
         if let Some(expected) = self.state.inbound_recovery_target.take() {
@@ -158,7 +158,7 @@ impl<M: SessionMessage> SessionEngine<M> {
     #[cfg(test)]
     pub(super) fn check_inbound_recovery_timeout(&mut self) {
         let now = self.timers.now();
-        if !self.should_leave_loop() && self.timers.take_expired_inbound_recovery(now) {
+        if self.loop_exit().is_none() && self.timers.take_expired_inbound_recovery(now) {
             self.on_inbound_recovery_timeout();
         }
     }
@@ -173,7 +173,7 @@ impl<M: SessionMessage> SessionEngine<M> {
     // Completing one range may expose another gap among messages already
     // parked. Request it now: the peer need not send any further fresh input.
     pub(super) fn request_next_queued_gap(&mut self, storage: &impl MessagesStorage) {
-        if !self.should_leave_loop()
+        if self.loop_exit().is_none()
             && self.inbound_recovery_finished(storage)
             && let Some(seq) = self.lowest_queued_seq_num()
             && seq > storage.next_target_msg_seq_num().get()
@@ -658,7 +658,7 @@ impl<M: SessionMessage> SessionEngine<M> {
         match entry {
             QueuedEntry::AlreadyProcessed => {
                 self.advance_target(storage)?;
-                self.finish_input_step(storage);
+                self.finish_input_step(storage)?;
                 Ok(Some(InputResult::Handled))
             }
             // Re-validate and dispatch in sequence without resetting inbound

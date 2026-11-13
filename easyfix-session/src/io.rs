@@ -31,7 +31,8 @@ use tracing::{Instrument, error, info, warn};
 use crate::{
     application::{IoOperation, SessionHandler, Termination},
     engine::{
-        AdminStep, AppSendMode, FatalError, InputResult, PendingOutput, ResendStep, SessionEngine,
+        AdminStep, AppSendMode, FatalError, InputResult, LoopExit, PendingOutput, ResendStep,
+        SessionEngine,
     },
     initiator::SessionStart,
     io::{
@@ -114,13 +115,10 @@ where
     W: AsyncWrite + Unpin,
     S: MessagesStorage,
 {
-    if engine.has_fatal_error() {
-        return Err(FatalError.into());
-    }
     let write_timeout = engine.session_settings().write_timeout;
     let mut bytes_written = false;
 
-    while let Some(pending) = engine.take_pending() {
+    while let Some(pending) = engine.take_pending()? {
         let data: &[u8] = match &pending {
             PendingOutput::Stored(seq_num) => match storage.fetch(*seq_num, *seq_num).await {
                 Ok(bytes) => bytes,
@@ -239,7 +237,7 @@ fn finish_staged_sends<M, S, H>(
 {
     app_rx.close();
     let mut dropped = 0;
-    if engine.session_settings().persist_messages && engine.allows_final_archive() {
+    if engine.can_archive_on_end() {
         while let Some(msg) = app_rx.try_recv() {
             match engine.archive_user_send(msg, storage, handler) {
                 Ok(true) => {}
@@ -418,16 +416,13 @@ async fn session_loop<M, R, W, S, H>(
 
     let opening_result = match opening {
         SessionOpening::SendLogon(start) => engine.send_logon_request(storage, start),
-        SessionOpening::FirstMessage(Ok(msg)) => {
-            match engine.on_input(msg, storage, &mut handler) {
+        SessionOpening::FirstMessage(first) => {
+            match engine.on_first_message(first, storage, &mut handler) {
                 Ok(result) => {
                     dispatch_input_result(result, &mut engine, storage, &mut handler).await
                 }
                 Err(error) => Err(error),
             }
-        }
-        SessionOpening::FirstMessage(Err(error)) => {
-            engine.on_deserialize_error(error, storage, &mut handler)
         }
     };
 
@@ -450,7 +445,7 @@ async fn session_loop<M, R, W, S, H>(
     // closed outgoing numbering restored from storage left the Logon request
     // unstamped, or the flush above failed. Either way there is no session to
     // announce, so skip readiness and go straight to finalization.
-    if !engine.should_disconnect() {
+    if engine.loop_exit().is_none() {
         engine.mark_opening_complete();
         handler.on_session_ready(engine.session_id(), sender).await;
 
@@ -474,8 +469,7 @@ async fn session_loop<M, R, W, S, H>(
         // (FIX Session Layer §4.6, Figure 9), so the connection is now the peer's
         // to close, and we wait for that - bounded by
         // `auto_disconnect_after_no_logout` when finite (Test Cases Scenario 13(b)).
-        if engine.is_awaiting_peer_close() && !engine.should_disconnect() {
-            let deadline = engine.next_deadline();
+        if let Some(deadline) = engine.peer_close_wait() {
             await_peer_close(&mut input, &mut engine, &mut control_rx, deadline).await;
         }
     }
@@ -536,7 +530,7 @@ async fn await_peer_close<M, R>(
             }
             Some(msg) = control_rx.recv() => {
                 dispatch_control(msg, engine);
-                if engine.should_disconnect() {
+                if engine.peer_close_wait().is_none() {
                     return;
                 }
             }
@@ -581,10 +575,7 @@ async fn run_session_loop<M, R, W, S, H>(
     let mut armed_deadline: Option<Instant> = None;
 
     'session: loop {
-        if engine.has_fatal_error() {
-            break 'session;
-        }
-        if !engine.should_leave_loop() {
+        if engine.loop_exit().is_none() {
             engine.poll_timeouts();
         }
         // Track whether the event-select app-send arm fired this iteration, to
@@ -632,21 +623,26 @@ async fn run_session_loop<M, R, W, S, H>(
         // writing immediately, including the courtesy Logout. Latching the
         // failure preserves any earlier disconnect reason and skips waiting
         // for the peer's close if its Logout could not be acknowledged.
-        if engine.should_leave_loop() {
-            if engine.drains_app_sends_before_disconnect()
-                && !engine.has_resend_work()
-                && let Err(err) =
-                    drain_and_flush_app_sends(writer, storage, engine, handler, app_rx).await
-            {
-                error!(%err, "failed to flush staged app messages before disconnect");
-                err.disconnect(engine);
+        match engine.loop_exit() {
+            Some(LoopExit::Abort) => break 'session,
+            Some(LoopExit::Flush { drain_app }) => {
+                if drain_app
+                    && let Err(err) =
+                        drain_and_flush_app_sends(writer, storage, engine, handler, app_rx).await
+                {
+                    error!(%err, "failed to flush staged app messages before disconnect");
+                    err.disconnect(engine);
+                    break 'session;
+                }
+                if let Err(err) =
+                    drain_and_flush_admin_output(writer, storage, engine, handler).await
+                {
+                    error!(%err, "failed to flush admin output before disconnect");
+                    err.disconnect(engine);
+                }
                 break 'session;
             }
-            if let Err(err) = drain_and_flush_admin_output(writer, storage, engine, handler).await {
-                error!(%err, "failed to flush admin output before disconnect");
-                err.disconnect(engine);
-            }
-            break 'session;
+            None => {}
         }
 
         // --- Flush & admin drain ---
@@ -654,26 +650,19 @@ async fn run_session_loop<M, R, W, S, H>(
         // Flush any output carried over from the previous iteration (e.g. an
         // app send), then drain admin output preparing and flushing each
         // message in turn so Logout delivery marks the ACK budget at TCP write
-        // completion. A too-high ResendRequest queues both the peer's
-        // retransmission and our request for its missing messages. Finish the
-        // retransmission before sending that request (FIX Session Layer
-        // Section 4.8.8). Already committed output still flushes before replay
-        // begins.
-        // The opening Logon was flushed before entering this loop, so its
-        // acknowledgement still precedes any implicit replay via tag 789.
-        let output = if engine.has_resend_work() {
-            flush_output(writer, storage, engine).await
-        } else {
-            drain_and_flush_admin_output(writer, storage, engine, handler).await
-        };
-        if let Err(err) = output {
+        // completion. `prepare_next_admin` holds non-opening admin messages
+        // while outgoing replay is active or pending (FIX Session Layer §4.8.8),
+        // while letting an acceptor's opening Logon acknowledgement precede any
+        // implicit replay via tag 789 (§4.4.1).
+        if let Err(err) = drain_and_flush_admin_output(writer, storage, engine, handler).await {
             error!(%err, "failed to flush admin output");
             err.disconnect(engine);
             break 'session;
         }
-        if engine.should_leave_loop() {
+        if engine.loop_exit().is_some() {
             continue 'session;
         }
+        engine.mark_opening_complete();
 
         // --- Slow-consumer caps ---
         //
@@ -698,7 +687,7 @@ async fn run_session_loop<M, R, W, S, H>(
                     break 'session;
                 }
             }
-            if engine.should_leave_loop() {
+            if engine.loop_exit().is_some() {
                 continue 'session;
             }
         }
@@ -723,7 +712,7 @@ async fn run_session_loop<M, R, W, S, H>(
             // Flush each staged reply before dispatching another queued
             // message, so it keeps the numbering in force when it was built.
             // A following Logon may discard the old store and renumber.
-            if engine.should_leave_loop() || engine.has_admin_output() {
+            if engine.loop_exit().is_some() || engine.has_admin_output() {
                 break;
             }
             let result = match engine.next_queued_message(storage, handler) {
@@ -737,16 +726,14 @@ async fn run_session_loop<M, R, W, S, H>(
             {
                 break 'session;
             }
-            if engine.maybe_complete_pending_reset(storage).is_err() {
-                break 'session;
-            }
         }
         // A fresh reset Logon can already be buffered on the input stream.
         // Return to the output drain before reading it: pending replies must
         // be stamped before any reset, and must not wait for another event.
         // Continuing also preserves the terminating block's application-send
         // gate if this dispatch ended an unconfirmed reset.
-        if engine.should_leave_loop() || (engine.has_admin_output() && !engine.has_resend_work()) {
+        if engine.loop_exit().is_some() || (engine.has_admin_output() && !engine.has_resend_work())
+        {
             continue 'session;
         }
 
@@ -775,7 +762,7 @@ async fn run_session_loop<M, R, W, S, H>(
 
         // --- Event select ---
         engine.poll_timeouts();
-        if engine.should_leave_loop() || engine.has_admin_output() {
+        if engine.loop_exit().is_some() || engine.has_admin_output() {
             continue 'session;
         }
 
@@ -800,16 +787,12 @@ async fn run_session_loop<M, R, W, S, H>(
                         let Ok(result) = engine.on_input(msg, storage, handler) else {
                             break 'session;
                         };
-                        if dispatch_input_result(result, engine, storage, handler).await.is_err()
-                            || engine.maybe_complete_pending_reset(storage).is_err()
-                        {
+                        if dispatch_input_result(result, engine, storage, handler).await.is_err() {
                             break 'session;
                         }
                     }
                     Some(InputEvent::DeserializeError(error)) => {
-                        if engine.on_deserialize_error(error, storage, handler).is_err()
-                            || engine.maybe_complete_pending_reset(storage).is_err()
-                        {
+                        if engine.on_deserialize_error(error, storage, handler).is_err() {
                             break 'session;
                         }
                     }

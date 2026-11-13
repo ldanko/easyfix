@@ -24,7 +24,7 @@ use crate::{
 };
 
 /// Whether a locally constructed reset Logon survives conversion into `M`.
-pub(crate) fn supports_seq_num_reset<M: SessionMessage>(settings: &SessionSettings) -> bool {
+pub(super) fn supports_seq_num_reset<M: SessionMessage>(settings: &SessionSettings) -> bool {
     // This is a local conversion probe only: no serialization, callbacks,
     // storage, numbering, or output queues. An omitted optional input cannot
     // distinguish a missing dictionary field from a supported unset field.
@@ -355,8 +355,10 @@ impl<M: SessionMessage> SessionEngine<M> {
                     "Resetting the sequence number upon FIX connection establishment is not supported"
                 )),
             )
-        } else if matches!(self.state.logon_state, LogonState::Established)
-            && !self.session_settings.accept_reset_in_session
+        } else if matches!(
+            self.state.logon_state,
+            LogonState::LogonAccepted | LogonState::Established
+        ) && !self.session_settings.accept_reset_in_session
         {
             (
                 ValidationError::SeqNumResetNotAllowed,
@@ -480,8 +482,13 @@ impl<M: SessionMessage> SessionEngine<M> {
             self.discard_recovery_state();
         }
 
-        // 2. Transition to Established.
-        self.state.logon_state = LogonState::Established;
+        // 2. Transition to LogonAccepted on the acceptor's initial Logon (while
+        // our acknowledgement awaits transport flush), or Established otherwise.
+        self.state.logon_state = if first_logon {
+            LogonState::LogonAccepted
+        } else {
+            LogonState::Established
+        };
         self.state.pending_local_reset = None;
 
         // Whether tag 789 is in play at all: the setting, plus the peer

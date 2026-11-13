@@ -29,13 +29,6 @@ pub(super) fn unexpected_reset_logout_text(msg_type: Option<&FixStr>) -> Cow<'st
 }
 
 impl<M: SessionMessage> SessionEngine<M> {
-    /// Whether the peer's `Logout<5>` has been acknowledged and the session is
-    /// waiting for the peer to close the connection (FIX Session Layer §4.6,
-    /// Figure 9).
-    pub(crate) fn is_awaiting_peer_close(&self) -> bool {
-        self.state.logon_state == LogonState::LogoutAcknowledged
-    }
-
     /// Push a Logout to admin_output and transition to
     /// [`LogonState::LogoutSent`] without arming its response deadline - for a
     /// Logout the session then waits to have answered. A farewell on a

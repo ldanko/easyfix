@@ -1,4 +1,4 @@
-use std::{assert_matches, borrow::Cow, num::NonZeroU16};
+use std::{assert_matches, borrow::Cow, io, num::NonZeroU16};
 
 use easyfix_core::{
     base_messages::{
@@ -15,8 +15,11 @@ use tokio::time::{self, Duration};
 
 use super::support::{EngineDriver, RecordedInputError, TimeoutEvent, assert_msg_type};
 use crate::{
-    application::{EndContext, InputAction, SessionEndReason, ValidationError},
+    application::{
+        EndContext, InputAction, IoOperation, SessionEndReason, Termination, ValidationError,
+    },
     initiator::SessionStart,
+    io::ControlMsg,
     messages_storage::{InMemoryStorage, MessagesStorage},
     settings::SessionSettings,
     test_helpers::{self, as_admin, nz_len, nz_seq},
@@ -1389,4 +1392,137 @@ async fn deferred_second_logon_after_application_reject_adopts_new_heartbeat_int
     assert_eq!(out.len(), 1);
     assert_msg_type(&out[0], MsgTypeBase::TestRequest);
     assert!(driver.next_deadline().unwrap() > driver.now());
+}
+
+#[test]
+fn acceptor_logon_accepted_gates_app_sends_reset_and_end_context_until_opening_completes() {
+    // Write failure while flushing the opening Logon ACK ends in EndContext::Logon.
+    let mut pre_flush_fail = EngineDriver::new(SessionSettings::default());
+    pre_flush_fail.fail_next_write(io::Error::from(io::ErrorKind::BrokenPipe));
+    let out = pre_flush_fail.step_input(test_helpers::logon(
+        1,
+        fix_str!("TARGET"),
+        fix_str!("SENDER"),
+    ));
+    assert!(out.is_empty());
+    let end = pre_flush_fail.session_end().unwrap();
+    assert_eq!(end.context, EndContext::Logon);
+    assert_matches!(
+        &end.termination,
+        Termination::IoError {
+            operation: IoOperation::Write,
+            error,
+        } if error.kind() == io::ErrorKind::BrokenPipe
+    );
+
+    // Before mark_opening_complete(), LogonAccepted holds app sends, ignores
+    // running-session resets, and reports EndContext::Logon on transport loss.
+    let mut pre_ready = EngineDriver::new(SessionSettings::default());
+    let out = pre_ready.open_acceptor_pending(test_helpers::logon(
+        1,
+        fix_str!("TARGET"),
+        fix_str!("SENDER"),
+    ));
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Logon);
+    assert!(
+        pre_ready
+            .step_send(test_helpers::new_order_single_with_empty_header())
+            .is_empty()
+    );
+    assert!(
+        pre_ready
+            .step_control(ControlMsg::ResetRunningSession)
+            .is_empty()
+    );
+    assert_eq!(pre_ready.handler().app_out_count(), 0);
+    assert_eq!(pre_ready.handler().admin_out_count(), 1);
+
+    let mut pre_ready_eof = EngineDriver::new(SessionSettings::default());
+    let _ = pre_ready_eof.open_acceptor_pending(test_helpers::logon(
+        1,
+        fix_str!("TARGET"),
+        fix_str!("SENDER"),
+    ));
+    pre_ready_eof.step_transport_error(Termination::PeerClose);
+    assert_eq!(
+        pre_ready_eof.session_end().map(|end| end.context),
+        Some(EndContext::Logon)
+    );
+
+    // After mark_opening_complete(), the session enters Established: app sends,
+    // running-session resets, and EndContext::Established all take effect.
+    assert!(pre_ready.complete_opening().is_empty());
+    let out = pre_ready.step_send(test_helpers::new_order_single_with_empty_header());
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].msg_seq_num(), 2);
+
+    let out = pre_ready.step_control(ControlMsg::ResetRunningSession);
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::TestRequest);
+    assert_eq!(out[0].msg_seq_num(), 3);
+
+    pre_ready.step_transport_error(Termination::PeerClose);
+    assert_eq!(
+        pre_ready.session_end().map(|end| end.context),
+        Some(EndContext::Established)
+    );
+}
+
+#[test]
+fn deferred_second_logon_after_reject_completes_opening_before_implicit_replay_and_enables_established_ops()
+ {
+    let mut driver = EngineDriver::new(SessionSettings {
+        enable_next_expected_msg_seq_num: true,
+        ..Default::default()
+    });
+    driver.handler_mut().push_admin_action(InputAction::Reject {
+        reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
+        text: None,
+        tag: None,
+    });
+    driver.handler_mut().push_admin_action(InputAction::Accept);
+
+    // First Logon is rejected by the application at 34=1; session remains Idle.
+    let out = driver.step_input(test_helpers::logon(
+        1,
+        fix_str!("TARGET"),
+        fix_str!("SENDER"),
+    ));
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::Reject);
+    assert_eq!(out[0].msg_seq_num(), 1);
+
+    // Second Logon requests implicit replay of 34=1 via NextExpectedMsgSeqNum=1.
+    // Our Logon ACK (34=2) must precede the PossDup Reject(34=1), and the
+    // session must complete LogonAccepted -> Established afterward.
+    let out = driver.step_input(test_helpers::logon_with_options(
+        2,
+        fix_str!("TARGET"),
+        fix_str!("SENDER"),
+        30,
+        None,
+        Some(1),
+    ));
+    assert_eq!(out.len(), 2);
+    assert_msg_type(&out[0], MsgTypeBase::Logon);
+    assert_eq!(out[0].msg_seq_num(), 2);
+    assert_msg_type(&out[1], MsgTypeBase::Reject);
+    assert_eq!(out[1].msg_seq_num(), 1);
+    assert_eq!(out[1].poss_dup_flag(), Some(true));
+
+    let out = driver.step_send(test_helpers::new_order_single_with_empty_header());
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].msg_seq_num(), 3);
+
+    let out = driver.step_control(ControlMsg::ResetRunningSession);
+    assert_eq!(out.len(), 1);
+    assert_msg_type(&out[0], MsgTypeBase::TestRequest);
+    assert_eq!(out[0].msg_seq_num(), 4);
+
+    driver.step_transport_error(Termination::PeerClose);
+    assert_eq!(
+        driver.session_end().map(|end| end.context),
+        Some(EndContext::Established)
+    );
 }

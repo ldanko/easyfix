@@ -500,7 +500,7 @@ fn fatal_latch_survives_earlier_disconnect_reason() {
         operation: IoOperation::Read,
         error: io::ErrorKind::ConnectionReset.into(),
     });
-    // Post-disconnect archive hits SetSender failure and latches fatal_error,
+    // Post-disconnect archive hits SetSender failure and latches FatalStorage,
     // without overwriting the earlier transport cause.
     driver.stage_app(test_helpers::heartbeat_with_empty_header());
     driver.step_finalize();
@@ -663,5 +663,82 @@ async fn reset_probe_serialize_error_ends_preparation_without_blocking_archive()
             .fetch(nz_seq(1), nz_seq(1))
             .await
             .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn acceptor_logon_ack_serialize_error_preserves_archive_block_across_transport_close() {
+    let mut driver = EngineDriver::new(SessionSettings::default());
+    driver.handler_mut().set_on_admin_msg_out(|msg| {
+        if SessionMessage::msg_type(msg) == MsgTypeBase::Logon {
+            msg.set_sender_comp_id(FixString::default());
+        }
+    });
+
+    let out = driver.step_input(test_helpers::logon(
+        1,
+        fix_str!("TARGET"),
+        fix_str!("SENDER"),
+    ));
+    assert!(out.is_empty());
+    assert_eq!(driver.handler().output_errors().len(), 1);
+
+    let end = driver.session_end().unwrap();
+    assert_eq!(end.context, EndContext::Logon);
+    assert_matches!(
+        end.termination,
+        Termination::SerializeError(SerializeError::EmptyValue)
+    );
+
+    // A later transport event updates `termination` without downgrading
+    // `LogonAborted`, so final archiving remains suppressed at seq 1.
+    driver.step_transport_error(Termination::PeerClose);
+    let end = driver.session_end().unwrap();
+    assert_eq!(end.context, EndContext::Logon);
+    assert_matches!(end.termination, Termination::PeerClose);
+
+    driver.stage_app(test_helpers::new_order_single_with_empty_header());
+    driver.step_finalize();
+    assert_eq!(driver.storage().next_sender_msg_seq_num().get(), 1);
+    assert!(
+        driver
+            .storage_mut()
+            .fetch(nz_seq(1), nz_seq(1))
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn fatal_storage_during_closing_app_drain_preserves_disconnect_cause_and_halts_teardown() {
+    let mut storage = FailingStorage::new();
+    storage.fail_on(StorageOp::Store, 1, FailureTiming::Before);
+    let mut driver = EngineDriver::logged_on_with_storage(SessionSettings::default(), storage);
+
+    driver.stage_app(test_helpers::new_order_single_with_empty_header());
+    driver.stage_app(test_helpers::new_order_single_with_empty_header());
+
+    let out = driver.step_control(ControlMsg::Logout {
+        session_status: None,
+        text: None,
+        disconnect: true,
+    });
+    assert!(out.is_empty());
+    assert_eq!(driver.handler().app_out_count(), 1);
+    assert_eq!(driver.handler().admin_out_count(), 0);
+
+    let end = driver.session_end().unwrap();
+    assert_eq!(
+        end.context,
+        EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect)
+    );
+    assert_matches!(end.termination, Termination::LocalClose);
+
+    // FatalStorage blocks post-loop archiving and further storage access.
+    let calls_after_drain = driver.storage().trace.borrow().calls.len();
+    driver.step_finalize();
+    assert_eq!(
+        driver.storage().trace.borrow().calls.len(),
+        calls_after_drain
     );
 }

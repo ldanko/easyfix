@@ -334,7 +334,7 @@ async fn process_one_resend_emits_pending_gap_and_resend_in_one_step() {
     storage.set_next_sender_msg_seq_num(nz_seq(3)).unwrap();
 
     // seq 3 - admin Heartbeat (gap-filled during resend).
-    engine.send_heartbeat(None);
+    engine.stage_heartbeat();
     assert_eq!(
         engine
             .prepare_next_admin(&mut storage, &mut handler)
@@ -353,7 +353,7 @@ async fn process_one_resend_emits_pending_gap_and_resend_in_one_step() {
     // Drop the Stored entries the commits pushed - they're outside the
     // scope of this test. The resend path operates on storage bytes,
     // not the live output queue.
-    while engine.take_pending().is_some() {}
+    while engine.take_pending().unwrap().is_some() {}
 
     engine.queue_resend(3..=4);
     let (mut writer, reader) = io::duplex(16384);

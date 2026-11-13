@@ -169,7 +169,7 @@ async fn no_history_sends_admin_and_app_but_never_calls_message_storage(
     storage.fail_on(StorageOp::Store, 1, FailureTiming::Before);
     let mut handler = TestHandler::standalone();
     let (mut writer, reader) = io::duplex(65536);
-    engine.send_heartbeat(None);
+    engine.stage_heartbeat();
     drain_and_flush_admin_output(&mut writer, &mut storage, &mut engine, &mut handler)
         .await
         .unwrap();
@@ -236,7 +236,7 @@ async fn app_send_drain_reports_serialization_error_without_disconnecting() {
     assert_eq!(handler.log().app_out().len(), 1);
     assert_eq!(storage.sender.get(), 1);
     assert!(storage.records.is_empty());
-    assert!(!engine.should_disconnect());
+    assert!(engine.session_end().is_none());
     assert!(wire_bytes(writer, reader).await.is_empty());
 }
 

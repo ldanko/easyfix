@@ -1168,7 +1168,7 @@ async fn immediate_disconnect_paths_do_not_drain_staged_app_sends(#[case] mode: 
                 .unwrap()
                 == AdminStep::Prepared
             {
-                assert!(harness.engine.take_pending().is_some());
+                assert!(harness.engine.take_pending().unwrap().is_some());
                 harness.engine.mark_admin_written();
             }
             harness.engine.on_output_written();

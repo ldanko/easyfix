@@ -1,10 +1,10 @@
-use std::{assert_matches, borrow::Cow};
+use std::{assert_matches, borrow::Cow, io};
 
 use easyfix_core::{
     base_messages::{AdminBase, LogoutBase, MsgTypeBase, SessionStatusBase},
     basic_types::{FixStr, FixString},
     fix_str,
-    message::SessionMessage,
+    message::{HeaderAccess, SessionMessage},
 };
 use easyfix_test_messages::Message;
 use rstest::rstest;
@@ -15,12 +15,12 @@ use super::{
     support::{EngineDriver, TimeoutEvent, assert_msg_type},
 };
 use crate::{
-    application::{EndContext, SessionEndReason, Termination, TimeoutKind},
+    application::{EndContext, IoOperation, SessionEndReason, Termination, TimeoutKind},
     initiator::SessionStart,
     io::ControlMsg,
     messages_storage::MessagesStorage,
     settings::SessionSettings,
-    test_helpers::{self, as_admin},
+    test_helpers::{self, as_admin, nz_seq},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -488,5 +488,55 @@ async fn expired_logout_deadline_blocks_late_resend_request_and_ends_session() {
     assert_matches!(
         end.termination,
         Termination::Timeout(TimeoutKind::LogoutResponse)
+    );
+}
+
+#[tokio::test]
+async fn write_failure_during_disconnect_app_drain_downgrades_mode_and_archives_remainder() {
+    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    driver.stage_app(test_helpers::new_order_single_with_empty_header());
+    driver.stage_app(test_helpers::new_order_single_with_empty_header());
+    driver.fail_next_write(io::Error::from(io::ErrorKind::BrokenPipe));
+
+    let out = driver.step_control(ControlMsg::Logout {
+        session_status: None,
+        text: None,
+        disconnect: true,
+    });
+    assert!(out.is_empty());
+    assert_eq!(driver.handler().app_out_count(), 1);
+    assert_eq!(driver.handler().admin_out_count(), 0);
+
+    let end = driver.session_end().unwrap();
+    assert_eq!(
+        end.context,
+        EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect)
+    );
+    assert_matches!(
+        &end.termination,
+        Termination::IoError {
+            operation: IoOperation::Write,
+            error,
+        } if error.kind() == io::ErrorKind::BrokenPipe
+    );
+
+    // Subsequent settle sees FlushAdmin (downgraded from DrainAppThenAdmin): it
+    // flushes only the queued Logout at seq 2 without draining the second
+    // staged app message, which post-loop finalization then archives at seq 3.
+    let after_downgrade = driver.poll_timeouts();
+    assert_eq!(after_downgrade.len(), 1);
+    assert_msg_type(&after_downgrade[0], MsgTypeBase::Logout);
+    assert_eq!(after_downgrade[0].msg_seq_num(), 2);
+    assert_eq!(driver.handler().app_out_count(), 1);
+
+    driver.step_finalize();
+    assert_eq!(driver.handler().app_out_count(), 2);
+    assert_eq!(driver.storage().next_sender_msg_seq_num().get(), 4);
+    assert!(
+        driver
+            .storage_mut()
+            .fetch(nz_seq(3), nz_seq(3))
+            .await
+            .is_ok()
     );
 }

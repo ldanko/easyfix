@@ -659,7 +659,7 @@ pub(crate) fn commit_heartbeat<S: MessagesStorage>(
         }
     }
 
-    engine.send_heartbeat(None);
+    engine.stage_heartbeat();
     let mut capture = CaptureBytes {
         bytes: Vec::new(),
         failed: false,

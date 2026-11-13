@@ -11,7 +11,8 @@ use easyfix_core::{
 use tracing::{error, warn};
 
 use super::{
-    AdminOutputKind, FatalError, PendingLocalReset, PendingOutput, SessionEngine, msg_span,
+    AdminOutputKind, FatalError, LogonState, PendingLocalReset, PendingOutput, SessionEngine,
+    msg_span,
 };
 use crate::{
     application::{SessionEndReason, SessionHandler},
@@ -135,8 +136,11 @@ impl<M: SessionMessage> SessionEngine<M> {
 
     /// Pop the next pending output entry, coalescing immediately following
     /// contiguous [`PendingOutput::Transient`] ranges into a single slice.
-    pub(crate) fn take_pending(&mut self) -> Option<PendingOutput> {
-        let mut entry = self.output.pop_front()?;
+    pub(crate) fn take_pending(&mut self) -> Result<Option<PendingOutput>, FatalError> {
+        self.ensure_healthy()?;
+        let Some(mut entry) = self.output.pop_front() else {
+            return Ok(None);
+        };
         if let PendingOutput::Transient(ref mut range) = entry {
             while let Some(PendingOutput::Transient(next)) = self.output.front() {
                 if range.end == next.start {
@@ -147,7 +151,7 @@ impl<M: SessionMessage> SessionEngine<M> {
                 }
             }
         }
-        Some(entry)
+        Ok(Some(entry))
     }
 
     pub(crate) fn has_admin_output(&self) -> bool {
@@ -176,6 +180,16 @@ impl<M: SessionMessage> SessionEngine<M> {
         }
     }
 
+    /// Whether non-closing admin output must wait for active or pending
+    /// outgoing replay to finish first (FIX Session Layer §4.8.8), while
+    /// preserving the acceptor's opening `Logon<A>` acknowledgement ahead of
+    /// any implicit replay via tag 789 (§4.4.1).
+    fn holds_admin_for_resend(&self) -> bool {
+        self.loop_exit().is_none()
+            && self.state.logon_state != LogonState::LogonAccepted
+            && self.has_resend_work()
+    }
+
     /// Pop the next queued engine admin message, stamp its header, invoke
     /// `on_admin_msg_out`, serialize/store it (unless `manages_admin_output`),
     /// commit the sender sequence number on success, and queue its
@@ -186,6 +200,9 @@ impl<M: SessionMessage> SessionEngine<M> {
         handler: &mut H,
     ) -> Result<AdminStep, FatalError> {
         self.ensure_healthy()?;
+        if self.holds_admin_for_resend() {
+            return Ok(AdminStep::Empty);
+        }
         let Some(msg) = self.admin_output.pop_front() else {
             return Ok(AdminStep::Empty);
         };

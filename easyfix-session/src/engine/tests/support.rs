@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     future::Future,
-    mem,
+    io, mem,
     pin::pin,
     ptr,
     task::{Context, Poll, Waker},
@@ -19,9 +19,13 @@ use easyfix_test_messages::Message;
 
 use crate::{
     application::{
-        InputAction, InputError, SessionEnd, SessionHandler, Termination, ValidationError,
+        InputAction, InputError, IoOperation, SessionEnd, SessionHandler, Termination,
+        ValidationError,
     },
-    engine::{AdminStep, FatalError, InputResult, PendingOutput, ResendStep, SessionEngine},
+    engine::{
+        AdminStep, AppSendMode, FatalError, InputResult, LoopExit, PendingOutput, ResendStep,
+        SessionEngine,
+    },
     initiator::SessionStart,
     io::{ControlMsg, sender::Sender, time::TimerBackend},
     messages_storage::{InMemoryStorage, MessagesStorage},
@@ -253,6 +257,7 @@ pub(super) struct EngineDriver<S = InMemoryStorage> {
     handler: TestHandler,
     staged_app: VecDeque<Box<Message>>,
     opened: bool,
+    next_write_error: Option<io::Error>,
     last_raw_wire: Vec<Vec<u8>>,
 }
 
@@ -296,8 +301,14 @@ impl<S: MessagesStorage> EngineDriver<S> {
             handler: TestHandler::default(),
             staged_app: VecDeque::new(),
             opened: logged_on,
+            next_write_error: None,
             last_raw_wire: Vec::new(),
         }
+    }
+
+    /// Inject a transport write error on the next outbound frame flush.
+    pub(super) fn fail_next_write(&mut self, error: io::Error) {
+        self.next_write_error = Some(error);
     }
 
     /// Start an initiator session by staging and flushing its opening `Logon<A>`.
@@ -314,13 +325,46 @@ impl<S: MessagesStorage> EngineDriver<S> {
         out
     }
 
+    /// Process the acceptor's opening `Logon<A>` and flush its acknowledgement
+    /// without calling `mark_opening_complete` yet.
+    pub(super) fn open_acceptor_pending(&mut self, msg: Box<Message>) -> Vec<Message> {
+        self.last_raw_wire.clear();
+        let mut out = Vec::new();
+        if let Ok(result) =
+            self.engine
+                .on_first_message(Ok(msg), &mut self.storage, &mut self.handler)
+            && self.dispatch_input_result(result).is_ok()
+        {
+            let _ = self.drain_and_flush_admin_output(&mut out);
+        }
+        out
+    }
+
+    /// Complete the acceptor opening (`mark_opening_complete`) and settle any
+    /// remaining work.
+    pub(super) fn complete_opening(&mut self) -> Vec<Message> {
+        self.last_raw_wire.clear();
+        let mut out = Vec::new();
+        if self.engine.loop_exit().is_none() {
+            self.engine.mark_opening_complete();
+            self.opened = true;
+        }
+        self.settle(&mut out);
+        out
+    }
+
     /// Feed one decoded inbound message through the complete input cycle.
     pub(super) fn step_input(&mut self, msg: Box<Message>) -> Vec<Message> {
         self.last_raw_wire.clear();
         let mut out = Vec::new();
-        if let Ok(result) = self
-            .engine
-            .on_input(msg, &mut self.storage, &mut self.handler)
+        let res = if self.opened {
+            self.engine
+                .on_input(msg, &mut self.storage, &mut self.handler)
+        } else {
+            self.engine
+                .on_first_message(Ok(msg), &mut self.storage, &mut self.handler)
+        };
+        if let Ok(result) = res
             && self.dispatch_input_result(result).is_ok()
         {
             self.finish_step(&mut out);
@@ -332,11 +376,15 @@ impl<S: MessagesStorage> EngineDriver<S> {
     pub(super) fn step_deserialize_error(&mut self, error: DeserializeError) -> Vec<Message> {
         self.last_raw_wire.clear();
         let mut out = Vec::new();
-        if self
-            .engine
-            .on_deserialize_error(error, &mut self.storage, &mut self.handler)
-            .is_ok()
-        {
+        let res = if self.opened {
+            self.engine
+                .on_deserialize_error(error, &mut self.storage, &mut self.handler)
+        } else {
+            self.engine
+                .on_first_message(Err(error), &mut self.storage, &mut self.handler)
+                .map(|_| ())
+        };
+        if res.is_ok() {
             self.finish_step(&mut out);
         }
         out
@@ -349,11 +397,7 @@ impl<S: MessagesStorage> EngineDriver<S> {
     pub(super) fn step_send(&mut self, msg: Box<Message>) -> Vec<Message> {
         self.last_raw_wire.clear();
         let mut out = Vec::new();
-        if self.engine.should_leave_loop()
-            || self.engine.has_fatal_error()
-            || !self.engine.accepts_app_sends()
-            || self.engine.has_resend_work()
-        {
+        if self.engine.loop_exit().is_some() || self.engine.app_send_mode() != AppSendMode::Drain {
             return out;
         }
         let _ = self.prepare_and_flush_user_send(msg, &mut out);
@@ -370,7 +414,7 @@ impl<S: MessagesStorage> EngineDriver<S> {
     /// storage when history is enabled and archiving is allowed, then drop the rest.
     pub(super) fn step_finalize(&mut self) {
         self.last_raw_wire.clear();
-        if self.engine.session_settings().persist_messages && self.engine.allows_final_archive() {
+        if self.engine.can_archive_on_end() {
             while let Some(msg) = self.staged_app.pop_front() {
                 if !matches!(
                     self.engine
@@ -466,7 +510,7 @@ impl<S: MessagesStorage> EngineDriver<S> {
     }
 
     pub(super) fn is_awaiting_peer_close(&self) -> bool {
-        self.engine.is_awaiting_peer_close()
+        self.engine.peer_close_wait().is_some()
     }
 
     pub(super) fn next_deadline(&self) -> Option<Instant> {
@@ -488,7 +532,10 @@ impl<S: MessagesStorage> EngineDriver<S> {
             TimeoutEvent::Logon => self.engine.timers.logon_deadline(),
             TimeoutEvent::Logout => self.engine.timers.logout_deadline(),
             TimeoutEvent::PeerClose => self.engine.timers.peer_close_deadline(),
-            TimeoutEvent::InboundRecovery => (!self.engine.should_leave_loop())
+            TimeoutEvent::InboundRecovery => self
+                .engine
+                .loop_exit()
+                .is_none()
                 .then(|| self.engine.timers.inbound_recovery_deadline())
                 .flatten(),
             TimeoutEvent::Input => self.engine.timers.active_input_deadline(),
@@ -501,10 +548,8 @@ impl<S: MessagesStorage> EngineDriver<S> {
 
     fn finish_step(&mut self, out: &mut Vec<Message>) {
         if !self.opened {
-            if !self.engine.has_fatal_error() {
-                self.drain_and_flush_admin_output(out);
-            }
-            if self.engine.should_disconnect() {
+            if self.drain_and_flush_admin_output(out).is_err() || self.engine.loop_exit().is_some()
+            {
                 return;
             }
             self.engine.mark_opening_complete();
@@ -548,39 +593,36 @@ impl<S: MessagesStorage> EngineDriver<S> {
 
     fn settle(&mut self, out: &mut Vec<Message>) {
         loop {
-            if self.engine.has_fatal_error() {
-                break;
-            }
-            if self.engine.should_leave_loop() {
-                if self.engine.drains_app_sends_before_disconnect()
-                    && !self.engine.has_resend_work()
-                {
-                    let count = self.staged_app.len();
-                    for _ in 0..count {
-                        let Some(msg) = self.staged_app.pop_front() else {
-                            break;
-                        };
-                        if !self.prepare_and_flush_user_send(msg, out) {
-                            break;
+            match self.engine.loop_exit() {
+                Some(LoopExit::Abort) => break,
+                Some(LoopExit::Flush { drain_app }) => {
+                    if drain_app {
+                        let count = self.staged_app.len();
+                        for _ in 0..count {
+                            let Some(msg) = self.staged_app.pop_front() else {
+                                break;
+                            };
+                            match self.prepare_and_flush_user_send(msg, out) {
+                                Ok(true) => {}
+                                Ok(false) => break,
+                                Err(()) => return,
+                            }
                         }
                     }
+                    let _ = self.drain_and_flush_admin_output(out);
+                    break;
                 }
-                if !self.engine.has_fatal_error() {
-                    self.drain_and_flush_admin_output(out);
-                }
-                break;
+                None => {}
             }
 
-            let had_output = if self.engine.has_resend_work() {
-                self.flush_output(out)
-            } else {
-                self.drain_and_flush_admin_output(out)
-            };
-            if self.engine.has_fatal_error() {
+            let Ok(had_output) = self.drain_and_flush_admin_output(out) else {
                 break;
-            }
-            if self.engine.should_leave_loop() {
+            };
+            if self.engine.loop_exit().is_some() {
                 continue;
+            }
+            if self.opened {
+                self.engine.mark_opening_complete();
             }
 
             if self.engine.has_resend_work() {
@@ -589,8 +631,7 @@ impl<S: MessagesStorage> EngineDriver<S> {
                     match self.process_one_resend() {
                         Ok(true) => {
                             progressed = true;
-                            self.flush_output(out);
-                            if self.engine.has_fatal_error() {
+                            if self.flush_output(out).is_err() {
                                 return;
                             }
                         }
@@ -619,37 +660,43 @@ impl<S: MessagesStorage> EngineDriver<S> {
                 }
             }
 
+            self.engine.activate_pending_resend();
             match self.engine.maybe_complete_pending_reset(&mut self.storage) {
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(_) => break,
             }
 
-            if self.engine.should_leave_loop() || (self.engine.has_admin_output() && !had_output) {
+            if self.engine.loop_exit().is_some() || (self.engine.has_admin_output() && !had_output)
+            {
                 continue;
             }
             break;
         }
     }
 
-    fn flush_output(&mut self, out: &mut Vec<Message>) -> bool {
-        if self.engine.has_fatal_error() {
-            return false;
-        }
+    fn flush_output(&mut self, out: &mut Vec<Message>) -> Result<bool, ()> {
         let mut wrote = false;
-        while let Some(pending) = self.engine.take_pending() {
+        while let Some(pending) = self.engine.take_pending().map_err(|_| ())? {
             let bytes: Vec<u8> = match pending {
                 PendingOutput::Stored(seq_num) => {
                     match poll_ready(self.storage.fetch(seq_num, seq_num)) {
                         Ok(bytes) => bytes.to_vec(),
                         Err(err) => {
                             let _ = self.engine.fail_storage("fetch for send", &err);
-                            return wrote;
+                            return Err(());
                         }
                     }
                 }
                 PendingOutput::Transient(range) => self.engine.transient_bytes(range).to_vec(),
             };
+            if let Some(error) = self.next_write_error.take() {
+                self.engine.end_transport(Termination::IoError {
+                    operation: IoOperation::Write,
+                    error,
+                });
+                return Err(());
+            }
             let mut rest = bytes.as_slice();
             while !rest.is_empty() {
                 let (next, raw) = raw_message(rest).expect("engine emitted valid FIX frame");
@@ -666,40 +713,42 @@ impl<S: MessagesStorage> EngineDriver<S> {
         if wrote {
             self.engine.on_output_written();
         }
-        wrote
+        Ok(wrote)
     }
 
-    fn drain_and_flush_admin_output(&mut self, out: &mut Vec<Message>) -> bool {
-        let mut wrote = self.flush_output(out);
+    fn drain_and_flush_admin_output(&mut self, out: &mut Vec<Message>) -> Result<bool, ()> {
+        let mut wrote = self.flush_output(out)?;
         loop {
             match self
                 .engine
                 .prepare_next_admin(&mut self.storage, &mut self.handler)
             {
-                Ok(AdminStep::Empty | AdminStep::Stopped) | Err(_) => break,
+                Ok(AdminStep::Empty | AdminStep::Stopped) => break,
+                Err(_) => return Err(()),
                 Ok(AdminStep::SerializeFailed) => {}
                 Ok(AdminStep::Prepared) => {
-                    wrote |= self.flush_output(out);
-                    if self.engine.has_fatal_error() {
-                        return wrote;
-                    }
+                    wrote |= self.flush_output(out)?;
                     self.engine.mark_admin_written();
                 }
             }
         }
-        wrote
+        Ok(wrote)
     }
 
-    fn prepare_and_flush_user_send(&mut self, msg: Box<Message>, out: &mut Vec<Message>) -> bool {
-        if !matches!(
-            self.engine
-                .prepare_user_send(msg, &mut self.storage, &mut self.handler),
-            Ok(true)
-        ) {
-            return false;
+    fn prepare_and_flush_user_send(
+        &mut self,
+        msg: Box<Message>,
+        out: &mut Vec<Message>,
+    ) -> Result<bool, ()> {
+        if !self
+            .engine
+            .prepare_user_send(msg, &mut self.storage, &mut self.handler)
+            .map_err(|_| ())?
+        {
+            return Ok(false);
         }
-        self.flush_output(out);
-        !self.engine.has_fatal_error()
+        self.flush_output(out)?;
+        Ok(true)
     }
 
     fn process_one_resend(&mut self) -> Result<bool, ()> {

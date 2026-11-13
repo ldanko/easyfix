@@ -104,7 +104,7 @@ async fn finalize_reports_the_reason_that_started_the_teardown(
     }
     // The last outgoing message consumes the last sequence number, so the
     // engine forms `SeqNumExhausted` on its own.
-    engine.send_heartbeat(None);
+    engine.stage_heartbeat();
     drain_and_flush_admin_output(&mut writer, &mut storage, &mut engine, &mut handler)
         .await
         .expect("the last message still fits");
@@ -136,8 +136,8 @@ async fn admin_drain_stops_at_the_message_it_cannot_stamp() {
     let (mut writer, reader) = io::duplex(1024);
     let mut handler = TestHandler::standalone();
 
-    engine.send_heartbeat(None);
-    engine.send_heartbeat(None);
+    engine.stage_heartbeat();
+    engine.stage_heartbeat();
 
     let wrote = drain_and_flush_admin_output(&mut writer, &mut storage, &mut engine, &mut handler)
         .await
@@ -163,8 +163,8 @@ async fn admin_drain_sends_the_last_usable_message_then_stops() {
     let (mut writer, reader) = io::duplex(4096);
     let mut handler = TestHandler::standalone();
 
-    engine.send_heartbeat(None);
-    engine.send_heartbeat(None);
+    engine.stage_heartbeat();
+    engine.stage_heartbeat();
 
     let wrote = drain_and_flush_admin_output(&mut writer, &mut storage, &mut engine, &mut handler)
         .await
@@ -172,7 +172,6 @@ async fn admin_drain_sends_the_last_usable_message_then_stops() {
 
     assert!(wrote);
     assert_eq!(handler.log().admin_out(), [MsgTypeBase::Heartbeat]);
-    assert!(engine.should_disconnect());
     assert_eq!(
         engine.session_end().map(SessionEndSnapshot::from),
         Some(SessionEndSnapshot {
@@ -226,7 +225,6 @@ async fn app_send_drain_stops_at_the_message_it_cannot_stamp() {
         1,
         "only the message that could be stamped MAX - 1"
     );
-    assert!(engine.should_disconnect());
     assert_eq!(
         engine.session_end().map(SessionEndSnapshot::from),
         Some(SessionEndSnapshot {

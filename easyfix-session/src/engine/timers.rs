@@ -366,8 +366,7 @@ impl SessionTimers {
         self.logout
     }
 
-    #[cfg(test)]
-    pub(in crate::engine) fn peer_close_deadline(&self) -> Option<Instant> {
+    pub(super) fn peer_close_deadline(&self) -> Option<Instant> {
         self.peer_close
     }
 

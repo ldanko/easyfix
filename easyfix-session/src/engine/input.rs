@@ -80,6 +80,28 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.begin_disconnect(SessionEndReason::MessageTooLarge);
     }
 
+    /// Process the acceptor's already-received opening frame or its decode
+    /// error before entering the session loop, without expiring the handshake
+    /// timeout against it.
+    pub(crate) fn on_first_message<S: MessagesStorage, H: SessionHandler<M>>(
+        &mut self,
+        first: Result<Box<M>, DeserializeError>,
+        storage: &mut S,
+        handler: &mut H,
+    ) -> Result<InputResult<M>, FatalError> {
+        self.ensure_healthy()?;
+        match first {
+            Ok(msg) => {
+                self.timers.on_input_received();
+                self.dispatch_decoded_input(msg, storage, handler)
+            }
+            Err(error) => {
+                self.dispatch_deserialize_error(error, storage, handler)?;
+                Ok(InputResult::Handled)
+            }
+        }
+    }
+
     /// Process an incoming deserialized message from the wire.
     ///
     /// Runs Stages 2-7 of the inbound validation funnel after expiring
@@ -144,7 +166,7 @@ impl<M: SessionMessage> SessionEngine<M> {
             }
             Err(result) => {
                 self.apply_validation_outcome(msg, seq_num, result, storage);
-                self.finish_input_step(storage);
+                self.finish_input_step(storage)?;
                 InputResult::Handled
             }
         })
@@ -324,8 +346,7 @@ impl<M: SessionMessage> SessionEngine<M> {
                 Ok(())
             },
         )?;
-        self.finish_input_step(storage);
-        Ok(())
+        self.finish_input_step(storage)
     }
 
     /// Feed back the application's response to an inbound app message.
@@ -352,8 +373,7 @@ impl<M: SessionMessage> SessionEngine<M> {
             storage,
             |this, storage| this.advance_target(storage),
         )?;
-        self.finish_input_step(storage);
-        Ok(())
+        self.finish_input_step(storage)
     }
 
     /// Branch on the application's [`InputAction`] response.
@@ -437,6 +457,15 @@ impl<M: SessionMessage> SessionEngine<M> {
         if self.expire_terminating_timeouts() {
             return Ok(());
         }
+        self.dispatch_deserialize_error(error, storage, handler)
+    }
+
+    fn dispatch_deserialize_error<S: MessagesStorage, H: SessionHandler<M>>(
+        &mut self,
+        error: DeserializeError,
+        storage: &mut S,
+        handler: &mut H,
+    ) -> Result<(), FatalError> {
         // Stage 1 (Framing / Envelope): a garbled message must be disregarded
         // (FIX Session Layer §4.5.2) and must NOT reset inbound keep-alive
         // detection (§4.5.1). Well-framed messages (Reject / Logout) reset it.
@@ -496,8 +525,7 @@ impl<M: SessionMessage> SessionEngine<M> {
                         }
                         HandlerResult::Disconnect(reason) => self.begin_disconnect(reason),
                     }
-                    self.finish_input_step(storage);
-                    return Ok(());
+                    return self.finish_input_step(storage);
                 }
 
                 // Stage 6: Body-level Reject, sequence consumption, and
@@ -546,7 +574,6 @@ impl<M: SessionMessage> SessionEngine<M> {
 
         // Stage 7: Deserialization error callback and dispatch tail.
         handler.on_input_error(InputError::Deserialize(&error));
-        self.finish_input_step(storage);
-        Ok(())
+        self.finish_input_step(storage)
     }
 }

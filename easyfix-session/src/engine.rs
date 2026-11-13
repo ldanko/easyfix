@@ -41,9 +41,10 @@ mod validation;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use logon::supports_seq_num_reset;
+use logon::supports_seq_num_reset;
 pub(crate) use output::AdminStep;
-pub(crate) use recovery::{ResendStep, validate_gap_fill_fits};
+pub(crate) use recovery::ResendStep;
+use recovery::validate_gap_fill_fits;
 use timers::SessionTimers;
 use transient_arena::TransientArena;
 
@@ -87,6 +88,18 @@ pub(crate) fn preflight_session<M: SessionMessage>(
         max_message_size,
         supports_seq_num_reset,
     })
+}
+
+/// How the IO loop should conclude when the engine is ready to leave the main
+/// select loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoopExit {
+    /// Unrecoverable storage or replay failure: leave immediately without
+    /// touching storage or writing further output.
+    Abort,
+    /// Flush farewell output (draining staged application sends first when
+    /// `drain_app` is `true`) and leave the loop.
+    Flush { drain_app: bool },
 }
 
 /// How the IO loop should poll staged application sends in the event select.
@@ -187,8 +200,8 @@ pub(crate) struct FatalError;
 
 /// Logon-protocol lifecycle state.
 ///
-/// Termination is tracked separately via `SessionState::disconnect` - that
-/// signal is orthogonal to the protocol state and can fire from any variant.
+/// Session closing and transport teardown are tracked separately via
+/// [`SessionState::closing`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LogonState {
     /// Pre-logon. Acceptor: waiting for inbound Logon. Initiator:
@@ -196,7 +209,10 @@ enum LogonState {
     Idle,
     /// Initiator only: Logon sent, awaiting peer's response.
     LogonSent,
-    /// Both directions logged on. Normal traffic flows.
+    /// Acceptor: peer's initial Logon accepted and our Logon acknowledgement
+    /// staged, awaiting transport flush before readiness.
+    LogonAccepted,
+    /// Both directions logged on and opening output flushed. Normal traffic flows.
     Established,
     /// Our reset Logon is outstanding; only its ACK or a refusal is accepted
     /// while the reset remains unconfirmed. Uses the separate Logon-response
@@ -244,14 +260,36 @@ pub(super) enum ResetPhase {
     Sent,
 }
 
+/// Mutually exclusive teardown posture once a session has decided to close.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClosingMode {
+    /// Drain already-staged application sends ahead of the freshly staged
+    /// farewell `Logout<5>`, then flush admin output.
+    DrainAppThenAdmin,
+    /// Flush farewell pending and admin output only; post-loop archiving into
+    /// storage remains allowed.
+    FlushAdmin,
+    /// An outgoing `Logon<A>` failed serialization without consuming its
+    /// sequence number: forbid application sends, drain, and post-loop
+    /// archiving under the aborted number.
+    LogonAborted,
+    /// Unrecoverable storage or replay failure: halt all further output,
+    /// storage access, and post-loop archiving.
+    FatalStorage,
+}
+
+/// Latched closing state combining the first-writer [`SessionEnd`] report with
+/// the active [`ClosingMode`].
+struct ClosingState {
+    end: SessionEnd,
+    mode: ClosingMode,
+}
+
 /// Internal session state.
 struct SessionState<M> {
     /// Logon-protocol lifecycle position. See [`LogonState`] for the
     /// per-variant semantics.
     logon_state: LogonState,
-    /// The opening output was delivered. An acceptor enters Established
-    /// before flushing its acknowledgement, which can still fail as Logon.
-    opening_complete: bool,
     /// A locally initiated reset has not yet been confirmed by the peer.
     /// Cleared only by validation of a fresh, correctly formed reset ACK.
     local_reset_unconfirmed: bool,
@@ -261,22 +299,9 @@ struct SessionState<M> {
     reset_probe_count: u64,
     /// Kind of the admin message currently being prepared/flushed.
     in_flight_admin: AdminOutputKind,
-    /// `Some` once the session has decided to end the connection, carrying
-    /// why. Read by the IO loop via [`SessionEngine::should_disconnect`];
-    /// the TCP socket isn't actually closed until the loop breaks and the
-    /// writer is dropped. First writer wins - see
-    /// [`SessionEngine::begin_disconnect`].
-    disconnect: Option<SessionEnd>,
-    // An earlier cause may already be recorded. This latch independently
-    // forbids further storage work and output.
-    fatal_error: bool,
-    // A Logon failed to serialize without consuming its sequence number; do not
-    // send or archive app messages under the aborted sequence number.
-    logon_serialize_failed: bool,
-    // Set when an established session ends via a freshly staged application
-    // Logout (`disconnect: true`), allowing already-staged app sends to go out
-    // ahead of that farewell Logout.
-    drain_app_before_logout: bool,
+    /// `Some` once the session has decided to close, carrying the first-writer
+    /// [`SessionEnd`] report and teardown [`ClosingMode`].
+    closing: Option<ClosingState>,
     /// TestReqIDs of outstanding grace period TestRequests.
     grace_period_test_req_ids: HashSet<FixString>,
     /// Value of tag 789 (NextExpectedMsgSeqNum) from the last Logon we sent.
@@ -311,15 +336,11 @@ impl<M> SessionState<M> {
     fn new() -> Self {
         SessionState {
             logon_state: LogonState::Idle,
-            opening_complete: false,
             local_reset_unconfirmed: false,
             pending_local_reset: None,
             reset_probe_count: 0,
             in_flight_admin: AdminOutputKind::Other,
-            disconnect: None,
-            fatal_error: false,
-            logon_serialize_failed: false,
-            drain_app_before_logout: false,
+            closing: None,
             grace_period_test_req_ids: HashSet::new(),
             next_expected_msg_seq_num: None,
             heartbeat_interval: None,
@@ -408,8 +429,19 @@ impl<M: SessionMessage> SessionEngine<M> {
     pub(super) fn is_logged_on(&self) -> bool {
         matches!(
             self.state.logon_state,
-            LogonState::Established | LogonState::ResetSent | LogonState::LogoutSent
+            LogonState::LogonAccepted
+                | LogonState::Established
+                | LogonState::ResetSent
+                | LogonState::LogoutSent
         )
+    }
+
+    fn closing_mode(&self) -> Option<ClosingMode> {
+        self.state.closing.as_ref().map(|closing| closing.mode)
+    }
+
+    fn is_fatal(&self) -> bool {
+        self.closing_mode() == Some(ClosingMode::FatalStorage)
     }
 
     /// Gate normal application sends. Application traffic is only legal while
@@ -419,9 +451,11 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// failure. With `manages_admin_output`, `Sender` remains open in
     /// `LogoutSent` so the application can re-submit its intercepted
     /// `Logout<5>`.
-    pub(super) fn accepts_app_sends(&self) -> bool {
-        !self.state.logon_serialize_failed
-            && self.state.pending_local_reset.is_none()
+    fn accepts_app_sends(&self) -> bool {
+        !matches!(
+            self.closing_mode(),
+            Some(ClosingMode::LogonAborted | ClosingMode::FatalStorage)
+        ) && self.state.pending_local_reset.is_none()
             && match self.state.logon_state {
                 LogonState::Established => true,
                 LogonState::LogoutSent => self.session_settings.manages_admin_output,
@@ -447,24 +481,38 @@ impl<M: SessionMessage> SessionEngine<M> {
         }
     }
 
-    /// Whether the terminating iteration may drain already-staged application
-    /// messages ahead of a freshly staged farewell `Logout<5>`.
-    ///
-    /// True only when an established session closes through an application
-    /// disconnecting Logout whose `Logout<5>` has not yet been written, and no
-    /// fatal or transport error has occurred.
-    pub(crate) fn drains_app_sends_before_disconnect(&self) -> bool {
-        self.state.drain_app_before_logout
-            && matches!(self.state.logon_state, LogonState::Established)
-            && self.state.pending_local_reset.is_none()
-            && !self.state.logon_serialize_failed
-            && !self.has_fatal_error()
+    /// How the IO loop should conclude if the engine is ready to leave the main
+    /// select loop, or `None` while normal loop execution continues.
+    pub(crate) fn loop_exit(&self) -> Option<LoopExit> {
+        match self.closing_mode() {
+            Some(ClosingMode::FatalStorage) => Some(LoopExit::Abort),
+            Some(mode) => Some(LoopExit::Flush {
+                drain_app: mode == ClosingMode::DrainAppThenAdmin && !self.has_resend_work(),
+            }),
+            None if self.state.logon_state == LogonState::LogoutAcknowledged => {
+                Some(LoopExit::Flush { drain_app: false })
+            }
+            None => None,
+        }
     }
 
-    /// Whether finalization may archive unsent application messages into
-    /// storage for later replay.
-    pub(crate) fn allows_final_archive(&self) -> bool {
-        !self.has_fatal_error() && !self.state.logon_serialize_failed
+    /// When the peer's `Logout<5>` has been acknowledged without a local
+    /// closing decision, returns `Some(deadline)` for waiting on the peer's
+    /// transport close (FIX Session Layer §4.6, Figure 9; Test Cases Scenario
+    /// 13(b)).
+    pub(crate) fn peer_close_wait(&self) -> Option<Option<Instant>> {
+        (self.state.closing.is_none() && self.state.logon_state == LogonState::LogoutAcknowledged)
+            .then(|| self.timers.peer_close_deadline())
+    }
+
+    /// Whether post-loop finalization may archive unsent application messages
+    /// into storage for later replay.
+    pub(crate) fn can_archive_on_end(&self) -> bool {
+        self.session_settings.persist_messages
+            && !matches!(
+                self.closing_mode(),
+                Some(ClosingMode::LogonAborted | ClosingMode::FatalStorage)
+            )
     }
 
     /// Handle a serialization failure of the most recently prepared admin
@@ -474,9 +522,13 @@ impl<M: SessionMessage> SessionEngine<M> {
     pub(super) fn on_admin_serialize_error(&mut self, error: SerializeError) -> bool {
         match mem::take(&mut self.state.in_flight_admin) {
             AdminOutputKind::Logon => {
-                self.state.logon_serialize_failed = true;
                 self.admin_output.clear();
                 self.end_transport(Termination::SerializeError(error));
+                if let Some(closing) = &mut self.state.closing
+                    && closing.mode != ClosingMode::FatalStorage
+                {
+                    closing.mode = ClosingMode::LogonAborted;
+                }
                 true
             }
             AdminOutputKind::Logout => {
@@ -519,7 +571,6 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// barrier is already pending.
     pub(crate) fn request_running_session_reset(&mut self) {
         if self.state.logon_state != LogonState::Established
-            || !self.state.opening_complete
             || self.should_disconnect()
             || self.state.pending_local_reset.is_some()
         {
@@ -540,16 +591,8 @@ impl<M: SessionMessage> SessionEngine<M> {
     }
 
     /// Whether the session has recorded an ending decision or transport loss.
-    pub(crate) fn should_disconnect(&self) -> bool {
-        self.state.disconnect.is_some()
-    }
-
-    /// Whether the IO loop should stop dispatching: the connection is ending
-    /// ([`Self::should_disconnect`]), or the peer's Logout has been
-    /// acknowledged and only its close remains
-    /// ([`Self::is_awaiting_peer_close`]).
-    pub(crate) fn should_leave_loop(&self) -> bool {
-        self.should_disconnect() || self.is_awaiting_peer_close()
+    pub(super) fn should_disconnect(&self) -> bool {
+        self.state.closing.is_some()
     }
 
     /// Earliest armed protocol or keep-alive deadline, or `None` when no
@@ -604,16 +647,16 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// are rearmed from `now` so [`Self::next_deadline`] is `None` or strictly
     /// after `now` on return.
     pub(crate) fn poll_timeouts(&mut self) {
-        if self.has_fatal_error() {
+        if self.is_fatal() {
             return;
         }
         let now = self.timers.now();
-        if self.expire_terminating_timeouts_at(now, true) {
+        if self.expire_terminating_timeouts_at(now) {
             return;
         }
         if self.timers.take_expired_input_or_grace(now) {
             self.on_input_timeout_at(now);
-            if self.should_leave_loop() {
+            if self.loop_exit().is_some() {
                 return;
             }
         }
@@ -626,22 +669,20 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// inbound, queued-drain, or resend work. Returns `true` if the session
     /// must leave the main loop.
     pub(super) fn expire_terminating_timeouts(&mut self) -> bool {
-        let now = self.timers.now();
-        let include_logon = self.state.opening_complete;
-        self.expire_terminating_timeouts_at(now, include_logon)
+        self.expire_terminating_timeouts_at(self.timers.now())
     }
 
-    fn expire_terminating_timeouts_at(&mut self, now: Instant, include_logon: bool) -> bool {
+    fn expire_terminating_timeouts_at(&mut self, now: Instant) -> bool {
         if self.should_disconnect() {
             return true;
         }
-        if self.is_awaiting_peer_close() {
+        if self.state.logon_state == LogonState::LogoutAcknowledged {
             if self.timers.take_expired_peer_close(now) {
                 self.on_peer_close_timeout();
             }
             return true;
         }
-        if include_logon && self.timers.take_expired_logon(now) {
+        if self.timers.take_expired_logon(now) {
             warn!("no Logon response from peer, disconnecting");
             self.on_logon_timeout();
             return true;
@@ -652,11 +693,11 @@ impl<M: SessionMessage> SessionEngine<M> {
         }
         if self.timers.take_expired_reset(now) {
             self.on_reset_timeout();
-            return self.should_leave_loop();
+            return self.loop_exit().is_some();
         }
         if self.timers.take_expired_inbound_recovery(now) {
             self.on_inbound_recovery_timeout();
-            return self.should_leave_loop();
+            return self.loop_exit().is_some();
         }
         false
     }
@@ -664,14 +705,15 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// The recorded session ending, if one has been decided.
     #[cfg(test)]
     pub(crate) fn session_end(&self) -> Option<&SessionEnd> {
-        self.state.disconnect.as_ref()
+        self.state.closing.as_ref().map(|closing| &closing.end)
     }
 
     fn end_context(&self) -> EndContext {
         match self.state.logon_state {
-            LogonState::Idle | LogonState::LogonSent => EndContext::Logon,
-            LogonState::Established if self.state.opening_complete => EndContext::Established,
-            LogonState::Established => EndContext::Logon,
+            LogonState::Idle | LogonState::LogonSent | LogonState::LogonAccepted => {
+                EndContext::Logon
+            }
+            LogonState::Established => EndContext::Established,
             LogonState::ResetSent => EndContext::Reset,
             LogonState::LogoutSent => EndContext::LocalLogout,
             LogonState::LogoutAcknowledged => EndContext::RemoteLogout,
@@ -698,13 +740,16 @@ impl<M: SessionMessage> SessionEngine<M> {
         }
     }
 
-    fn record_end(&mut self, context: EndContext, termination: Termination) {
-        if self.state.disconnect.is_none() {
+    fn record_end(&mut self, context: EndContext, termination: Termination, mode: ClosingMode) {
+        if self.state.closing.is_none() {
             self.cancel_pending_local_reset();
-            self.state.disconnect = Some(SessionEnd {
-                context,
-                termination,
-                reset_unconfirmed: self.state.local_reset_unconfirmed,
+            self.state.closing = Some(ClosingState {
+                end: SessionEnd {
+                    context,
+                    termination,
+                    reset_unconfirmed: self.state.local_reset_unconfirmed,
+                },
+                mode,
             });
         }
     }
@@ -712,16 +757,22 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// Decide to close locally. The first decision remains the context even
     /// if flushing its farewell message later fails.
     pub(super) fn begin_disconnect(&mut self, reason: SessionEndReason) {
-        self.record_end(EndContext::Closing(reason), Termination::LocalClose);
+        self.record_end(
+            EndContext::Closing(reason),
+            Termination::LocalClose,
+            ClosingMode::FlushAdmin,
+        );
     }
 
     /// Record a transport outcome without replacing an earlier session cause.
     pub(crate) fn end_transport(&mut self, termination: Termination) {
-        self.state.drain_app_before_logout = false;
-        if let Some(end) = &mut self.state.disconnect {
-            end.termination = termination;
+        if let Some(closing) = &mut self.state.closing {
+            closing.end.termination = termination;
+            if closing.mode == ClosingMode::DrainAppThenAdmin {
+                closing.mode = ClosingMode::FlushAdmin;
+            }
         } else {
-            self.record_end(self.end_context(), termination);
+            self.record_end(self.end_context(), termination, ClosingMode::FlushAdmin);
         }
     }
 
@@ -733,21 +784,42 @@ impl<M: SessionMessage> SessionEngine<M> {
             TimeoutKind::PeerClose => EndContext::RemoteLogout,
             _ => EndContext::Closing(SessionEndReason::Timeout(kind)),
         };
-        self.record_end(context, Termination::Timeout(kind));
+        self.record_end(context, Termination::Timeout(kind), ClosingMode::FlushAdmin);
     }
 
     /// Consume the report after releasing the transport and finishing sends.
     pub(crate) fn take_session_end(&mut self) -> SessionEnd {
-        self.state.disconnect.take().unwrap_or_else(|| SessionEnd {
-            context: self.end_context(),
-            termination: Termination::LocalClose,
-            reset_unconfirmed: self.state.local_reset_unconfirmed,
-        })
+        match self.state.closing.take() {
+            Some(closing) => {
+                if matches!(
+                    closing.mode,
+                    ClosingMode::LogonAborted | ClosingMode::FatalStorage
+                ) {
+                    self.state.closing = Some(ClosingState {
+                        end: SessionEnd {
+                            context: self.end_context(),
+                            termination: Termination::LocalClose,
+                            reset_unconfirmed: self.state.local_reset_unconfirmed,
+                        },
+                        mode: closing.mode,
+                    });
+                }
+                closing.end
+            }
+            None => SessionEnd {
+                context: self.end_context(),
+                termination: Termination::LocalClose,
+                reset_unconfirmed: self.state.local_reset_unconfirmed,
+            },
+        }
     }
 
-    /// Mark the initial output as delivered before announcing readiness.
+    /// Complete the acceptor's opening transition once its initial `Logon<A>`
+    /// acknowledgement has been flushed.
     pub(crate) fn mark_opening_complete(&mut self) {
-        self.state.opening_complete = true;
+        if self.state.logon_state == LogonState::LogonAccepted {
+            self.state.logon_state = LogonState::Established;
+        }
     }
 
     /// Set the engine into a logged-on state. Used by test helpers to
@@ -755,7 +827,6 @@ impl<M: SessionMessage> SessionEngine<M> {
     #[cfg(test)]
     pub(crate) fn set_logged_on(&mut self) {
         self.state.logon_state = LogonState::Established;
-        self.mark_opening_complete();
         let interval = self.heartbeat_interval();
         self.timers.enter_established(interval);
     }
@@ -766,14 +837,10 @@ impl<M: SessionMessage> SessionEngine<M> {
         &mut self.session_settings
     }
 
-    pub(crate) fn has_fatal_error(&self) -> bool {
-        self.state.fatal_error
-    }
-
     // Check at fallible engine entry points. Internal helpers propagate fatal
     // errors immediately, so nested checks cannot observe a new failure.
     fn ensure_healthy(&self) -> Result<(), FatalError> {
-        if self.has_fatal_error() {
+        if self.is_fatal() {
             Err(FatalError)
         } else {
             Ok(())
@@ -786,8 +853,15 @@ impl<M: SessionMessage> SessionEngine<M> {
         error: &impl Display,
     ) -> FatalError {
         error!(operation, %error, "Fatal storage or replay failure");
-        self.state.fatal_error = true;
-        self.begin_disconnect(SessionEndReason::StorageError);
+        if let Some(closing) = &mut self.state.closing {
+            closing.mode = ClosingMode::FatalStorage;
+        } else {
+            self.record_end(
+                EndContext::Closing(SessionEndReason::StorageError),
+                Termination::LocalClose,
+                ClosingMode::FatalStorage,
+            );
+        }
         FatalError
     }
 
@@ -853,23 +927,29 @@ impl<M: SessionMessage> SessionEngine<M> {
     }
 
     /// Stage a farewell Logout and disconnect immediately. When called from
-    /// `Established` (with no pending reset barrier) before any Logout has
-    /// been staged, allow the terminating iteration to flush application
+    /// `Established` (with no pending reset barrier) before any Logout or
+    /// closing decision, allow the terminating iteration to flush application
     /// messages already staged ahead of that Logout.
     pub(super) fn disconnect_with_logout(
         &mut self,
         session_status: Option<SessionStatusField>,
         text: Option<Cow<'static, FixStr>>,
     ) {
-        let was_established = !self.state.logon_serialize_failed
+        let can_drain_app = self.state.closing.is_none()
             && self.state.logon_state == LogonState::Established
             && self.state.pending_local_reset.is_none();
         self.cancel_pending_local_reset();
         let staged_logout = self.push_logout(session_status, text);
-        if was_established && staged_logout {
-            self.state.drain_app_before_logout = true;
-        }
-        self.begin_disconnect(SessionEndReason::ApplicationForcedDisconnect);
+        let mode = if can_drain_app && staged_logout {
+            ClosingMode::DrainAppThenAdmin
+        } else {
+            ClosingMode::FlushAdmin
+        };
+        self.record_end(
+            EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
+            Termination::LocalClose,
+            mode,
+        );
     }
 
     pub(crate) fn on_control_logout(
@@ -900,15 +980,17 @@ impl<M: SessionMessage> SessionEngine<M> {
     }
 
     /// Complete an inbound processing step once its protocol reaction and any
-    /// application callback have finished. Skipped on fatal storage or replay
-    /// errors.
-    pub(super) fn finish_input_step<S: MessagesStorage>(&mut self, storage: &S) {
-        if self.has_fatal_error() {
-            return;
-        }
+    /// application callback have finished.
+    pub(super) fn finish_input_step<S: MessagesStorage>(
+        &mut self,
+        storage: &mut S,
+    ) -> Result<(), FatalError> {
+        self.ensure_healthy()?;
         self.end_session_if_reset_ack_number_consumed(storage);
         self.end_session_if_target_numbering_exhausted(storage);
         self.request_next_queued_gap(storage);
+        let _ = self.maybe_complete_pending_reset(storage)?;
+        Ok(())
     }
 
     /// End the session when the incoming counter reaches `SeqNum::MAX`.

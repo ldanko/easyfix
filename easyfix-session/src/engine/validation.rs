@@ -291,11 +291,11 @@ impl<M: SessionMessage> SessionEngine<M> {
             LogonState::LogonSent | LogonState::ResetSent => {
                 matches!(admin_type, Some(MsgTypeBase::Logon | MsgTypeBase::Logout))
             }
-            // Established: anything except a spurious second Logon without
-            // ResetSeqNumFlag=Y. A crossing reset Logon(141=Y) while a local
-            // reset barrier is pending is refused by `check_peer_reset` with
-            // Logout.
-            LogonState::Established => {
+            // Established (including pre-ready LogonAccepted): anything except
+            // a spurious second Logon without ResetSeqNumFlag=Y. A crossing
+            // reset Logon(141=Y) while a local reset barrier is pending is
+            // refused by `check_peer_reset` with Logout.
+            LogonState::LogonAccepted | LogonState::Established => {
                 admin_type != Some(MsgTypeBase::Logon) || env.reset_seq_num_flag
             }
             // Logout in flight: keep accepting messages already on the wire

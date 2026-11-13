@@ -40,8 +40,8 @@ async fn drain_and_flush_admin_preserves_batch_without_history() {
 
     // Two admin messages queued before any flush. Two heartbeats are a
     // minimal stand-in for the acceptor Logon-ack + ResendRequest pair.
-    engine.send_heartbeat(None);
-    engine.send_heartbeat(None);
+    engine.stage_heartbeat();
+    engine.stage_heartbeat();
 
     let (mut writer, reader) = io::duplex(16384);
     let written =
@@ -149,7 +149,7 @@ async fn failed_logout_serialization_ends_without_waiting_for_an_impossible_ack(
             .expect("serialization failure is reported to the application")
     );
     assert_eq!(handler.log().output_errors(), 1);
-    assert!(engine.should_disconnect());
+    assert!(engine.session_end().is_some());
     assert!(engine.next_deadline().is_none());
     assert!(wire_bytes(writer, reader).await.is_empty());
 }
@@ -258,7 +258,7 @@ async fn logout_serialize_error_drops_remaining_admin_output() {
     engine.on_control_logout(None, None, false);
     // Simulate a second admin message queued behind Logout (e.g. a ResendRequest
     // from request_next_queued_gap).
-    engine.send_heartbeat(None);
+    engine.stage_heartbeat();
 
     let mut handler = TestHandler::standalone();
     handler.on_admin_msg_out(|msg| {
@@ -275,7 +275,7 @@ async fn logout_serialize_error_drops_remaining_admin_output() {
     assert_eq!(handler.log().output_errors(), 1);
     assert!(!engine.has_admin_output());
     assert_eq!(storage.next_sender_msg_seq_num().get(), 1);
-    assert!(engine.allows_final_archive());
+    assert!(engine.can_archive_on_end());
     assert_eq!(
         engine.session_end().map(SessionEndSnapshot::from),
         Some(SessionEndSnapshot {
