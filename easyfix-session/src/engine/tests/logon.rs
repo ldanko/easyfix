@@ -711,6 +711,7 @@ fn on_logon_acceptor_zero_heart_bt_int_disables_heartbeats() {
     let out = driver.step_input(msg);
     assert!(driver.session_end().is_none());
     assert!(driver.heartbeat_interval().is_none());
+    assert!(driver.next_deadline().is_none());
 
     assert_eq!(out.len(), 1);
     let AdminBase::Logon(logon) = as_admin(&out[0]) else {
@@ -965,7 +966,7 @@ async fn refused_logons_can_preserve_incoming_sequence_and_history(
                 SessionEndReason::ApplicationForcedDisconnect
             ))
         );
-        assert!(driver.deadline(TimeoutEvent::Logout).is_none());
+        assert!(driver.next_deadline().is_none());
         if send_logout {
             assert_eq!(out.len(), 1);
             assert_msg_type(&out[0], MsgTypeBase::Logout);
@@ -1184,7 +1185,7 @@ fn opening_logon_refusal_closes_immediately_and_holds_staged_app(
         EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect)
     );
     assert!(!end.reset_unconfirmed);
-    assert!(driver.deadline(TimeoutEvent::Logout).is_none());
+    assert!(driver.next_deadline().is_none());
     assert_eq!(driver.handler().app_out_count(), 0);
     assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
 
@@ -1601,24 +1602,30 @@ fn on_logon_tag_789_zero_logs_out_and_disconnects() {
 /// anchored on session start rather than extending it.
 #[test]
 fn logon_deadline_covers_every_incomplete_handshake() {
-    let mut driver = EngineDriver::new(SessionSettings::default());
-    let idle_deadline = driver
-        .deadline(TimeoutEvent::Logon)
-        .expect("armed while Idle");
+    let mut driver = EngineDriver::new(SessionSettings {
+        heartbeat_interval: None,
+        ..Default::default()
+    });
+    let idle_deadline = driver.next_deadline().expect("armed while Idle");
 
     let _ = driver.open_initiator(SessionStart::Resume);
     assert_eq!(
-        driver.deadline(TimeoutEvent::Logon),
+        driver.next_deadline(),
         Some(idle_deadline),
         "the budget is anchored on the session start, so sending the Logon does not extend it"
     );
 
-    let _ = driver.step_input(test_helpers::logon(
+    let out = driver.step_input(test_helpers::logon_with_options(
         1,
         fix_str!("TARGET"),
         fix_str!("SENDER"),
+        0,
+        None,
+        None,
     ));
-    assert!(driver.deadline(TimeoutEvent::Logon).is_none());
+    assert!(out.is_empty());
+    assert!(driver.session_end().is_none());
+    assert!(driver.next_deadline().is_none());
 }
 
 /// A budget the clock cannot add to its anchor means "no limit", so the
@@ -1630,7 +1637,7 @@ fn logon_deadline_is_unarmed_when_the_budget_overflows_the_clock() {
         auto_disconnect_after_no_logon_response: Duration::MAX,
         ..Default::default()
     });
-    assert!(driver.deadline(TimeoutEvent::Logon).is_none());
+    assert!(driver.next_deadline().is_none());
 }
 
 #[test]
@@ -1650,12 +1657,14 @@ fn on_logon_timeout_sets_disconnect_no_messages() {
 async fn acceptor_opening_logon_adopts_negotiated_heartbeat_deadlines() {
     let mut driver = EngineDriver::new(SessionSettings {
         heartbeat_interval: NonZeroU16::new(60),
-        auto_disconnect_after_no_logon_response: Duration::from_secs(20),
+        auto_disconnect_after_no_logon_response: Duration::from_secs(120),
         ..Default::default()
     });
-    assert!(driver.deadline(TimeoutEvent::Logon).is_some());
-    assert!(driver.deadline(TimeoutEvent::Input).is_none());
-    assert!(driver.deadline(TimeoutEvent::Output).is_none());
+    // Only the 120s handshake deadline is armed while Idle (not the 60s/72s keep-alive).
+    assert_eq!(
+        driver.next_deadline(),
+        Some(driver.now() + Duration::from_secs(120))
+    );
 
     time::advance(Duration::from_secs(2)).await;
 
@@ -1675,7 +1684,10 @@ async fn acceptor_opening_logon_adopts_negotiated_heartbeat_deadlines() {
         AdminBase::Logon(lg) if lg.heart_bt_int == 5
     );
     assert_eq!(driver.heartbeat_interval(), Some(Duration::from_secs(5)));
-    assert!(driver.deadline(TimeoutEvent::Logon).is_none());
+    assert_eq!(
+        driver.next_deadline(),
+        Some(driver.now() + Duration::from_secs(5))
+    );
 
     time::advance(Duration::from_secs(5)).await;
     let out = driver.poll_timeouts();

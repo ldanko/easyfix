@@ -477,7 +477,7 @@ fn peer_refusing_logout_during_reset_sent_bypasses_seq_checks_and_leaves_unconfi
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].msg_seq_num(), 2);
     assert_msg_type(&out[0], MsgTypeBase::Logout);
-    assert!(driver.deadline(TimeoutEvent::PeerClose).is_some());
+    assert_matches!(driver.peer_close_wait(), Some(Some(_)));
 
     // Transport close reports RemoteLogout with reset_unconfirmed = true.
     driver.step_transport_error(Termination::PeerClose);

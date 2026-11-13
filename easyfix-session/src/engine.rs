@@ -496,7 +496,7 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// 13(b)).
     pub(crate) fn peer_close_wait(&self) -> Option<Option<Instant>> {
         (self.state.closing.is_none() && self.state.logon_state == LogonState::LogoutAcknowledged)
-            .then(|| self.timers.peer_close_deadline())
+            .then(|| self.timers.protocol_deadline())
     }
 
     /// Whether post-loop finalization may archive unsent application messages
@@ -532,7 +532,7 @@ impl<M: SessionMessage> SessionEngine<M> {
             }
             AdminOutputKind::ResetProbe => {
                 self.state.pending_local_reset = None;
-                self.timers.cancel_reset_probe(false, false);
+                self.timers.disarm_protocol();
                 self.admin_output.clear();
                 self.end_transport(Termination::SerializeError(error));
                 true
@@ -600,7 +600,9 @@ impl<M: SessionMessage> SessionEngine<M> {
 
     /// Restart outbound keep-alive silence tracking after bytes are written.
     pub(crate) fn on_output_written(&mut self) {
-        self.timers.on_output_written();
+        if self.outbound_keep_alive_active() {
+            self.timers.rearm_outbound_idle();
+        }
     }
 
     /// Enforce `max_outbound_queued_messages` and `max_outbound_lag`, including
@@ -648,13 +650,13 @@ impl<M: SessionMessage> SessionEngine<M> {
         if self.expire_terminating_timeouts_at(now) {
             return;
         }
-        if self.timers.take_expired_input_or_grace(now) {
+        if self.timers.take_expired_inbound_idle(now) {
             self.on_input_timeout_at(now);
             if self.loop_exit().is_some() {
                 return;
             }
         }
-        if self.timers.take_expired_output(now) {
+        if self.timers.take_expired_outbound_idle(now) {
             self.on_output_timeout();
         }
     }
@@ -671,23 +673,27 @@ impl<M: SessionMessage> SessionEngine<M> {
             return true;
         }
         if self.state.logon_state == LogonState::LogoutAcknowledged {
-            if self.timers.take_expired_peer_close(now) {
+            if self.timers.take_expired_protocol(now) {
                 self.on_peer_close_timeout();
             }
             return true;
         }
-        if self.timers.take_expired_logon(now) {
-            warn!("no Logon response from peer, disconnecting");
-            self.on_logon_timeout();
-            return true;
-        }
-        if self.timers.take_expired_logout(now) {
-            self.on_logout_timeout();
-            return true;
-        }
-        if self.timers.take_expired_reset(now) {
-            self.on_reset_timeout();
-            return self.loop_exit().is_some();
+        if self.timers.take_expired_protocol(now) {
+            match self.state.logon_state {
+                LogonState::Idle | LogonState::LogonSent => {
+                    warn!("no Logon response from peer, disconnecting");
+                    self.on_logon_timeout();
+                    return true;
+                }
+                LogonState::LogoutSent => {
+                    self.on_logout_timeout();
+                    return true;
+                }
+                _ => {
+                    self.on_reset_timeout();
+                    return self.loop_exit().is_some();
+                }
+            }
         }
         if self.timers.take_expired_inbound_recovery(now) {
             self.on_inbound_recovery_timeout();
@@ -726,11 +732,7 @@ impl<M: SessionMessage> SessionEngine<M> {
                     )
                 });
             }
-            let restore_keep_alive =
-                self.state.logon_state == LogonState::Established && !self.should_disconnect();
-            let has_grace = !self.state.grace_period_test_req_ids.is_empty();
-            self.timers
-                .cancel_reset_probe(restore_keep_alive, has_grace);
+            self.timers.disarm_protocol();
         }
     }
 

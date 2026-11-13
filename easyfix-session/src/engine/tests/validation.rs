@@ -10,7 +10,7 @@ use easyfix_test_messages::Message;
 use rstest::rstest;
 use tokio::time::Duration;
 
-use super::support::{EngineDriver, RecordedInputError, TimeoutEvent, assert_msg_type};
+use super::support::{EngineDriver, RecordedInputError, assert_msg_type};
 use crate::{
     application::{EndContext, SessionEndReason, ValidationError},
     initiator::SessionStart,
@@ -523,7 +523,7 @@ fn pre_logon_gate_accepts_logon_response_or_refusal(
     if msg_type == MsgTypeBase::Logout {
         assert_eq!(out.len(), 1);
         assert_msg_type(&out[0], MsgTypeBase::Logout);
-        assert!(driver.deadline(TimeoutEvent::PeerClose).is_some());
+        assert_matches!(driver.peer_close_wait(), Some(Some(_)));
     } else {
         assert!(out.is_empty());
     }
@@ -565,8 +565,8 @@ fn logout_gate_accepts_inflight_recovery_messages(
 /// Negative control for the same arm: a `Logon<A>` is not traffic already
 /// on the wire. FIX Transport Section 8.7 leaves Logout Pending only by
 /// disconnecting or by the peer's Logout acknowledgement, so admitting one
-/// would revive a session whose Logout has already been sent - and disarm
-/// `logout_deadline` with it, leaving nothing to end the connection. The
+/// would revive a session whose Logout has already been sent - and disarm its
+/// response deadline with it, leaving nothing to end the connection. The
 /// disconnect is silent: the peer already has our Logout, and a second one
 /// would only consume a `MsgSeqNum` (Section 4.6.4).
 #[test]
@@ -588,7 +588,7 @@ fn on_logon_while_logout_in_flight_disconnects() {
         Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
     );
     assert!(out.is_empty());
-    assert!(driver.deadline(TimeoutEvent::Logout).is_some());
+    assert!(driver.next_deadline().is_none());
 }
 
 /// A well-formed second `Logon<A>` over an established session, without

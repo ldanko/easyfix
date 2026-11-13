@@ -509,12 +509,20 @@ impl<S: MessagesStorage> EngineDriver<S> {
         self.engine.heartbeat_interval()
     }
 
-    pub(super) fn is_awaiting_peer_close(&self) -> bool {
-        self.engine.peer_close_wait().is_some()
+    pub(super) fn peer_close_wait(&self) -> Option<Option<Instant>> {
+        self.engine.peer_close_wait()
     }
 
     pub(super) fn next_deadline(&self) -> Option<Instant> {
         self.engine.next_deadline()
+    }
+
+    pub(super) fn check_slow_consumer(
+        &mut self,
+        backlog_len: usize,
+        head_age: Option<Duration>,
+    ) -> bool {
+        self.engine.check_slow_consumer(backlog_len, head_age)
     }
 
     /// Poll all elapsed session timeouts at `now` and flush resulting output.
@@ -524,24 +532,6 @@ impl<S: MessagesStorage> EngineDriver<S> {
         self.engine.poll_timeouts();
         self.settle(&mut out);
         out
-    }
-
-    /// Current deadline armed for a given timeout kind, if any.
-    pub(super) fn deadline(&self, kind: TimeoutEvent) -> Option<Instant> {
-        match kind {
-            TimeoutEvent::Logon => self.engine.timers.logon_deadline(),
-            TimeoutEvent::Logout => self.engine.timers.logout_deadline(),
-            TimeoutEvent::PeerClose => self.engine.timers.peer_close_deadline(),
-            TimeoutEvent::InboundRecovery => self
-                .engine
-                .loop_exit()
-                .is_none()
-                .then(|| self.engine.timers.inbound_recovery_deadline())
-                .flatten(),
-            TimeoutEvent::Input => self.engine.timers.active_input_deadline(),
-            TimeoutEvent::Output => self.engine.timers.output_deadline(),
-            TimeoutEvent::Reset => self.engine.timers.reset_deadline(),
-        }
     }
 
     // --- Internal orchestration mirroring `io.rs` ---

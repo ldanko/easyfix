@@ -616,12 +616,15 @@ fn queued_out_of_order_app_messages_drain_in_sequence_order() {
 
 #[tokio::test(start_paused = true)]
 async fn recovery_budget_follows_progress_and_restarts_for_a_new_gap() {
-    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    let mut driver = EngineDriver::logged_on(SessionSettings {
+        heartbeat_interval: None,
+        ..Default::default()
+    });
     let start = driver.now();
     let out = driver.step_input(test_helpers::heartbeat(5, None));
     assert_single_resend_request(&out, 1, 4);
     assert_eq!(
-        driver.deadline(TimeoutEvent::InboundRecovery),
+        driver.next_deadline(),
         Some(start + Duration::from_secs(30))
     );
 
@@ -632,7 +635,7 @@ async fn recovery_budget_follows_progress_and_restarts_for_a_new_gap() {
             .is_empty()
     );
     assert_eq!(
-        driver.deadline(TimeoutEvent::InboundRecovery),
+        driver.next_deadline(),
         Some(start + Duration::from_secs(50))
     );
 
@@ -652,7 +655,7 @@ async fn recovery_budget_follows_progress_and_restarts_for_a_new_gap() {
             .is_empty()
     );
     assert_eq!(
-        driver.deadline(TimeoutEvent::InboundRecovery),
+        driver.next_deadline(),
         Some(start + Duration::from_secs(70))
     );
 
@@ -663,7 +666,7 @@ async fn recovery_budget_follows_progress_and_restarts_for_a_new_gap() {
             .is_empty()
     );
     assert_eq!(driver.storage().next_target_msg_seq_num().get(), 6);
-    assert!(driver.deadline(TimeoutEvent::InboundRecovery).is_none());
+    assert!(driver.next_deadline().is_none());
     time::advance(Duration::from_secs(60)).await;
     assert!(
         driver
@@ -675,7 +678,7 @@ async fn recovery_budget_follows_progress_and_restarts_for_a_new_gap() {
     let out = driver.step_input(test_helpers::heartbeat(7, None));
     assert_single_resend_request(&out, 6, 6);
     assert_eq!(
-        driver.deadline(TimeoutEvent::InboundRecovery),
+        driver.next_deadline(),
         Some(start + Duration::from_secs(150))
     );
 }
@@ -683,12 +686,13 @@ async fn recovery_budget_follows_progress_and_restarts_for_a_new_gap() {
 #[tokio::test(start_paused = true)]
 async fn widening_a_recovery_range_does_not_renew_its_budget() {
     let mut driver = EngineDriver::logged_on(SessionSettings {
+        heartbeat_interval: None,
         inbound_recovery_timeout: Duration::from_secs(5),
         ..Default::default()
     });
     let out = driver.step_input(test_helpers::heartbeat(3, None));
     assert_single_resend_request(&out, 1, 2);
-    let deadline = driver.deadline(TimeoutEvent::InboundRecovery).unwrap();
+    let deadline = driver.next_deadline().unwrap();
 
     time::advance(Duration::from_secs(4)).await;
     let error = test_helpers::body_reject_error(
@@ -699,10 +703,7 @@ async fn widening_a_recovery_range_does_not_renew_its_budget() {
     );
     let out = driver.step_deserialize_error(error);
     assert_single_resend_request(&out, 1, 9);
-    assert_eq!(
-        driver.deadline(TimeoutEvent::InboundRecovery),
-        Some(deadline)
-    );
+    assert_eq!(driver.next_deadline(), Some(deadline));
     assert!(
         driver
             .step_timeout(TimeoutEvent::InboundRecovery)
@@ -735,20 +736,24 @@ async fn widening_a_recovery_range_does_not_renew_its_budget() {
 #[tokio::test(start_paused = true)]
 async fn implicit_recovery_via_789_has_a_deadline_without_a_resend_request() {
     let mut driver = EngineDriver::new(SessionSettings {
+        heartbeat_interval: None,
         enable_next_expected_msg_seq_num: true,
         ..Default::default()
     });
     let _ = driver.open_initiator(SessionStart::Resume);
     let start = driver.now();
 
-    let out = driver.step_input(test_helpers::logon(
+    let out = driver.step_input(test_helpers::logon_with_options(
         5,
         fix_str!("TARGET"),
         fix_str!("SENDER"),
+        0,
+        None,
+        None,
     ));
     assert!(out.is_empty());
     assert_eq!(
-        driver.deadline(TimeoutEvent::InboundRecovery),
+        driver.next_deadline(),
         Some(start + Duration::from_secs(30))
     );
     time::advance(Duration::from_secs(30)).await;
@@ -762,12 +767,13 @@ async fn implicit_recovery_via_789_has_a_deadline_without_a_resend_request() {
 #[tokio::test(start_paused = true)]
 async fn peer_reset_clears_recovery_deadline(#[values(false, true)] logon_reset: bool) {
     let mut driver = EngineDriver::logged_on(SessionSettings {
+        heartbeat_interval: None,
         accept_reset_in_session: true,
         ..Default::default()
     });
     let out = driver.step_input(test_helpers::heartbeat(5, None));
     assert_single_resend_request(&out, 1, 4);
-    assert!(driver.deadline(TimeoutEvent::InboundRecovery).is_some());
+    assert!(driver.next_deadline().is_some());
 
     time::advance(Duration::from_secs(20)).await;
     let msg = if logon_reset {
@@ -775,7 +781,7 @@ async fn peer_reset_clears_recovery_deadline(#[values(false, true)] logon_reset:
             1,
             fix_str!("TARGET"),
             fix_str!("SENDER"),
-            30,
+            0,
             Some(true),
             None,
         )
@@ -783,7 +789,7 @@ async fn peer_reset_clears_recovery_deadline(#[values(false, true)] logon_reset:
         test_helpers::sequence_reset(1, 6, false)
     };
     let _ = driver.step_input(msg);
-    assert!(driver.deadline(TimeoutEvent::InboundRecovery).is_none());
+    assert!(driver.next_deadline().is_none());
 
     time::advance(Duration::from_secs(30)).await;
     assert!(
@@ -796,7 +802,10 @@ async fn peer_reset_clears_recovery_deadline(#[values(false, true)] logon_reset:
 
 #[tokio::test(start_paused = true)]
 async fn recovering_one_gap_requests_and_times_the_next_parked_gap() {
-    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    let mut driver = EngineDriver::logged_on(SessionSettings {
+        heartbeat_interval: None,
+        ..Default::default()
+    });
     let out = driver.step_input(test_helpers::heartbeat(3, None));
     assert_single_resend_request(&out, 1, 2);
     assert!(
@@ -815,7 +824,7 @@ async fn recovering_one_gap_requests_and_times_the_next_parked_gap() {
     let out = driver.step_input(test_helpers::heartbeat(2, None));
     assert_eq!(driver.storage().next_target_msg_seq_num().get(), 4);
     assert_single_resend_request(&out, 4, 4);
-    assert!(driver.deadline(TimeoutEvent::InboundRecovery).is_some());
+    assert!(driver.next_deadline().is_some());
 
     time::advance(Duration::from_secs(30)).await;
     let out = driver.step_timeout(TimeoutEvent::InboundRecovery);
@@ -827,6 +836,7 @@ async fn recovering_one_gap_requests_and_times_the_next_parked_gap() {
 #[tokio::test(start_paused = true)]
 async fn shorter_redundant_request_keeps_the_unreceived_tail_under_timeout() {
     let mut driver = EngineDriver::logged_on(SessionSettings {
+        heartbeat_interval: None,
         send_redundant_resend_requests: true,
         ..Default::default()
     });
@@ -851,10 +861,7 @@ async fn shorter_redundant_request_keeps_the_unreceived_tail_under_timeout() {
             .is_empty()
     );
     assert_eq!(driver.storage().next_target_msg_seq_num().get(), 4);
-    assert!(
-        driver.deadline(TimeoutEvent::InboundRecovery).is_some(),
-        "4..5 still outstanding"
-    );
+    assert!(driver.next_deadline().is_some(), "4..5 still outstanding");
     time::advance(Duration::from_secs(30)).await;
     let out = driver.step_timeout(TimeoutEvent::InboundRecovery);
     assert_eq!(out.len(), 1);
@@ -890,7 +897,7 @@ fn disconnect_after_queued_input_does_not_request_the_next_gap() {
         ))
     );
     assert!(out.is_empty(), "Disconnect must not produce a response");
-    assert!(driver.deadline(TimeoutEvent::InboundRecovery).is_none());
+    assert!(driver.next_deadline().is_none());
 }
 
 #[test]

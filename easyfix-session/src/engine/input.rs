@@ -92,7 +92,7 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.ensure_healthy()?;
         match first {
             Ok(msg) => {
-                self.timers.on_input_received();
+                self.record_inbound_activity();
                 self.dispatch_decoded_input(msg, storage, handler)
             }
             Err(error) => {
@@ -118,7 +118,7 @@ impl<M: SessionMessage> SessionEngine<M> {
         if self.expire_terminating_timeouts() {
             return Ok(InputResult::Handled);
         }
-        self.timers.on_input_received();
+        self.record_inbound_activity();
         self.dispatch_decoded_input(msg, storage, handler)
     }
 
@@ -495,7 +495,7 @@ impl<M: SessionMessage> SessionEngine<M> {
         // (FIX Session Layer §4.5.2) and must NOT reset inbound keep-alive
         // detection (§4.5.1). Well-framed messages (Reject / Logout) reset it.
         if !matches!(error.kind, DeserializeErrorKind::Garbled(_)) {
-            self.timers.on_input_received();
+            self.record_inbound_activity();
         }
 
         let text: Cow<'static, FixStr> =

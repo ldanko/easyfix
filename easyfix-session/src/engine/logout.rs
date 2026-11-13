@@ -54,8 +54,7 @@ impl<M: SessionMessage> SessionEngine<M> {
         if self.push_logout(session_status, text) {
             self.cancel_pending_local_reset();
             self.state.logon_state = LogonState::LogoutSent;
-            let has_grace = !self.state.grace_period_test_req_ids.is_empty();
-            self.timers.enter_logout_sent(has_grace);
+            self.timers.enter_logout_sent();
         }
     }
 
@@ -63,11 +62,12 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// delivered. Repeated notifications must not extend an outstanding
     /// deadline.
     pub(super) fn mark_logout_written(&mut self) {
-        let budget = self.session_settings.auto_disconnect_after_no_logout;
-        match self.state.logon_state {
-            LogonState::LogoutSent => self.timers.mark_logout_written(budget),
-            LogonState::LogoutAcknowledged => self.timers.mark_peer_close_written(budget),
-            _ => {}
+        if matches!(
+            self.state.logon_state,
+            LogonState::LogoutSent | LogonState::LogoutAcknowledged
+        ) {
+            self.timers
+                .mark_protocol_written(self.session_settings.auto_disconnect_after_no_logout);
         }
     }
 

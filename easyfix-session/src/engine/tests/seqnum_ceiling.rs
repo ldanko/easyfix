@@ -530,7 +530,7 @@ fn peer_logout_at_last_usable_number_before_establishment_is_still_answered() {
 
     let out = driver.step_input(test_helpers::logout(SeqNum::MAX - 1));
 
-    assert!(driver.deadline(TimeoutEvent::PeerClose).is_some());
+    assert_matches!(driver.peer_close_wait(), Some(Some(_)));
     assert_eq!(
         driver.storage().next_target_msg_seq_num().get(),
         SeqNum::MAX

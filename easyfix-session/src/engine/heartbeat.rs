@@ -34,6 +34,24 @@ impl<M: SessionMessage> SessionEngine<M> {
             )
     }
 
+    /// Whether inbound silence tracking and `TestRequest` probes are active.
+    pub(super) fn inbound_keep_alive_active(&self) -> bool {
+        self.is_logged_on() && !self.keep_alive_probes_held()
+    }
+
+    /// Whether regular outbound `Heartbeat` silence tracking is active.
+    pub(super) fn outbound_keep_alive_active(&self) -> bool {
+        self.is_logged_on() && !self.keep_alive_silent()
+    }
+
+    /// Refresh inbound silence tracking when active and no `TestRequest` probe
+    /// awaits a response.
+    pub(super) fn record_inbound_activity(&mut self) {
+        if self.inbound_keep_alive_active() && self.state.grace_period_test_req_ids.is_empty() {
+            self.timers.rearm_inbound_idle();
+        }
+    }
+
     /// Effective heartbeat interval, or `None` when heartbeats are disabled
     /// (negotiated `HeartBtInt=0`, FIX Transport §5.1). The single source of
     /// truth for keep-alive deadlines: the output heartbeat fires at this
@@ -81,9 +99,7 @@ impl<M: SessionMessage> SessionEngine<M> {
         } else {
             self.state.grace_period_test_req_ids.clear();
         }
-        if self.state.grace_period_test_req_ids.is_empty() {
-            self.timers.exit_grace_period();
-        }
+        self.record_inbound_activity();
         self.advance_target(storage)?;
         if matches!(
             &self.state.pending_local_reset,
@@ -170,20 +186,20 @@ impl<M: SessionMessage> SessionEngine<M> {
     // message - and a first message that is not a Logon puts us on the
     // disconnect path (Session Layer §4.3.1; Test Cases Scenario 2S), which is
     // exactly what `check_logon_state` does to a peer in `Idle`. An incomplete
-    // handshake is `logon_deadline`'s job instead.
+    // handshake is the handshake deadline's job instead.
     //
     // `is_logged_on()` also covers `LogoutSent`, which a session can enter
     // straight from `Idle` / `LogonSent` when the application or a `ControlMsg`
     // logs out mid-handshake. Probing there is a deliberate non-exception: we
     // have written a `Logout<5>` the peer owes an answer to, so the keep-alive
-    // has something to keep alive, and `logout_deadline` bounds it regardless.
+    // has something to keep alive, and the logout response deadline bounds it.
     #[cfg(test)]
     pub(super) fn on_input_timeout(&mut self) {
         self.on_input_timeout_at(self.timers.now());
     }
 
     pub(super) fn on_input_timeout_at(&mut self, now: Instant) {
-        if self.should_disconnect() || !self.is_logged_on() || self.keep_alive_probes_held() {
+        if self.should_disconnect() || !self.inbound_keep_alive_active() {
             return;
         }
         let limit = usize::from(
@@ -207,7 +223,7 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.state
             .grace_period_test_req_ids
             .insert(test_req_id.clone());
-        self.timers.enter_grace_period_at(now);
+        self.timers.rearm_inbound_idle_at(now);
         self.send_test_request(Cow::Owned(test_req_id));
     }
 
@@ -217,7 +233,7 @@ impl<M: SessionMessage> SessionEngine<M> {
     // Same reasoning as [`Self::on_input_timeout`]: a `Heartbeat<0>` that
     // overtakes a lost `Logon<A>` is a first message that is not a Logon.
     pub(super) fn on_output_timeout(&mut self) {
-        if self.should_disconnect() || !self.is_logged_on() || self.keep_alive_silent() {
+        if self.should_disconnect() || !self.outbound_keep_alive_active() {
             return;
         }
         self.send_heartbeat(None);

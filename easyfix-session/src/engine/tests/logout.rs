@@ -96,7 +96,8 @@ fn on_logout_request() {
     assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
 
     let deadline = driver
-        .deadline(TimeoutEvent::PeerClose)
+        .peer_close_wait()
+        .flatten()
         .expect("the wait for the peer's close must be bounded");
     assert!(deadline >= before + budget);
     assert!(deadline <= after + budget);
@@ -153,8 +154,7 @@ fn on_control_logout_while_awaiting_peer_close_is_ignored() {
     });
 
     assert!(out.is_empty());
-    assert!(driver.deadline(TimeoutEvent::PeerClose).is_some());
-    assert!(driver.deadline(TimeoutEvent::Logout).is_none());
+    assert_matches!(driver.peer_close_wait(), Some(Some(_)));
 }
 
 /// With `verify_logout` (the default) a peer Logout is a message like any
@@ -167,7 +167,7 @@ fn on_logout_verified_parks_an_out_of_sequence_logout() {
     let out = driver.step_input(test_helpers::logout(50));
 
     assert_single_resend_request(&out, 1, 49);
-    assert!(driver.deadline(TimeoutEvent::PeerClose).is_none());
+    assert!(driver.peer_close_wait().is_none());
     assert!(driver.session_end().is_none());
 }
 
@@ -192,7 +192,7 @@ fn on_logout_unverified_acknowledges_whatever_arrives() {
 
     assert_eq!(out.len(), 1, "nothing but the acknowledgement");
     assert_msg_type(&out[0], MsgTypeBase::Logout);
-    assert!(driver.deadline(TimeoutEvent::PeerClose).is_some());
+    assert_matches!(driver.peer_close_wait(), Some(Some(_)));
 }
 
 #[test]
@@ -220,6 +220,7 @@ fn on_logout_response() {
 #[test]
 fn logout_deadline_is_unarmed_when_the_budget_overflows_the_clock() {
     let mut driver = EngineDriver::logged_on(SessionSettings {
+        heartbeat_interval: None,
         auto_disconnect_after_no_logout: Duration::MAX,
         ..Default::default()
     });
@@ -230,7 +231,7 @@ fn logout_deadline_is_unarmed_when_the_budget_overflows_the_clock() {
     });
     assert_eq!(out.len(), 1);
     assert_msg_type(&out[0], MsgTypeBase::Logout);
-    assert!(driver.deadline(TimeoutEvent::Logout).is_none());
+    assert!(driver.next_deadline().is_none());
 }
 
 #[test]
@@ -246,9 +247,12 @@ fn on_logout_timeout_sets_disconnect_no_messages() {
 
 #[tokio::test(start_paused = true)]
 async fn on_control_logout_arms_deadline_when_written() {
-    let mut driver = EngineDriver::logged_on(SessionSettings::default());
+    let mut driver = EngineDriver::logged_on(SessionSettings {
+        heartbeat_interval: None,
+        ..Default::default()
+    });
     let budget = SessionSettings::default().auto_disconnect_after_no_logout;
-    assert!(driver.deadline(TimeoutEvent::Logout).is_none());
+    assert!(driver.next_deadline().is_none());
 
     advance(budget).await;
     let sent_at = driver.now();
@@ -264,10 +268,28 @@ async fn on_control_logout_arms_deadline_when_written() {
         panic!("expected Logout");
     };
     assert_eq!(logout.text.as_deref(), Some(fix_str!("Shutting down")));
+    let expected = sent_at.checked_add(budget);
+    assert_eq!(driver.next_deadline(), expected);
+
+    // Subsequent admin writes and repeated Logout requests must not extend the
+    // already-armed response deadline.
+    advance(Duration::from_secs(1)).await;
     assert_eq!(
-        driver.deadline(TimeoutEvent::Logout),
-        sent_at.checked_add(budget)
+        driver
+            .step_input(test_helpers::test_request(1, fix_str!("PING")))
+            .len(),
+        1
     );
+    assert!(
+        driver
+            .step_control(ControlMsg::Logout {
+                session_status: None,
+                text: None,
+                disconnect: false,
+            })
+            .is_empty()
+    );
+    assert_eq!(driver.next_deadline(), expected);
 }
 
 #[test]
@@ -434,13 +456,12 @@ fn peer_logout_with_overflowing_budget_awaits_peer_close_without_finite_deadline
     let out = driver.step_input(test_helpers::logout(1));
     assert_eq!(out.len(), 1);
     assert_msg_type(&out[0], MsgTypeBase::Logout);
-    assert!(driver.is_awaiting_peer_close());
-    assert!(driver.deadline(TimeoutEvent::PeerClose).is_none());
+    assert_eq!(driver.peer_close_wait(), Some(None));
     assert!(driver.next_deadline().is_none());
     assert!(driver.session_end().is_none());
 
     assert!(driver.poll_timeouts().is_empty());
-    assert!(driver.is_awaiting_peer_close());
+    assert_eq!(driver.peer_close_wait(), Some(None));
     assert!(driver.session_end().is_none());
 
     driver.step_transport_error(Termination::PeerClose);
@@ -475,8 +496,8 @@ async fn expired_logout_deadline_blocks_late_resend_request_and_ends_session() {
     assert_msg_type(&out[0], MsgTypeBase::Logout);
 
     advance(budget).await;
-    // A late ResendRequest arriving at/after `logout_deadline` must not start
-    // replay; the expired Logout response budget wins immediately.
+    // A late ResendRequest arriving at/after the logout response deadline must
+    // not start replay; the expired Logout response budget wins immediately.
     let out = driver.step_input(test_helpers::resend_request(1, 1, 2));
     assert!(out.is_empty());
     assert!(driver.next_deadline().is_none());
