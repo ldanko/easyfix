@@ -138,6 +138,11 @@ where
     }
     engine.reset_transient_buffer();
     if bytes_written {
+        engine
+            .timer_backend()
+            .timeout(write_timeout, writer.flush())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP write timed out"))??;
         engine.on_output_written();
     }
     Ok(bytes_written)

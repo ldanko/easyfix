@@ -6,15 +6,23 @@ use std::{
     time::Duration,
 };
 
-use tokio::io::{self, AsyncWrite};
+use easyfix_core::{base_messages::MsgTypeBase, message::SessionMessage};
+use tokio::{
+    io::{self, AsyncWrite, BufWriter},
+    time,
+};
 
-use super::wire::wire_bytes;
+use super::{
+    harness::{TestEvent, build_harness},
+    wire::{build_peer_logon, read_lone_message, wire_bytes},
+};
 use crate::{
     application::{EndContext, SessionEndReason},
     engine::PendingOutput,
-    io::{OutputError, flush_output},
+    io::{ControlMsg, OutputError, flush_output},
     test_helpers::{
         EngineBuilder, SessionEndSnapshot, TerminationSnapshot, commit_heartbeat, nz_seq,
+        read_one_message,
     },
 };
 
@@ -181,4 +189,59 @@ async fn flush_write_timeout_on_stalled_writer() {
     assert!(result.is_err());
     let err = result.unwrap_err();
     assert_matches!(err, OutputError::Io(error) if error.kind() == ErrorKind::TimedOut);
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn buffered_writer_flushes_logon_heartbeat_and_logout_to_peer() {
+    let harness = build_harness();
+    let (server_io, mut client_io) = io::duplex(8192);
+    let (server_reader, server_writer) = io::split(server_io);
+    let buffered_writer = BufWriter::with_capacity(8192, server_writer);
+    let (task, mut events_rx, control_tx) =
+        harness.spawn_acceptor(server_reader, buffered_writer, build_peer_logon(1, 5));
+
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::Logon)
+    );
+    let mut rbuf = Vec::new();
+    let logon = time::timeout(
+        Duration::from_secs(1),
+        read_one_message(&mut client_io, &mut rbuf),
+    )
+    .await
+    .expect("Logon must be flushed through BufWriter");
+    assert_eq!(SessionMessage::msg_type(&*logon), MsgTypeBase::Logon);
+    assert_matches!(events_rx.recv().await.unwrap(), TestEvent::SessionReady);
+
+    let hb = time::timeout(
+        Duration::from_secs(6),
+        read_one_message(&mut client_io, &mut rbuf),
+    )
+    .await
+    .expect("Heartbeat must be flushed through BufWriter");
+    assert_eq!(SessionMessage::msg_type(&*hb), MsgTypeBase::Heartbeat);
+
+    control_tx
+        .send(ControlMsg::Logout {
+            session_status: None,
+            text: None,
+            disconnect: true,
+        })
+        .await
+        .unwrap();
+    let logout = time::timeout(Duration::from_secs(1), read_lone_message(&mut client_io))
+        .await
+        .expect("farewell Logout must be flushed before BufWriter is dropped");
+    assert_eq!(SessionMessage::msg_type(&*logout), MsgTypeBase::Logout);
+
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::SessionEnd(SessionEndSnapshot {
+            context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
+            termination: TerminationSnapshot::LocalClose,
+            reset_unconfirmed: false,
+        })
+    );
+    task.await.unwrap();
 }
