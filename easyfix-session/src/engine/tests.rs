@@ -8,7 +8,6 @@ mod logout;
 mod output;
 mod resend_output;
 mod resend_request;
-mod resend_support;
 mod reset_barrier;
 mod reset_confirmation;
 mod reset_peer;

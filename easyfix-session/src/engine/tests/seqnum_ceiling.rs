@@ -1,21 +1,21 @@
 use std::{assert_matches, num::NonZeroU8};
 
 use easyfix_core::{
-    base_messages::{AdminBase, MsgTypeBase, SessionRejectReasonBase},
+    base_messages::{MsgTypeBase, SessionRejectReasonBase},
     basic_types::{SeqNum, TimePrecision, UtcTimestamp},
-    fix_str,
-    message::{HeaderAccess, SessionMessage},
+    message::HeaderAccess,
 };
 use rstest::rstest;
 
-use super::support::{EngineDriver, TimeoutEvent, assert_msg_type};
+use super::support::{
+    EngineDriver, TimeoutEvent, assert_gap_fill, assert_msg_type, expect_logon, expect_logout,
+    inbound_logon, inbound_logon_with,
+};
 use crate::{
-    application::{EndContext, InputAction, SessionEndReason},
+    application::{InputAction, SessionEndReason},
     initiator::SessionStart,
-    io::ControlMsg,
-    messages_storage::MessagesStorage,
     settings::SessionSettings,
-    test_helpers::{self, as_admin, nz_seq, timestamp_offset_secs},
+    test_helpers::{self, timestamp_offset_secs},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -25,98 +25,58 @@ enum CeilingState {
     Established,
 }
 
-#[test]
-fn last_usable_seq_num_is_accepted_and_exhausts_incoming_numbering() {
-    let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(SeqNum::MAX - 1))
-        .unwrap();
-
-    let out = driver.step_input(test_helpers::heartbeat(SeqNum::MAX - 1, None));
-
-    assert_eq!(
-        driver.storage().next_target_msg_seq_num().get(),
-        SeqNum::MAX
-    );
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::SeqNumExhausted))
-    );
-    assert_eq!(out.len(), 1);
-    assert_msg_type(&out[0], MsgTypeBase::Logout);
-}
-
 // Test Cases Scenarios 10(b) and 11(a): apply NewSeqNo when valid. Ending
 // at MAX is the engine's limit policy, after the protocol update is applied.
 #[rstest]
 #[case(5, true)]
 #[case(99, false)]
 fn sequence_reset_to_max_applies_then_exhausts_incoming_numbering(
-    #[case] seq_num: u32,
+    #[case] seq_num: SeqNum,
     #[case] gap_fill: bool,
 ) {
     let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(5))
-        .unwrap();
+    driver.set_next_target(5);
 
     let out = driver.step_input(test_helpers::sequence_reset(seq_num, SeqNum::MAX, gap_fill));
 
-    assert_eq!(
-        driver.storage().next_target_msg_seq_num().get(),
-        SeqNum::MAX
-    );
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::SeqNumExhausted))
-    );
+    assert_eq!(driver.next_target(), SeqNum::MAX);
+    driver.assert_closing(SessionEndReason::SeqNumExhausted);
     assert_eq!(out.len(), 1);
     assert_msg_type(&out[0], MsgTypeBase::Logout);
 }
 
-// Test Cases Scenario 10(a): fill the preceding gap before applying NewSeqNo.
-#[test]
-fn gap_fill_to_max_above_gap_does_not_exhaust_incoming_numbering() {
+// Scenarios 10(a) and 10(c): above-gap or duplicate GapFill to MAX is not
+// applied and must not exhaust incoming numbering.
+#[rstest]
+#[case::above_gap(10, false)]
+#[case::duplicate(3, true)]
+fn non_applied_gap_fill_to_max_does_not_exhaust_incoming_numbering(
+    #[case] seq_num: SeqNum,
+    #[case] duplicate: bool,
+) {
     let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(5))
-        .unwrap();
-
-    let out = driver.step_input(test_helpers::sequence_reset(10, SeqNum::MAX, true));
-
-    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 5);
-    assert!(driver.session_end().is_none());
-    assert_eq!(out.len(), 1);
-    assert_msg_type(&out[0], MsgTypeBase::ResendRequest);
-}
-
-// Test Cases Scenario 10(c): ignore a duplicate even when NewSeqNo is MAX.
-#[test]
-fn duplicate_gap_fill_to_max_does_not_exhaust_incoming_numbering() {
-    let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(5))
-        .unwrap();
-    let mut msg = test_helpers::sequence_reset(3, SeqNum::MAX, true);
-    msg.set_poss_dup_flag(Some(true));
-    msg.set_orig_sending_time(Some(timestamp_offset_secs(-10)));
+    driver.set_next_target(5);
+    let mut msg = test_helpers::sequence_reset(seq_num, SeqNum::MAX, true);
+    if duplicate {
+        msg.set_poss_dup_flag(Some(true));
+        msg.set_orig_sending_time(Some(timestamp_offset_secs(-10)));
+    }
 
     let out = driver.step_input(msg);
 
-    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 5);
+    assert_eq!(driver.next_target(), 5);
     assert!(driver.session_end().is_none());
-    assert!(out.is_empty());
+    if duplicate {
+        assert!(out.is_empty());
+    } else {
+        assert_eq!(out.len(), 1);
+        assert_msg_type(&out[0], MsgTypeBase::ResendRequest);
+    }
 }
 
-/// Whatever the state, exhausted incoming numbering ends the session with
-/// exactly one `Logout<5>`. An accepted opening `Logon<A>` at `SeqNum::MAX - 1`
-/// consumes the last usable incoming number and still gets a farewell `Logout<5>`
-/// naming the exhaustion, without draining pre-staged application messages
-/// ahead of an unfinished opening (FIX Session Layer §4.3.10).
+/// Consuming `SeqNum::MAX - 1` advances `NextNumIn` to `MAX` and ends the
+/// session with exactly one `Logout<5>` in every state, without draining
+/// pre-staged application messages ahead of an unfinished opening (§4.3.10).
 #[rstest]
 fn exhausted_incoming_numbering_ends_the_session_with_one_logout_in_every_state(
     #[values(CeilingState::Idle, CeilingState::LogonSent, CeilingState::Established)]
@@ -128,130 +88,106 @@ fn exhausted_incoming_numbering_ends_the_session_with_one_logout_in_every_state(
             EngineDriver::new(SessionSettings::default())
         }
     };
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(SeqNum::MAX - 1))
-        .unwrap();
+    driver.set_next_target(SeqNum::MAX - 1);
     if matches!(state, CeilingState::LogonSent) {
         let _ = driver.open_initiator(SessionStart::Resume);
     }
 
-    driver.stage_app(test_helpers::new_order_single_with_empty_header());
+    driver.stage_app_order();
     let out = match state {
-        CeilingState::Idle | CeilingState::LogonSent => driver.step_input(test_helpers::logon(
-            SeqNum::MAX - 1,
-            fix_str!("TARGET"),
-            fix_str!("SENDER"),
-        )),
+        CeilingState::Idle | CeilingState::LogonSent => {
+            driver.step_input(inbound_logon(SeqNum::MAX - 1))
+        }
         CeilingState::Established => {
             driver.step_input(test_helpers::heartbeat(SeqNum::MAX - 1, None))
         }
     };
 
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::SeqNumExhausted)),
-        "{state:?}"
-    );
+    assert_eq!(driver.next_target(), SeqNum::MAX, "{state:?}");
+    driver.assert_closing(SessionEndReason::SeqNumExhausted);
     assert_eq!(driver.handler().app_out_count(), 0, "{state:?}");
-    let logouts: Vec<_> = out
-        .iter()
-        .filter(|msg| SessionMessage::msg_type(*msg) == MsgTypeBase::Logout)
-        .collect();
-    assert_eq!(logouts.len(), 1, "exactly one Logout ({state:?})");
+    match state {
+        CeilingState::Idle => {
+            assert_eq!(out.len(), 2);
+            assert_msg_type(&out[0], MsgTypeBase::Logon);
+            assert_msg_type(&out[1], MsgTypeBase::Logout);
+        }
+        CeilingState::LogonSent | CeilingState::Established => {
+            assert_eq!(out.len(), 1);
+            assert_msg_type(&out[0], MsgTypeBase::Logout);
+        }
+    }
 }
 
+/// Rejecting an opening `Logon<A>` at `SeqNum::MAX - 1` (either via
+/// `InputAction::Reject` or via missing `OrigSendingTime(122)` on `PossDup=Y`)
+/// consumes the last incoming number while emitting `Reject<3>` + a single
+/// `Logout<5>` and preserving the primary close reason.
 #[rstest]
-fn rejected_logon_at_last_usable_number_sends_no_second_logout(
+#[case::app_reject(true, SessionEndReason::ApplicationForcedDisconnect)]
+#[case::missing_orig_time(false, SessionEndReason::InvalidLogonState)]
+fn rejected_or_malformed_logon_at_last_usable_number_sends_single_logout(
     #[values(false, true)] initiator: bool,
+    #[case] app_reject: bool,
+    #[case] expected_reason: SessionEndReason,
 ) {
     let mut driver = EngineDriver::new(SessionSettings::default());
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(SeqNum::MAX - 1))
-        .unwrap();
+    driver.set_next_target(SeqNum::MAX - 1);
     if initiator {
         let _ = driver.open_initiator(SessionStart::Resume);
     }
-    driver.handler_mut().push_admin_action(InputAction::Reject {
-        reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
-        text: None,
-        tag: None,
-    });
+    let mut logon = inbound_logon(SeqNum::MAX - 1);
+    if app_reject {
+        driver.handler_mut().push_admin_action(InputAction::Reject {
+            reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
+            text: None,
+            tag: None,
+        });
+    } else {
+        logon.set_poss_dup_flag(Some(true));
+    }
 
-    let out = driver.step_input(test_helpers::logon(
-        SeqNum::MAX - 1,
-        fix_str!("TARGET"),
-        fix_str!("SENDER"),
-    ));
+    let out = driver.step_input(logon);
 
-    assert_eq!(
-        driver.storage().next_target_msg_seq_num().get(),
-        SeqNum::MAX
-    );
+    assert_eq!(driver.next_target(), SeqNum::MAX);
     assert_eq!(out.len(), 2);
     assert_msg_type(&out[0], MsgTypeBase::Reject);
     assert_msg_type(&out[1], MsgTypeBase::Logout);
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(
-            SessionEndReason::ApplicationForcedDisconnect
-        ))
-    );
+    driver.assert_closing(expected_reason);
 }
 
 #[test]
 fn exhausted_incoming_numbering_sends_no_second_logout() {
     let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(SeqNum::MAX - 1))
-        .unwrap();
-    // A Logout is already on its way out.
-    let logout_out = driver.step_control(ControlMsg::Logout {
-        session_status: None,
-        text: None,
-        disconnect: false,
-    });
+    driver.set_next_target(SeqNum::MAX - 1);
+    let logout_out = driver.step_logout(false);
     assert_eq!(logout_out.len(), 1);
     assert_msg_type(&logout_out[0], MsgTypeBase::Logout);
 
     // Consuming MAX - 1 while already in LogoutSent disconnects with no second Logout.
-    let out = driver.step_input(test_helpers::heartbeat(SeqNum::MAX - 1, None));
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::SeqNumExhausted))
-    );
     assert!(
-        out.is_empty(),
-        "LogoutSent must not produce a second Logout"
+        driver
+            .step_input(test_helpers::heartbeat(SeqNum::MAX - 1, None))
+            .is_empty()
     );
+    driver.assert_closing(SessionEndReason::SeqNumExhausted);
 }
 
 #[test]
 fn exhausted_incoming_numbering_leaves_an_already_decided_disconnect_alone() {
     let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(SeqNum::MAX - 1))
-        .unwrap();
+    driver.set_next_target(SeqNum::MAX - 1);
     driver
         .handler_mut()
         .push_app_action(InputAction::Disconnect);
 
-    let out = driver.step_input(test_helpers::new_order_single(SeqNum::MAX - 1));
-
-    assert_eq!(
-        driver.storage().next_target_msg_seq_num().get(),
-        SeqNum::MAX
+    assert!(
+        driver
+            .step_input(test_helpers::new_order_single(SeqNum::MAX - 1))
+            .is_empty()
     );
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(
-            SessionEndReason::ApplicationForcedDisconnect
-        ))
-    );
-    assert!(out.is_empty());
+    assert_eq!(driver.next_target(), SeqNum::MAX);
+    driver.assert_closing(SessionEndReason::ApplicationForcedDisconnect);
 }
 
 /// A persisted MAX counter prevents resuming exhausted numbering in both
@@ -259,29 +195,18 @@ fn exhausted_incoming_numbering_leaves_an_already_decided_disconnect_alone() {
 #[rstest]
 fn reconnect_on_exhausted_incoming_numbering_logs_out(#[values(false, true)] initiator: bool) {
     let mut driver = EngineDriver::new(SessionSettings::default());
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(SeqNum::MAX))
-        .unwrap();
+    driver.set_next_target(SeqNum::MAX);
     if initiator {
         let _ = driver.open_initiator(SessionStart::Resume);
     }
 
-    let out = driver.step_input(test_helpers::logon(
-        SeqNum::MAX,
-        fix_str!("TARGET"),
-        fix_str!("SENDER"),
-    ));
+    let out = driver.step_input(inbound_logon(SeqNum::MAX));
 
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::SeqNumExhausted))
-    );
+    driver.assert_closing(SessionEndReason::SeqNumExhausted);
     assert_eq!(out.len(), 1);
-    let AdminBase::Logout(logout) = as_admin(&out[0]) else {
-        panic!("expected Logout");
-    };
-    let text = logout.text.expect("Logout carries Text(58)");
+    let text = expect_logout(&out[0])
+        .text
+        .expect("Logout carries Text(58)");
     assert!(
         !text.as_utf8().contains(&SeqNum::MAX.to_string()),
         "the counter still reads MAX, so quoting it says nothing: {text}"
@@ -294,40 +219,23 @@ fn permitted_logon_reset_reopens_exhausted_counters() {
         accept_reset_on_connect: true,
         ..Default::default()
     });
-    driver
-        .storage_mut()
-        .set_next_sender_msg_seq_num(nz_seq(SeqNum::MAX))
-        .unwrap();
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(SeqNum::MAX))
-        .unwrap();
-    let logon = test_helpers::logon_with_options(
-        1,
-        fix_str!("TARGET"),
-        fix_str!("SENDER"),
-        30,
-        Some(true),
-        None,
-    );
+    driver.set_next_sender(SeqNum::MAX);
+    driver.set_next_target(SeqNum::MAX);
 
-    let out = driver.step_input(logon);
+    let out = driver.step_input(inbound_logon_with(1, 30, Some(true), None));
 
     assert!(driver.session_end().is_none());
-    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
-    assert_eq!(driver.storage().next_sender_msg_seq_num().get(), 2);
+    assert_eq!(driver.next_target(), 2);
+    assert_eq!(driver.next_sender(), 2);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].msg_seq_num(), 1);
-    assert_matches!(as_admin(&out[0]), AdminBase::Logon(logon) if logon.reset_seq_num_flag == Some(true));
+    assert_eq!(expect_logon(&out[0]).reset_seq_num_flag, Some(true));
 }
 
 #[test]
 fn exhausted_incoming_numbering_refuses_duplicates() {
     let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(SeqNum::MAX))
-        .unwrap();
+    driver.set_next_target(SeqNum::MAX);
 
     let mut msg = test_helpers::heartbeat(SeqNum::MAX, None);
     msg.set_sending_time(UtcTimestamp::now(TimePrecision::Nanos));
@@ -336,10 +244,7 @@ fn exhausted_incoming_numbering_refuses_duplicates() {
 
     let out = driver.step_input(msg);
 
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::SeqNumExhausted))
-    );
+    driver.assert_closing(SessionEndReason::SeqNumExhausted);
     assert_eq!(out.len(), 1);
     assert_msg_type(&out[0], MsgTypeBase::Logout);
 }
@@ -350,31 +255,17 @@ fn logon_ack_advertises_max_after_last_usable_incoming_number() {
         enable_next_expected_msg_seq_num: true,
         ..Default::default()
     });
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(SeqNum::MAX - 1))
-        .unwrap();
+    driver.set_next_target(SeqNum::MAX - 1);
 
-    let logon = test_helpers::logon_with_options(
-        SeqNum::MAX - 1,
-        fix_str!("TARGET"),
-        fix_str!("SENDER"),
-        30,
-        None,
-        Some(1),
-    );
-    let out = driver.step_input(logon);
+    let out = driver.step_input(inbound_logon_with(SeqNum::MAX - 1, 30, None, Some(1)));
 
     assert_eq!(out.len(), 2);
-    let AdminBase::Logon(logon_ack) = as_admin(&out[0]) else {
-        panic!("expected Logon ACK");
-    };
-    assert_eq!(logon_ack.next_expected_msg_seq_num, Some(SeqNum::MAX));
-    assert_msg_type(&out[1], MsgTypeBase::Logout);
     assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::SeqNumExhausted))
+        expect_logon(&out[0]).next_expected_msg_seq_num,
+        Some(SeqNum::MAX)
     );
+    assert_msg_type(&out[1], MsgTypeBase::Logout);
+    driver.assert_closing(SessionEndReason::SeqNumExhausted);
 }
 
 #[test]
@@ -383,111 +274,50 @@ fn logon_request_omits_tag_789_when_incoming_numbering_is_exhausted() {
         enable_next_expected_msg_seq_num: true,
         ..Default::default()
     });
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(SeqNum::MAX))
-        .unwrap();
+    driver.set_next_target(SeqNum::MAX);
 
     let out = driver.open_initiator(SessionStart::Resume);
-
     assert_eq!(out.len(), 1);
-    let AdminBase::Logon(logon) = as_admin(&out[0]) else {
-        panic!("expected Logon");
-    };
-    assert_eq!(logon.next_expected_msg_seq_num, None);
+    assert_eq!(expect_logon(&out[0]).next_expected_msg_seq_num, None);
 }
 
 #[test]
 fn outbound_send_stamps_last_usable_number_then_ends_the_session() {
     let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    driver
-        .storage_mut()
-        .set_next_sender_msg_seq_num(nz_seq(SeqNum::MAX - 2))
-        .unwrap();
+    driver.set_next_sender(SeqNum::MAX - 2);
 
     let out = driver.step_send(test_helpers::heartbeat_with_empty_header());
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].msg_seq_num(), SeqNum::MAX - 2);
-    assert_eq!(
-        driver.storage().next_sender_msg_seq_num().get(),
-        SeqNum::MAX - 1
-    );
+    assert_eq!(driver.next_sender(), SeqNum::MAX - 1);
     assert!(driver.session_end().is_none());
 
     let out = driver.step_send(test_helpers::heartbeat_with_empty_header());
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].msg_seq_num(), SeqNum::MAX - 1);
-    assert_eq!(
-        driver.storage().next_sender_msg_seq_num().get(),
-        SeqNum::MAX
-    );
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::SeqNumExhausted))
-    );
+    assert_eq!(driver.next_sender(), SeqNum::MAX);
+    driver.assert_closing(SessionEndReason::SeqNumExhausted);
 }
 
-#[test]
-fn outbound_send_refuses_a_pre_numbered_message_once_outgoing_numbering_is_exhausted() {
+#[rstest]
+#[case::exhausted_unstamped(SeqNum::MAX, None)]
+#[case::exhausted_prenumbered(SeqNum::MAX, Some(42))]
+#[case::unexhausted_prenumbered_max(1, Some(SeqNum::MAX))]
+fn outbound_send_refuses_when_numbering_exhausted_or_max(
+    #[case] initial_sender: SeqNum,
+    #[case] preset_seq: Option<SeqNum>,
+) {
     let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    driver
-        .storage_mut()
-        .set_next_sender_msg_seq_num(nz_seq(SeqNum::MAX))
-        .unwrap();
-
+    driver.set_next_sender(initial_sender);
     let mut msg = test_helpers::heartbeat_with_empty_header();
-    msg.set_msg_seq_num(42);
-    let out = driver.step_send(msg);
+    if let Some(seq) = preset_seq {
+        msg.set_msg_seq_num(seq);
+    }
 
-    assert!(out.is_empty());
+    assert!(driver.step_send(msg).is_empty());
     assert_eq!(driver.handler().admin_out_count(), 0);
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::SeqNumExhausted))
-    );
-    assert_eq!(
-        driver.storage().next_sender_msg_seq_num().get(),
-        SeqNum::MAX
-    );
-}
-
-#[test]
-fn outbound_send_refuses_pre_numbered_max_with_unexhausted_counter() {
-    let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    let mut msg = test_helpers::heartbeat_with_empty_header();
-    msg.set_msg_seq_num(SeqNum::MAX);
-
-    let out = driver.step_send(msg);
-
-    assert!(out.is_empty());
-    assert_eq!(driver.handler().admin_out_count(), 0);
-    assert_eq!(driver.storage().next_sender_msg_seq_num().get(), 1);
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::SeqNumExhausted))
-    );
-}
-
-#[test]
-fn outbound_send_refuses_to_stamp_once_outgoing_numbering_is_exhausted() {
-    let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    driver
-        .storage_mut()
-        .set_next_sender_msg_seq_num(nz_seq(SeqNum::MAX))
-        .unwrap();
-
-    let out = driver.step_send(test_helpers::heartbeat_with_empty_header());
-
-    assert!(out.is_empty());
-    assert_eq!(driver.handler().admin_out_count(), 0);
-    assert_eq!(
-        driver.storage().next_sender_msg_seq_num().get(),
-        SeqNum::MAX
-    );
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::SeqNumExhausted))
-    );
+    assert_eq!(driver.next_sender(), initial_sender);
+    driver.assert_closing(SessionEndReason::SeqNumExhausted);
 }
 
 #[test]
@@ -496,10 +326,7 @@ fn resend_gap_fill_for_last_usable_number_announces_max() {
         persist_messages: false,
         ..Default::default()
     });
-    driver
-        .storage_mut()
-        .set_next_sender_msg_seq_num(nz_seq(SeqNum::MAX))
-        .unwrap();
+    driver.set_next_sender(SeqNum::MAX);
 
     let out = driver.step_input(test_helpers::resend_request(
         1,
@@ -508,95 +335,37 @@ fn resend_gap_fill_for_last_usable_number_announces_max() {
     ));
 
     assert_eq!(out.len(), 1);
-    assert_eq!(out[0].msg_seq_num(), SeqNum::MAX - 1);
-    assert_matches!(as_admin(&out[0]), AdminBase::SequenceReset(sr)
-        if sr.gap_fill_flag == Some(true) && sr.new_seq_no == SeqNum::MAX);
+    assert_gap_fill(&out[0], SeqNum::MAX - 1, SeqNum::MAX);
     assert!(driver.session_end().is_none());
 }
 
-/// The one message that can use up the incoming numbering before the session
-/// is established: a peer `Logout<5>` at `SeqNum::MAX - 1`, which `LogonSent`
-/// admits. The Logout response is staged by the handler, so the peer is
-/// answered rather than dropped on - the `Established` guard on the
-/// exhaustion reaction never gets to suppress anything.
+/// A peer `Logout<5>` at `SeqNum::MAX - 1` in `LogonSent` is still answered
+/// with one `Logout<5>` and waits for peer close.
 #[test]
 fn peer_logout_at_last_usable_number_before_establishment_is_still_answered() {
     let mut driver = EngineDriver::new(SessionSettings::default());
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(SeqNum::MAX - 1))
-        .unwrap();
+    driver.set_next_target(SeqNum::MAX - 1);
     let _ = driver.open_initiator(SessionStart::Resume);
 
     let out = driver.step_input(test_helpers::logout(SeqNum::MAX - 1));
 
     assert_matches!(driver.peer_close_wait(), Some(Some(_)));
-    assert_eq!(
-        driver.storage().next_target_msg_seq_num().get(),
-        SeqNum::MAX
-    );
-    // Exactly one answering Logout, no second Logout, and no bare drop.
+    assert_eq!(driver.next_target(), SeqNum::MAX);
     assert_eq!(out.len(), 1);
     assert_msg_type(&out[0], MsgTypeBase::Logout);
     assert!(driver.session_end().is_none());
 }
 
-/// Scenario 1S(d) / 1B(d): a `Logon<A>` missing `OrigSendingTime(122)` on a
-/// `PossDupFlag=Y` header draws `Reject<3>` + `Logout<5>` and disconnects with
-/// `InvalidLogonState`. When that Reject also consumes the last incoming
-/// number (`SeqNum::MAX - 1`), the ceiling check must not emit a second
-/// `Logout<5>` or overwrite the Logon refusal reason.
-#[rstest]
-fn malformed_logon_that_exhausts_the_numbering_still_gets_a_logout(
-    #[values(false, true)] initiator: bool,
-) {
-    let mut driver = EngineDriver::new(SessionSettings::default());
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(SeqNum::MAX - 1))
-        .unwrap();
-    if initiator {
-        let _ = driver.open_initiator(SessionStart::Resume);
-    }
-
-    let mut logon = test_helpers::logon(SeqNum::MAX - 1, fix_str!("TARGET"), fix_str!("SENDER"));
-    logon.set_poss_dup_flag(Some(true));
-
-    let out = driver.step_input(logon);
-    assert_eq!(
-        driver.storage().next_target_msg_seq_num().get(),
-        SeqNum::MAX,
-        "the Reject consumed the last incoming sequence number"
-    );
-
-    assert_eq!(
-        out.len(),
-        2,
-        "Scenario 1S(d) / 1B(d) mandates one Logout after the Reject"
-    );
-    assert_msg_type(&out[0], MsgTypeBase::Reject);
-    assert_msg_type(&out[1], MsgTypeBase::Logout);
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
-    );
-}
-
-/// Exhausting the numbering while stamping a farewell the session had already
-/// decided to send is a consequence of the teardown, not its cause. Reporting
-/// `SeqNumExhausted` would displace the reason that actually ended the session.
+/// Exhausting the numbering while stamping a farewell does not displace the
+/// reason that actually ended the session.
 #[test]
 fn exhaustion_while_stamping_a_farewell_does_not_displace_the_real_reason() {
     let mut driver = EngineDriver::logged_on(SessionSettings {
         auto_disconnect_after_no_heartbeat: const { NonZeroU8::new(1).unwrap() },
         ..Default::default()
     });
-    driver
-        .storage_mut()
-        .set_next_sender_msg_seq_num(nz_seq(SeqNum::MAX - 2))
-        .unwrap();
+    driver.set_next_sender(SeqNum::MAX - 2);
 
-    // First timeout sends TestRequest at MAX - 2; second timeout sends Logout at MAX - 1.
     let probe = driver.step_timeout(TimeoutEvent::Input);
     assert_eq!(probe.len(), 1);
     assert_msg_type(&probe[0], MsgTypeBase::TestRequest);
@@ -606,51 +375,23 @@ fn exhaustion_while_stamping_a_farewell_does_not_displace_the_real_reason() {
     assert_eq!(farewell.len(), 1);
     assert_msg_type(&farewell[0], MsgTypeBase::Logout);
     assert_eq!(farewell[0].msg_seq_num(), SeqNum::MAX - 1);
-    assert_eq!(
-        driver.storage().next_sender_msg_seq_num().get(),
-        SeqNum::MAX
-    );
-
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::HeartbeatTimeout)),
-        "the heartbeat timeout ended this session, not the ceiling"
-    );
+    assert_eq!(driver.next_sender(), SeqNum::MAX);
+    driver.assert_closing(SessionEndReason::HeartbeatTimeout);
 }
 
-/// The mirror image: the numbering runs out first, and only then does a peer
-/// `Logout<5>` arrive. The exhaustion stands as the reason. It is also the
-/// truthful one - our answering Logout cannot be numbered, so no logout
-/// exchange takes place.
+/// Mirror image: if numbering runs out first, a later peer `Logout<5>` cannot
+/// displace `SeqNumExhausted` and produces no unnumberable answering `Logout`.
 #[test]
 fn a_peer_logout_after_exhaustion_does_not_displace_the_real_reason() {
     let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    driver
-        .storage_mut()
-        .set_next_sender_msg_seq_num(nz_seq(SeqNum::MAX - 1))
-        .unwrap();
+    driver.set_next_sender(SeqNum::MAX - 1);
 
-    // Stamping an ordinary Heartbeat consumes the last sequence number.
     let hb = driver.step_timeout(TimeoutEvent::Output);
     assert_eq!(hb.len(), 1);
     assert_eq!(hb[0].msg_seq_num(), SeqNum::MAX - 1);
-    assert_eq!(
-        driver.storage().next_sender_msg_seq_num().get(),
-        SeqNum::MAX
-    );
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::SeqNumExhausted))
-    );
+    assert_eq!(driver.next_sender(), SeqNum::MAX);
+    driver.assert_closing(SessionEndReason::SeqNumExhausted);
 
-    let out = driver.step_input(test_helpers::logout(1));
-    assert!(
-        out.is_empty(),
-        "no sequence number remains for an answering Logout"
-    );
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::SeqNumExhausted)),
-        "the ceiling ended this session before the peer's Logout was seen"
-    );
+    assert!(driver.step_input(test_helpers::logout(1)).is_empty());
+    driver.assert_closing(SessionEndReason::SeqNumExhausted);
 }

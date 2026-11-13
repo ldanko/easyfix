@@ -6,196 +6,115 @@ use std::{
 
 use easyfix_core::{
     base_messages::{AdminBase, MsgTypeBase},
-    basic_types::{FixString, Int},
+    basic_types::Int,
     fix_str,
 };
 use rstest::rstest;
 use tokio::time;
 
-use super::support::{EngineDriver, TimeoutEvent, assert_msg_type};
+use super::support::{
+    EngineDriver, TimeoutEvent, assert_msg_type, expect_logout, expect_test_request, inbound_logon,
+    inbound_logon_with, request_reset_probe,
+};
 use crate::{
-    application::{EndContext, SessionEndReason, Termination, TimeoutKind},
+    application::{SessionEndReason, Termination, TimeoutKind},
     initiator::SessionStart,
     io::ControlMsg,
-    messages_storage::MessagesStorage,
     settings::SessionSettings,
     test_helpers::{self, as_admin},
 };
 
-// --- Heartbeat ---
+// --- Heartbeat & TestRequest ---
 
 #[test]
 fn on_heartbeat_normal() {
     let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    let out = driver.step_input(test_helpers::heartbeat(1, None));
-    assert!(out.is_empty());
-    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
-}
-
-#[test]
-fn on_heartbeat_matching_grace_period() {
-    let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    // First timeout sends a TestRequest probe.
-    let out = driver.step_timeout(TimeoutEvent::Input);
-    assert_eq!(out.len(), 1);
-    let AdminBase::TestRequest(ref tr) = as_admin(&out[0]) else {
-        panic!("expected TestRequest");
-    };
-    let test_req_id = tr.test_req_id.clone().into_owned();
-
-    // Matching Heartbeat clears the outstanding probe.
-    let out = driver.step_input(test_helpers::heartbeat(1, Some(test_req_id)));
-    assert!(out.is_empty());
-
-    // Next timeout probes again instead of escalating to Logout.
-    let out = driver.step_timeout(TimeoutEvent::Input);
-    assert_eq!(out.len(), 1);
-    assert_msg_type(&out[0], MsgTypeBase::TestRequest);
-    assert!(driver.session_end().is_none());
-}
-
-#[test]
-fn on_heartbeat_non_matching_grace_period() {
-    let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    let out = driver.step_timeout(TimeoutEvent::Input);
-    assert_eq!(out.len(), 1);
-    assert_msg_type(&out[0], MsgTypeBase::TestRequest);
-
-    // Heartbeat with a different TestReqID leaves the probe outstanding.
-    let out = driver.step_input(test_helpers::heartbeat(
-        1,
-        Some(fix_str!("WRONG_ID").to_owned()),
-    ));
-    assert!(out.is_empty());
-
-    // Next timeout escalates to Logout because the probe was never answered.
-    let out = driver.step_timeout(TimeoutEvent::Input);
-    assert_eq!(out.len(), 1);
-    assert_msg_type(&out[0], MsgTypeBase::Logout);
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::HeartbeatTimeout))
+    assert!(
+        driver
+            .step_input(test_helpers::heartbeat(1, None))
+            .is_empty()
     );
+    assert_eq!(driver.next_target(), 2);
 }
 
-// --- TestRequest ---
+#[rstest]
+#[case::matching_id(true, true, false)]
+#[case::wrong_id_verified(true, false, true)]
+#[case::wrong_id_unverified(false, false, false)]
+fn grace_period_heartbeat_verification(
+    #[case] verify_id: bool,
+    #[case] matching_id: bool,
+    #[case] expects_logout: bool,
+) {
+    let mut driver = EngineDriver::logged_on(SessionSettings {
+        verify_test_request_id: verify_id,
+        ..Default::default()
+    });
+    let out = driver.step_timeout(TimeoutEvent::Input);
+    assert_eq!(out.len(), 1);
+    let probe_id = expect_test_request(&out[0]).test_req_id.into_owned();
+    let reply_id = if matching_id {
+        probe_id
+    } else {
+        fix_str!("WRONG_ID").to_owned()
+    };
+
+    assert!(
+        driver
+            .step_input(test_helpers::heartbeat(1, Some(reply_id)))
+            .is_empty()
+    );
+
+    let out = driver.step_timeout(TimeoutEvent::Input);
+    assert_eq!(out.len(), 1);
+    if expects_logout {
+        assert_msg_type(&out[0], MsgTypeBase::Logout);
+        driver.assert_closing(SessionEndReason::HeartbeatTimeout);
+    } else {
+        assert_msg_type(&out[0], MsgTypeBase::TestRequest);
+        assert!(driver.session_end().is_none());
+    }
+}
 
 #[test]
 fn on_test_request_normal() {
     let mut driver = EngineDriver::logged_on(SessionSettings::default());
     let out = driver.step_input(test_helpers::test_request(1, fix_str!("REQ001")));
-    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
+    assert_eq!(driver.next_target(), 2);
 
     assert_eq!(out.len(), 1);
-    assert_msg_type(&out[0], MsgTypeBase::Heartbeat);
-    let AdminBase::Heartbeat(hb) = as_admin(&out[0]) else {
-        panic!("expected Heartbeat");
-    };
-    assert_eq!(hb.test_req_id.as_deref(), Some(fix_str!("REQ001")));
-}
-
-#[test]
-fn on_input_timeout_first_call_sends_test_request() {
-    let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    let out = driver.step_timeout(TimeoutEvent::Input);
-
-    assert_eq!(out.len(), 1);
-    assert_msg_type(&out[0], MsgTypeBase::TestRequest);
-    let AdminBase::TestRequest(tr) = as_admin(&out[0]) else {
-        panic!("expected TestRequest");
-    };
-    assert!(!tr.test_req_id.is_empty());
-    assert!(driver.session_end().is_none());
-}
-
-#[test]
-fn on_input_timeout_grace_period_exceeded_sends_logout() {
-    // Default posture = the spec's letter (FIX Session Layer 4.5.5): a
-    // single unanswered TestRequest probe terminates the session with
-    // Logout + Text.
-    let mut driver = EngineDriver::logged_on(SessionSettings::default());
-
-    // First timeout: sends TestRequest.
-    let out = driver.step_timeout(TimeoutEvent::Input);
-    assert_eq!(out.len(), 1);
-    assert_msg_type(&out[0], MsgTypeBase::TestRequest);
-    assert!(driver.session_end().is_none());
-
-    // Second timeout: probe unanswered (count=1 >= limit=1), sends Logout.
-    let out = driver.step_timeout(TimeoutEvent::Input);
-    assert_eq!(out.len(), 1);
-    assert_msg_type(&out[0], MsgTypeBase::Logout);
-    let AdminBase::Logout(logout) = as_admin(&out[0]) else {
-        panic!("expected Logout");
-    };
-    assert!(
-        logout.text.is_some(),
-        "Logout should contain text explaining the timeout"
-    );
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::HeartbeatTimeout))
+    assert_matches!(
+        as_admin(&out[0]),
+        AdminBase::Heartbeat(hb) if hb.test_req_id.as_deref() == Some(fix_str!("REQ001"))
     );
 }
 
-#[test]
-fn on_input_timeout_extra_probe_when_configured() {
-    // Operator-configured leniency: two probes before giving up.
-    let mut driver = EngineDriver::logged_on(SessionSettings {
-        auto_disconnect_after_no_heartbeat: const { NonZeroU8::new(2).unwrap() },
-        ..Default::default()
-    });
+/// FIX Session Layer 4.5.5: input timeouts send `TestRequest` probes up to
+/// `auto_disconnect_after_no_heartbeat`, then escalate to `Logout` with `Text`.
+#[rstest]
+#[case::default_limit(None, 1)]
+#[case::extra_probe(Some(2), 2)]
+fn input_timeout_probes_up_to_limit_then_logs_out(
+    #[case] configured_limit: Option<u8>,
+    #[case] expected_probes: u8,
+) {
+    let mut settings = SessionSettings::default();
+    if let Some(limit) = configured_limit {
+        settings.auto_disconnect_after_no_heartbeat = NonZeroU8::new(limit).unwrap();
+    }
+    let mut driver = EngineDriver::logged_on(settings);
 
-    // First timeout: sends TestRequest.
-    let out = driver.step_timeout(TimeoutEvent::Input);
-    assert_eq!(out.len(), 1);
-    assert_msg_type(&out[0], MsgTypeBase::TestRequest);
-    assert!(driver.session_end().is_none());
-
-    // Second timeout: sends another TestRequest (count=2, limit=2, not yet exceeded).
-    let out = driver.step_timeout(TimeoutEvent::Input);
-    assert_eq!(out.len(), 1);
-    assert_msg_type(&out[0], MsgTypeBase::TestRequest);
-    assert!(driver.session_end().is_none());
-
-    // Third timeout: grace period exceeded (count=2 >= limit=2), sends Logout.
-    let out = driver.step_timeout(TimeoutEvent::Input);
-    assert_eq!(out.len(), 1);
-    assert_msg_type(&out[0], MsgTypeBase::Logout);
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::HeartbeatTimeout))
-    );
-}
-
-#[test]
-fn on_input_timeout_unverified_heartbeat_keeps_session_alive() {
-    // Nothing but `process_heartbeat` and `process_logon` shrinks the grace
-    // set. A session that skipped it with verification off would escalate to
-    // Logout at the next timeout even though the peer had answered - and
-    // repeat that after every reconnect.
-    let mut driver = EngineDriver::logged_on(SessionSettings {
-        verify_test_request_id: false,
-        ..Default::default()
-    });
+    for _ in 0..expected_probes {
+        let out = driver.step_timeout(TimeoutEvent::Input);
+        assert_eq!(out.len(), 1);
+        assert!(!expect_test_request(&out[0]).test_req_id.is_empty());
+        assert!(driver.session_end().is_none());
+    }
 
     let out = driver.step_timeout(TimeoutEvent::Input);
     assert_eq!(out.len(), 1);
-    assert_msg_type(&out[0], MsgTypeBase::TestRequest);
-
-    // The peer answers with an id matching nothing, which is the case this
-    // mode exists for.
-    let out = driver.step_input(test_helpers::heartbeat(
-        1,
-        Some(fix_str!("WRONG_ID").to_owned()),
-    ));
-    assert!(out.is_empty());
-
-    // Next timeout probes again instead of logging out.
-    let out = driver.step_timeout(TimeoutEvent::Input);
-    assert_eq!(out.len(), 1);
-    assert_msg_type(&out[0], MsgTypeBase::TestRequest);
-    assert!(driver.session_end().is_none());
+    assert!(expect_logout(&out[0]).text.is_some());
+    driver.assert_closing(SessionEndReason::HeartbeatTimeout);
 }
 
 #[test]
@@ -204,20 +123,11 @@ fn on_output_timeout_sends_heartbeat_without_test_req_id() {
     let out = driver.step_timeout(TimeoutEvent::Output);
 
     assert_eq!(out.len(), 1);
-    assert_msg_type(&out[0], MsgTypeBase::Heartbeat);
-    let AdminBase::Heartbeat(hb) = as_admin(&out[0]) else {
-        panic!("expected Heartbeat");
-    };
-    assert!(hb.test_req_id.is_none());
+    assert_matches!(as_admin(&out[0]), AdminBase::Heartbeat(hb) if hb.test_req_id.is_none());
 }
 
-/// Neither keep-alive timer may put a message on the wire before the handshake
-/// completes. A `TestRequest<1>` or `Heartbeat<0>` sent while the initiator is
-/// still awaiting its Logon response asks a peer to answer for a session that
-/// does not exist yet - and if our own `Logon<A>` never reached that peer, the
-/// probe arrives as its first message, which puts us straight on its disconnect
-/// path (FIX Session Layer Section 4.3.1; Test Cases Scenario 2S). An unanswered Logon
-/// is the handshake deadline's job.
+/// Keep-alive timers stay silent while awaiting the peer's Logon response
+/// (Section 4.3.1, Scenario 2S) and start fresh once established.
 #[test]
 fn keep_alive_timers_are_silent_while_awaiting_the_logon_response() {
     let mut driver = EngineDriver::new(SessionSettings::default());
@@ -225,27 +135,11 @@ fn keep_alive_timers_are_silent_while_awaiting_the_logon_response() {
     assert_eq!(out.len(), 1);
     assert_msg_type(&out[0], MsgTypeBase::Logon);
 
-    assert!(
-        driver.step_timeout(TimeoutEvent::Input).is_empty(),
-        "nothing may follow the Logon request until the peer answers it"
-    );
-    assert!(
-        driver.step_timeout(TimeoutEvent::Output).is_empty(),
-        "nothing may follow the Logon request until the peer answers it"
-    );
+    assert!(driver.step_timeout(TimeoutEvent::Input).is_empty());
+    assert!(driver.step_timeout(TimeoutEvent::Output).is_empty());
     assert!(driver.session_end().is_none());
 
-    // Once established, the first input timeout still starts a fresh probe
-    // rather than escalating - proving nothing was registered pre-logon.
-    assert!(
-        driver
-            .step_input(test_helpers::logon(
-                1,
-                fix_str!("TARGET"),
-                fix_str!("SENDER")
-            ))
-            .is_empty()
-    );
+    assert!(driver.step_input(inbound_logon(1)).is_empty());
     let out = driver.step_timeout(TimeoutEvent::Input);
     assert_eq!(out.len(), 1);
     assert_msg_type(&out[0], MsgTypeBase::TestRequest);
@@ -253,20 +147,6 @@ fn keep_alive_timers_are_silent_while_awaiting_the_logon_response() {
 }
 
 // --- Timers & deadlines ---
-
-const LOGOUT_WAIT: ControlMsg = ControlMsg::Logout {
-    session_status: None,
-    text: None,
-    disconnect: false,
-};
-
-fn start_reset_probe(driver: &mut EngineDriver) -> FixString {
-    let out = driver.step_control(ControlMsg::ResetRunningSession);
-    let AdminBase::TestRequest(tr) = as_admin(&out[0]) else {
-        panic!("expected reset probe TestRequest");
-    };
-    tr.test_req_id.clone().into_owned()
-}
 
 #[rstest]
 #[case(1, Duration::from_millis(1200))]
@@ -285,8 +165,7 @@ async fn input_timeout_scales_cleanly_without_float_loss(
     let start = driver.now();
     assert_eq!(driver.next_deadline(), Some(start + interval));
 
-    // Firing outbound heartbeat rearms `outbound_idle` to `2 * interval`,
-    // exposing the exact `1.2 * interval` inbound silence deadline.
+    // Firing outbound heartbeat rearms outbound_idle to 2*interval, exposing 1.2*interval.
     time::advance(interval).await;
     let out = driver.poll_timeouts();
     assert_msg_type(&out[0], MsgTypeBase::Heartbeat);
@@ -310,16 +189,8 @@ async fn overflowing_budgets_and_huge_heart_bt_int_leave_deadlines_unarmed() {
     assert!(driver.next_deadline().is_none());
     assert!(driver.poll_timeouts().is_empty());
 
-    // Adopting `HeartBtInt = Int::MAX` must compute `1.2 * interval` without
-    // intermediate overflow and leave keep-alive deadlines unarmed.
-    let out = driver.step_input(test_helpers::logon_with_options(
-        1,
-        fix_str!("TARGET"),
-        fix_str!("SENDER"),
-        Int::MAX,
-        None,
-        None,
-    ));
+    // HeartBtInt = Int::MAX computes 1.2*interval without overflow and stays unarmed.
+    let out = driver.step_input(inbound_logon_with(1, Int::MAX, None, None));
     assert_eq!(out.len(), 1);
     assert!(driver.next_deadline().is_none());
     assert!(driver.poll_timeouts().is_empty());
@@ -329,7 +200,7 @@ async fn overflowing_budgets_and_huge_heart_bt_int_leave_deadlines_unarmed() {
     assert!(driver.next_deadline().is_none());
     let _ = driver.step_input(test_helpers::sequence_reset(2, 4, true));
 
-    let probe_id = start_reset_probe(&mut driver);
+    let probe_id = request_reset_probe(&mut driver);
     assert!(driver.next_deadline().is_none());
     let out = driver.step_input(test_helpers::heartbeat(4, Some(probe_id)));
     assert_msg_type(&out[0], MsgTypeBase::Logon);
@@ -346,13 +217,10 @@ async fn grace_deadline_ignores_ordinary_input_and_restores_idle_when_answered()
 
     time::advance(Duration::from_secs(12)).await;
     let out = driver.poll_timeouts();
-    let AdminBase::TestRequest(tr) = as_admin(&out[0]) else {
-        panic!("expected TestRequest probe");
-    };
-    let probe_id = tr.test_req_id.clone().into_owned();
+    let probe_id = expect_test_request(&out[0]).test_req_id.into_owned();
     let expected_grace = start + Duration::from_secs(24);
 
-    // Ordinary application traffic during grace must not postpone `expected_grace`.
+    // Ordinary application traffic during grace must not postpone expected_grace.
     time::advance(Duration::from_secs(5)).await;
     assert!(
         driver
@@ -360,15 +228,13 @@ async fn grace_deadline_ignores_ordinary_input_and_restores_idle_when_answered()
             .is_empty()
     );
 
-    // Advance past the 22s outbound heartbeat (`12s` probe write + `10s`) so
-    // `next_deadline()` directly exposes the unchanged 24s grace deadline.
     time::advance(Duration::from_secs(5)).await;
     let out = driver.poll_timeouts();
     assert_eq!(out.len(), 1);
     assert_msg_type(&out[0], MsgTypeBase::Heartbeat);
     assert_eq!(driver.next_deadline(), Some(expected_grace));
 
-    // Answering the probe re-anchors inbound silence to `now + 12s`.
+    // Answering the probe re-anchors inbound silence to now + 12s.
     time::advance(Duration::from_secs(1)).await;
     let answered_at = driver.now();
     assert!(
@@ -420,8 +286,6 @@ async fn zero_duration_one_shot_budgets_disarm_on_expiry_without_hot_looping() {
     assert!(logon_driver.session_end().is_some());
     assert!(logon_driver.next_deadline().is_none());
 
-    // Recovery, reset preparation, and local Logout expire on the immediate
-    // post-action check and disarm (`next_deadline() == None`) without hot-looping.
     let mut recovery_driver = EngineDriver::logged_on(zero_settings.clone());
     let out = recovery_driver.step_input(test_helpers::heartbeat(3, None));
     assert_eq!(out.len(), 2);
@@ -435,8 +299,7 @@ async fn zero_duration_one_shot_budgets_disarm_on_expiry_without_hot_looping() {
     assert!(reset_driver.next_deadline().is_none());
 
     let mut logout_driver = EngineDriver::logged_on(zero_settings.clone());
-    let out = logout_driver.step_control(LOGOUT_WAIT);
-    assert_eq!(out.len(), 1);
+    assert_eq!(logout_driver.step_logout(false).len(), 1);
     assert_matches!(
         logout_driver.session_end().map(|e| &e.termination),
         Some(Termination::Timeout(TimeoutKind::LogoutResponse))
@@ -465,17 +328,17 @@ async fn reset_and_logout_transitions_preserve_keep_alive_invariants_on_clock() 
         auto_disconnect_after_no_logon_response: Duration::from_secs(10),
         ..Default::default()
     });
-    let probe_id = start_reset_probe(&mut driver);
+    let probe_id = request_reset_probe(&mut driver);
     let probe_started = driver.now();
     let _ = driver.step_input(test_helpers::new_order_single(3));
 
-    // `AwaitingProbe` holds inbound TestRequests while keeping outbound Heartbeats live.
+    // AwaitingProbe holds inbound TestRequests while keeping outbound Heartbeats live.
     time::advance(Duration::from_secs(2)).await;
     let out = driver.poll_timeouts();
     assert_eq!(out.len(), 1);
     assert_msg_type(&out[0], MsgTypeBase::Heartbeat);
 
-    // `ProbeSatisfied` holds outbound Heartbeats too; closing the gap enters `ResetSent` (10s).
+    // ProbeSatisfied holds outbound Heartbeats too; closing the gap enters ResetSent (10s).
     let _ = driver.step_input(test_helpers::heartbeat(1, Some(probe_id)));
     assert_eq!(
         driver.next_deadline(),
@@ -488,8 +351,8 @@ async fn reset_and_logout_transitions_preserve_keep_alive_invariants_on_clock() 
         Some(driver.now() + Duration::from_secs(10))
     );
 
-    // `Established -> LogoutSent` preserves an already-running inbound deadline,
-    // while `ProbeSatisfied -> LogoutSent` restores held keep-alive deadlines.
+    // Established -> LogoutSent preserves an already-running inbound deadline,
+    // while ProbeSatisfied -> LogoutSent restores held keep-alive deadlines.
     let mut active = EngineDriver::logged_on(SessionSettings {
         heartbeat_interval: NonZeroU16::new(10),
         auto_disconnect_after_no_logout: Duration::from_secs(30),
@@ -497,7 +360,7 @@ async fn reset_and_logout_transitions_preserve_keep_alive_invariants_on_clock() 
     });
     let start = active.now();
     time::advance(Duration::from_secs(5)).await;
-    let _ = active.step_control(LOGOUT_WAIT);
+    let _ = active.step_logout(false);
     assert_eq!(
         active.next_deadline(),
         Some(start + Duration::from_secs(12))
@@ -510,11 +373,11 @@ async fn reset_and_logout_transitions_preserve_keep_alive_invariants_on_clock() 
         auto_disconnect_after_no_logout: Duration::from_secs(30),
         ..Default::default()
     });
-    let probe_id = start_reset_probe(&mut held);
+    let probe_id = request_reset_probe(&mut held);
     let _ = held.step_input(test_helpers::new_order_single(3));
     let _ = held.step_input(test_helpers::heartbeat(1, Some(probe_id)));
     let logout_at = held.now();
-    let _ = held.step_control(LOGOUT_WAIT);
+    let _ = held.step_logout(false);
     assert_eq!(
         held.next_deadline(),
         Some(logout_at + Duration::from_secs(1))
@@ -530,46 +393,32 @@ async fn reset_and_logout_transitions_preserve_keep_alive_invariants_on_clock() 
 
 #[tokio::test(start_paused = true)]
 async fn send_grace_grants_one_lag_window_after_held_sends_resume() {
-    let lag = Duration::from_secs(5);
     let lag_settings = SessionSettings {
-        max_outbound_lag: Some(lag),
+        max_outbound_lag: Some(Duration::from_secs(5)),
         ..Default::default()
     };
 
     let mut immediate = EngineDriver::logged_on(lag_settings.clone());
     assert!(immediate.check_slow_consumer(1, Some(Duration::from_secs(6))));
-    assert_eq!(
-        immediate.session_end().map(|e| e.context),
-        Some(EndContext::Closing(SessionEndReason::SlowConsumer))
-    );
+    immediate.assert_closing(SessionEndReason::SlowConsumer);
     assert!(
         !EngineDriver::logged_on(SessionSettings::default())
             .check_slow_consumer(1, Some(Duration::from_secs(60)))
     );
 
     let mut driver = EngineDriver::logged_on(lag_settings);
-    let probe_id = start_reset_probe(&mut driver);
+    let probe_id = request_reset_probe(&mut driver);
     assert!(!driver.check_slow_consumer(1, Some(Duration::from_secs(20))));
     time::advance(Duration::from_secs(20)).await;
     assert!(!driver.check_slow_consumer(1, Some(Duration::from_secs(40))));
 
     let _ = driver.step_input(test_helpers::heartbeat(1, Some(probe_id)));
-    let _ = driver.step_input(test_helpers::logon_with_options(
-        1,
-        fix_str!("TARGET"),
-        fix_str!("SENDER"),
-        30,
-        Some(true),
-        None,
-    ));
+    let _ = driver.step_input(inbound_logon_with(1, 30, Some(true), None));
 
     assert!(!driver.check_slow_consumer(1, Some(Duration::from_secs(40))));
     time::advance(Duration::from_secs(4)).await;
     assert!(!driver.check_slow_consumer(1, Some(Duration::from_secs(44))));
     time::advance(Duration::from_secs(1)).await;
     assert!(driver.check_slow_consumer(1, Some(Duration::from_secs(45))));
-    assert_eq!(
-        driver.session_end().map(|e| e.context),
-        Some(EndContext::Closing(SessionEndReason::SlowConsumer))
-    );
+    driver.assert_closing(SessionEndReason::SlowConsumer);
 }

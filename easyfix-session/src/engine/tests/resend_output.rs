@@ -1,7 +1,6 @@
 use std::assert_matches;
 
 use easyfix_core::{
-    base_messages::{AdminBase, MsgTypeBase},
     basic_types::{TimePrecision, Utc},
     fix_str,
     message::{HeaderAccess, SessionMessage},
@@ -9,20 +8,18 @@ use easyfix_core::{
 use easyfix_test_messages::{Body, Message};
 use rstest::rstest;
 
-use super::support::{EngineDriver, assert_msg_type};
+use super::support::{EngineDriver, assert_gap_fill};
 use crate::{
-    application::{EndContext, SessionEndReason},
+    application::SessionEndReason,
     engine::validate_gap_fill_fits,
     messages_storage::{InMemoryStorage, MessagesStorage},
     settings::SessionSettings,
-    test_helpers::{self, as_admin, nz_len, nz_seq, serialize_message, timestamp_offset_secs},
+    test_helpers::{self, nz_len, nz_seq, serialize_message, timestamp_offset_secs},
 };
 
 /// Session Layer Section 4.8.5: Logon, Logout, ResendRequest, Heartbeat,
-/// TestRequest and SequenceReset are never retransmitted - each is gap
-/// filled - while "Reject(35=3) and XMLnonFIX(35=n) are the only session
-/// messages which may be retransmitted", so Reject goes out again like an
-/// application message.
+/// TestRequest, and SequenceReset are gap-filled on resend, while Reject(35=3)
+/// and application messages are retransmitted.
 #[rstest]
 #[case::heartbeat("Heartbeat", test_helpers::heartbeat(1, None), true)]
 #[case::test_request("TestRequest", test_helpers::test_request(1, fix_str!("REQ")), true)]
@@ -47,22 +44,12 @@ fn resend_as_gap_fill_covers_every_admin_message_but_reject(
             Ok(raw.len())
         })
         .unwrap();
-    driver
-        .storage_mut()
-        .set_next_sender_msg_seq_num(nz_seq(2))
-        .unwrap();
+    driver.set_next_sender(2);
 
     let out = driver.step_input(test_helpers::resend_request(1, 1, 1));
     assert_eq!(out.len(), 1, "{name}");
     if gap_fill {
-        assert_msg_type(&out[0], MsgTypeBase::SequenceReset);
-        let AdminBase::SequenceReset(sr) = as_admin(&out[0]) else {
-            panic!("{name}: expected SequenceReset-GapFill");
-        };
-        assert_eq!(sr.gap_fill_flag, Some(true), "{name}");
-        assert_eq!(sr.new_seq_no, 2, "{name}");
-        assert_eq!(out[0].msg_seq_num(), 1, "{name}");
-        assert_eq!(out[0].poss_dup_flag(), Some(true), "{name}");
+        assert_gap_fill(&out[0], 1, 2);
     } else {
         assert_eq!(SessionMessage::msg_type(&out[0]), expected_type, "{name}");
         assert_eq!(out[0].msg_seq_num(), 1, "{name}");
@@ -81,24 +68,20 @@ fn corrupt_history_is_fatal_without_gap_fill() {
             Ok(corrupt.len())
         })
         .unwrap();
-    driver
-        .storage_mut()
-        .set_next_sender_msg_seq_num(nz_seq(2))
-        .unwrap();
+    driver.set_next_sender(2);
 
-    let out = driver.step_input(test_helpers::resend_request(1, 1, 1));
-    assert!(out.is_empty());
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::StorageError))
+    assert!(
+        driver
+            .step_input(test_helpers::resend_request(1, 1, 1))
+            .is_empty()
     );
+    driver.assert_closing(SessionEndReason::StorageError);
 }
 
 #[test]
 fn replay_serialization_failure_is_fatal_without_gap_fill() {
     let mut source = EngineDriver::logged_on(SessionSettings::default());
-    let sent = source.step_send(test_helpers::new_order_single_with_empty_header());
-    assert_eq!(sent.len(), 1);
+    assert_eq!(source.send_app_order().len(), 1);
     let storage: InMemoryStorage = source.into_storage();
 
     // Replay into a driver with max_message_size too small for the stored order.
@@ -109,12 +92,12 @@ fn replay_serialization_failure_is_fatal_without_gap_fill() {
         },
         storage,
     );
-    let out = driver.step_input(test_helpers::resend_request(1, 1, 1));
-    assert!(out.is_empty());
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::StorageError))
+    assert!(
+        driver
+            .step_input(test_helpers::resend_request(1, 1, 1))
+            .is_empty()
     );
+    driver.assert_closing(SessionEndReason::StorageError);
 }
 
 #[test]
@@ -123,64 +106,33 @@ fn consecutive_admin_messages_collapse_into_single_gap_fill() {
         persist_messages: false,
         ..Default::default()
     });
-    driver
-        .storage_mut()
-        .set_next_sender_msg_seq_num(nz_seq(5))
-        .unwrap();
+    driver.set_next_sender(5);
 
     let out = driver.step_input(test_helpers::resend_request(1, 3, 4));
-
     assert_eq!(out.len(), 1);
-    assert_msg_type(&out[0], MsgTypeBase::SequenceReset);
-    let AdminBase::SequenceReset(sr) = as_admin(&out[0]) else {
-        panic!("expected SequenceReset");
-    };
-    assert_eq!(sr.gap_fill_flag, Some(true));
-    assert_eq!(sr.new_seq_no, 5); // end(4) + 1
-    assert_eq!(out[0].msg_seq_num(), 3); // begin
-    assert_eq!(out[0].poss_dup_flag(), Some(true));
+    assert_gap_fill(&out[0], 3, 5);
 }
 
-/// A retransmission goes out with `PossDupFlag(43)=Y`, the original
-/// `SendingTime(52)` moved into `OrigSendingTime(122)`, and a fresh
-/// `SendingTime` (FIX Session Layer Section 4.8.4). The original is stamped a minute
-/// in the past so that a retransmission that kept it would fail - at equal
-/// stamps a `>=` proves nothing.
+/// Retransmission sets `PossDupFlag(43)=Y`, moves original `SendingTime(52)` to
+/// `OrigSendingTime(122)`, and restamps `SendingTime` (Section 4.8.4).
 #[test]
 fn resend_sets_poss_dup_and_orig_sending_time() {
     let mut driver = EngineDriver::logged_on(SessionSettings::default());
     let original_sending_time = timestamp_offset_secs(-60);
     let mut original = test_helpers::new_order_single_with_empty_header();
     original.set_sending_time(original_sending_time);
-    let sent = driver.step_send(original);
-    assert_eq!(sent.len(), 1);
+    assert_eq!(driver.step_send(original).len(), 1);
 
     let out = driver.step_input(test_helpers::resend_request(1, 1, 1));
     assert_eq!(out.len(), 1);
     let resent = &out[0];
 
-    // PossDupFlag=Y
     assert_eq!(resent.poss_dup_flag(), Some(true));
+    assert_eq!(resent.orig_sending_time(), Some(original_sending_time));
 
-    // OrigSendingTime = original's SendingTime
-    assert_eq!(
-        resent
-            .orig_sending_time()
-            .expect("OrigSendingTime should be set"),
-        original_sending_time
-    );
-
-    // SendingTime restamped at retransmission: after the original, and now.
     let restamped = resent.sending_time().timestamp();
-    assert!(
-        restamped > original_sending_time.timestamp(),
-        "SendingTime must be restamped, got {restamped} for an original of {}",
-        original_sending_time.timestamp()
-    );
-    assert!(
-        (Utc::now() - restamped).num_seconds() < 5,
-        "SendingTime must be the retransmission time, got {restamped}"
-    );
+    assert!(restamped > original_sending_time.timestamp());
+    assert!((Utc::now() - restamped).num_seconds() < 5);
 }
 
 #[rstest]
@@ -208,7 +160,6 @@ fn resend_preserves_poss_resend(
 #[test]
 fn multiple_non_consecutive_gaps() {
     let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    // Send 1..=7: 1,2,3 = Heartbeat, 4 = NewOrderSingle, 5,6 = Heartbeat, 7 = NewOrderSingle.
     for is_app in [false, false, false, true, false, false, true] {
         let msg = if is_app {
             test_helpers::new_order_single_with_empty_header()
@@ -220,75 +171,34 @@ fn multiple_non_consecutive_gaps() {
 
     let out = driver.step_input(test_helpers::resend_request(1, 3, 7));
     assert_eq!(out.len(), 4);
-
-    // 1. GapFill 3 -> 4
-    assert_msg_type(&out[0], MsgTypeBase::SequenceReset);
-    let AdminBase::SequenceReset(sr1) = as_admin(&out[0]) else {
-        panic!("expected SequenceReset");
-    };
-    assert_eq!(out[0].msg_seq_num(), 3);
-    assert_eq!(sr1.gap_fill_flag, Some(true));
-    assert_eq!(sr1.new_seq_no, 4);
-
-    // 2. Resent app message at 4
+    assert_gap_fill(&out[0], 3, 4);
     assert_eq!(out[1].msg_seq_num(), 4);
     assert_eq!(out[1].poss_dup_flag(), Some(true));
     assert_matches!(&*out[1].body, Body::NewOrderSingle(_));
-
-    // 3. GapFill 5 -> 7
-    assert_msg_type(&out[2], MsgTypeBase::SequenceReset);
-    let AdminBase::SequenceReset(sr2) = as_admin(&out[2]) else {
-        panic!("expected SequenceReset");
-    };
-    assert_eq!(out[2].msg_seq_num(), 5);
-    assert_eq!(sr2.gap_fill_flag, Some(true));
-    assert_eq!(sr2.new_seq_no, 7);
-
-    // 4. Resent app message at 7
+    assert_gap_fill(&out[2], 5, 7);
     assert_eq!(out[3].msg_seq_num(), 7);
     assert_eq!(out[3].poss_dup_flag(), Some(true));
     assert_matches!(&*out[3].body, Body::NewOrderSingle(_));
 }
 
 #[test]
-fn gap_fill_fits_default_max_message_size() {
+fn gap_fill_probe_checks_budget_and_tracks_time_precision() {
     let session_id = test_helpers::default_session_id();
-    // Nanos deliberately: the widest `SendingTime` any session can configure,
-    // so "4096 is enough" holds for every setting, not just the default.
     assert_matches!(
         validate_gap_fill_fits::<Message>(&session_id, 4096, TimePrecision::Nanos),
         Ok(())
     );
-}
-
-#[test]
-fn gap_fill_probe_rejects_too_small_max_message_size() {
-    let session_id = test_helpers::default_session_id();
     let required = validate_gap_fill_fits::<Message>(&session_id, 64, TimePrecision::Nanos)
         .expect_err("64 bytes cannot hold a gap fill");
     assert!(required > 64, "reported requirement {required} <= 64");
-}
 
-/// The probe's whole point is that it measures what the runtime path will
-/// emit, and `SendingTime` is the only part whose width the settings can
-/// move. A probe run at a narrower precision than the session would
-/// under-measure - which is exactly the case `write_gap_fill_to_transient`
-/// treats as unreachable.
-#[test]
-fn gap_fill_probe_size_tracks_time_precision() {
-    let session_id = test_helpers::default_session_id();
-
-    // Find the tightest budget each precision fits in, then compare.
     let required_at = |precision| {
         validate_gap_fill_fits::<Message>(&session_id, 1, precision)
             .expect_err("1 byte cannot hold a gap fill")
     };
-
     let secs = required_at(TimePrecision::Secs);
     let millis = required_at(TimePrecision::Millis);
     let nanos = required_at(TimePrecision::Nanos);
-
-    // A fraction adds the period plus its digits.
     assert_eq!(millis, secs + 4, "millis = secs + '.' + 3 digits");
     assert_eq!(nanos, secs + 10, "nanos = secs + '.' + 9 digits");
 }

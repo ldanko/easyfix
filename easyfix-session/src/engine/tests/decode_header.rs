@@ -1,38 +1,29 @@
-use std::assert_matches;
-
 use easyfix_core::{
-    base_messages::{AdminBase, MsgTypeBase, SessionRejectReasonBase, SessionStatusBase},
+    base_messages::{MsgTypeBase, SessionRejectReasonBase, SessionStatusBase},
+    basic_types::{FixStr, SeqNum, TagNum},
     fix_str,
 };
+use rstest::rstest;
 
-use super::support::{EngineDriver, RecordedInputError, assert_msg_type};
+use super::support::{
+    EngineDriver, assert_logout_status, assert_msg_type, assert_reject, assert_resend_request,
+    assert_single_resend_request, expect_logout,
+};
 use crate::{
-    application::{EndContext, SessionEndReason},
-    messages_storage::MessagesStorage,
+    application::SessionEndReason,
     settings::SessionSettings,
-    test_helpers::{self, as_admin, nz_seq, timestamp_offset_secs},
+    test_helpers::{self, timestamp_offset_secs},
 };
 
-// --- on_deserialize_error with recovered header ---
-//
-// When the failed message's header parsed (DeserializeError.header is Some),
-// header verdicts run through the same validation as cleanly-parsed
-// messages and take precedence over the body-level error
-// (FIX Session Layer 4.8.1/4.8.2, Scenario 2(b)/(c)/(e);
-// DESIGN-parse-error-header.md).
+// When DeserializeError.header is Some, header verdicts run through the same
+// validation pipeline as cleanly-parsed messages and take precedence over the
+// body-level error (FIX Session Layer 4.8.1/4.8.2, Scenario 2(b)/(c)/(e)).
 
-/// Scenario 2(c): too-low MsgSeqNum without PossDup on a broken-body
-/// message - the header verdict wins over the body Reject:
-/// Logout(ReceivedMsgSeqNumTooLow) + disconnect, no Reject, NextNumIn
-/// unchanged. Mirrors `too_low_no_poss_dup_logs_out_and_disconnects`
-/// on the clean path.
+/// Scenario 2(c): too-low `MsgSeqNum` without `PossDup` wins over body Reject.
 #[test]
 fn on_deserialize_error_with_header_too_low_logs_out_and_disconnects() {
     let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(5))
-        .unwrap();
+    driver.set_next_target(5);
     let error = test_helpers::body_reject_error(
         fix_str!("D"),
         test_helpers::inbound_header(1),
@@ -40,36 +31,20 @@ fn on_deserialize_error_with_header_too_low_logs_out_and_disconnects() {
         SessionRejectReasonBase::IncorrectDataFormatForValue,
     );
     let out = driver.step_deserialize_error(error);
+
     assert!(driver.handler().input_errors().is_empty());
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::MsgSeqNumTooLow))
-    );
-    // Only the Logout - the body-level Reject must NOT be sent.
+    driver.assert_closing(SessionEndReason::MsgSeqNumTooLow);
     assert_eq!(out.len(), 1);
-    assert_msg_type(&out[0], MsgTypeBase::Logout);
-    let AdminBase::Logout(ref lo) = as_admin(&out[0]) else {
-        panic!("expected Logout");
-    };
-    assert_eq!(
-        lo.session_status,
-        Some(SessionStatusBase::ReceivedMsgSeqNumTooLow.into())
-    );
-    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 5);
+    assert_logout_status(&out[0], SessionStatusBase::ReceivedMsgSeqNumTooLow);
+    assert_eq!(driver.next_target(), 5);
 }
 
-/// Scenario 2(e): too-low + PossDupFlag=Y with a valid OrigSendingTime on
-/// a broken-body message is a duplicate of an already-received message -
-/// ignored silently: no Reject, no Logout, NextNumIn unchanged. Critical
-/// during resend: the peer redelivers with PossDup=Y, and a naive
-/// "too low -> Logout" would kill the session on a broken duplicate.
+/// Scenario 2(e): too-low `PossDupFlag=Y` with valid `OrigSendingTime` on a
+/// broken-body message is silently ignored.
 #[test]
 fn on_deserialize_error_with_header_duplicate_is_ignored() {
     let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(5))
-        .unwrap();
+    driver.set_next_target(5);
     let mut header = test_helpers::inbound_header(1);
     header.poss_dup_flag = Some(true);
     header.sending_time = timestamp_offset_secs(-3600);
@@ -81,23 +56,19 @@ fn on_deserialize_error_with_header_duplicate_is_ignored() {
         SessionRejectReasonBase::IncorrectDataFormatForValue,
     );
     let out = driver.step_deserialize_error(error);
+
     assert!(driver.handler().input_errors().is_empty());
     assert!(driver.session_end().is_none());
     assert!(out.is_empty());
-    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 5);
+    assert_eq!(driver.next_target(), 5);
 }
 
-/// A too-low PossDup=Y message without OrigSendingTime(122): the
-/// header-level Reject (RequiredTagMissing, tag 122) replaces the
-/// body-level one, mirroring `check_seq_num_too_low` on the clean path.
-/// No advance - the message is below NextNumIn.
+/// Too-low `PossDupFlag=Y` missing `OrigSendingTime(122)`: header Reject on tag
+/// 122 replaces the body Reject without advancing `NextNumIn`.
 #[test]
 fn on_deserialize_error_with_header_poss_dup_missing_orig_time_rejects() {
     let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(5))
-        .unwrap();
+    driver.set_next_target(5);
     let mut header = test_helpers::inbound_header(1);
     header.poss_dup_flag = Some(true);
     let error = test_helpers::body_reject_error(
@@ -107,36 +78,26 @@ fn on_deserialize_error_with_header_poss_dup_missing_orig_time_rejects() {
         SessionRejectReasonBase::IncorrectDataFormatForValue,
     );
     let out = driver.step_deserialize_error(error);
+
     assert!(driver.handler().input_errors().is_empty());
     assert_eq!(out.len(), 1);
-    assert_msg_type(&out[0], MsgTypeBase::Reject);
-    let AdminBase::Reject(ref reject) = as_admin(&out[0]) else {
-        panic!("expected Reject");
-    };
-    assert_eq!(reject.ref_seq_num, 1);
-    assert_eq!(reject.ref_tag_id, Some(122));
-    assert_eq!(
-        reject.session_reject_reason,
-        Some(SessionRejectReasonBase::RequiredTagMissing.into())
+    assert_reject(
+        &out[0],
+        1,
+        Some(122),
+        SessionRejectReasonBase::RequiredTagMissing,
     );
     assert!(driver.session_end().is_none());
-    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 5);
+    assert_eq!(driver.next_target(), 5);
 }
 
-/// Scenario 2(b) + Session Layer 4.8.2: a too-high broken-body message
-/// triggers gap recovery immediately. The unparseable message cannot be
-/// queued, so the ResendRequest range extends THROUGH its seq num
-/// (drop-and-request strategy, 4.8.2 Figure 12); no Reject is sent now
-/// (4.8.2: not processed before the gap is filled) and NextNumIn is
-/// unchanged. The redelivered copy then arrives in sequence and takes
-/// the normal Reject path with the 4.5.4 advance.
+/// Scenario 2(b) / Section 4.8.2: too-high broken-body message uses
+/// drop-and-request through its seq num; once redelivered in sequence, the body
+/// Reject stands and advances `NextNumIn`.
 #[test]
 fn on_deserialize_error_with_header_too_high_requests_resend_through_failed_seq() {
     let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(5))
-        .unwrap();
+    driver.set_next_target(5);
     let mut header = test_helpers::inbound_header(9);
     header.sending_time = timestamp_offset_secs(-3600);
     let error = test_helpers::body_reject_error(
@@ -146,23 +107,14 @@ fn on_deserialize_error_with_header_too_high_requests_resend_through_failed_seq(
         SessionRejectReasonBase::ValueIsIncorrect,
     );
     let out = driver.step_deserialize_error(error);
+
     assert!(driver.handler().input_errors().is_empty());
-    assert_eq!(out.len(), 1, "ResendRequest only, no Reject expected");
-    assert_msg_type(&out[0], MsgTypeBase::ResendRequest);
-    let AdminBase::ResendRequest(ref rr) = as_admin(&out[0]) else {
-        panic!("expected ResendRequest");
-    };
-    assert_eq!(rr.begin_seq_no, 5);
-    assert_eq!(rr.end_seq_no, 9);
-    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 5);
+    assert_single_resend_request(&out, 5, 9);
+    assert_eq!(driver.next_target(), 5);
     assert!(driver.session_end().is_none());
 
-    // Gap filled; the peer redelivers the broken message (PossDup=Y) in
-    // sequence - now the body Reject stands and NextNumIn advances.
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(9))
-        .unwrap();
+    // Redelivered copy (PossDup=Y) arrives in sequence -> body Reject + advance.
+    driver.set_next_target(9);
     let mut header = test_helpers::inbound_header(9);
     header.poss_dup_flag = Some(true);
     header.orig_sending_time = Some(timestamp_offset_secs(-10));
@@ -173,28 +125,19 @@ fn on_deserialize_error_with_header_too_high_requests_resend_through_failed_seq(
         SessionRejectReasonBase::ValueIsIncorrect,
     );
     let out = driver.step_deserialize_error(error);
-    assert_matches!(
-        driver.handler().input_errors(),
-        [RecordedInputError::Deserialize {
-            has_header: true,
-            ..
-        }]
-    );
+
+    driver.assert_deserialize_error(true);
     assert_eq!(out.len(), 1);
     assert_msg_type(&out[0], MsgTypeBase::Reject);
-    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 10);
+    assert_eq!(driver.next_target(), 10);
 }
 
-/// In-sequence broken app message with the header recovered: header
-/// verdicts pass, the body Reject stands and NextNumIn advances
-/// (Session Layer 4.5.4) - parity with the header-less path.
+/// In-sequence broken app message with recovered header: body Reject stands and
+/// advances `NextNumIn` (Section 4.5.4).
 #[test]
 fn on_deserialize_error_with_header_in_sequence_rejects_and_increments() {
     let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(5))
-        .unwrap();
+    driver.set_next_target(5);
     let error = test_helpers::body_reject_error(
         fix_str!("D"),
         test_helpers::inbound_header(5),
@@ -202,98 +145,55 @@ fn on_deserialize_error_with_header_in_sequence_rejects_and_increments() {
         SessionRejectReasonBase::ValueIsIncorrect,
     );
     let out = driver.step_deserialize_error(error);
-    assert_matches!(
-        driver.handler().input_errors(),
-        [RecordedInputError::Deserialize {
-            has_header: true,
-            ..
-        }]
-    );
+
+    driver.assert_deserialize_error(true);
     assert_eq!(out.len(), 1);
-    assert_msg_type(&out[0], MsgTypeBase::Reject);
-    let AdminBase::Reject(ref reject) = as_admin(&out[0]) else {
-        panic!("expected Reject");
-    };
-    assert_eq!(reject.ref_seq_num, 5);
-    assert_eq!(reject.ref_tag_id, Some(44));
+    assert_reject(
+        &out[0],
+        5,
+        Some(44),
+        SessionRejectReasonBase::ValueIsIncorrect,
+    );
     assert!(driver.session_end().is_none());
-    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 6);
+    assert_eq!(driver.next_target(), 6);
 }
 
-/// An in-sequence broken-body SequenceReset(35=4): Reject is sent but
-/// NextNumIn must NOT advance. A Reset (GapFill=N) is processed without
-/// regard to its own MsgSeqNum (Session Layer 4.8.8) and the flag is
-/// unknowable from a broken body, so its seq num is never treated as
-/// consumed - mirroring `consume_seq_num` on the clean path.
-#[test]
-fn on_deserialize_error_with_header_sequence_reset_rejects_without_advance() {
+/// Broken-body `SequenceReset(35=4)` (both in-sequence and too-low): because
+/// `GapFillFlag` is unknowable from a broken body (Section 4.8.8), seq checks
+/// are skipped, a generic `Reject` is sent, and `NextNumIn` does not move.
+#[rstest]
+#[case::in_sequence(5)]
+#[case::too_low(1)]
+fn on_deserialize_error_with_header_sequence_reset_stays_up_without_advance(#[case] seq: SeqNum) {
     let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(5))
-        .unwrap();
+    driver.set_next_target(5);
     let error = test_helpers::body_reject_error(
         fix_str!("4"),
-        test_helpers::inbound_header(5),
+        test_helpers::inbound_header(seq),
         Some(36),
         SessionRejectReasonBase::ValueIsIncorrect,
     );
     let out = driver.step_deserialize_error(error);
-    assert_matches!(
-        driver.handler().input_errors(),
-        [RecordedInputError::Deserialize {
-            has_header: true,
-            ..
-        }]
-    );
-    assert_eq!(out.len(), 1);
-    assert_msg_type(&out[0], MsgTypeBase::Reject);
-    assert!(driver.session_end().is_none());
-    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 5);
-}
 
-/// A broken-body SequenceReset below NextNumIn must NOT trigger the
-/// too-low Logout: a Reset (GapFill=N) ignores its own MsgSeqNum
-/// (Session Layer 4.8.8) and the GapFillFlag is unknowable from a broken
-/// body - the seq-num checks are skipped entirely, mirroring
-/// `validate_sequence_reset`. Generic Reject, no advance, session up.
-#[test]
-fn on_deserialize_error_with_header_sequence_reset_too_low_stays_up() {
-    let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(5))
-        .unwrap();
-    let error = test_helpers::body_reject_error(
-        fix_str!("4"),
-        test_helpers::inbound_header(1),
+    driver.assert_deserialize_error(true);
+    assert_eq!(out.len(), 1);
+    assert_reject(
+        &out[0],
+        seq,
         Some(36),
         SessionRejectReasonBase::ValueIsIncorrect,
     );
-    let out = driver.step_deserialize_error(error);
-    assert_matches!(
-        driver.handler().input_errors(),
-        [RecordedInputError::Deserialize {
-            has_header: true,
-            ..
-        }]
-    );
-    assert_eq!(out.len(), 1, "Reject only, no Logout expected");
-    assert_msg_type(&out[0], MsgTypeBase::Reject);
     assert!(driver.session_end().is_none());
-    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 5);
+    assert_eq!(driver.next_target(), 5);
 }
 
-/// Scenario 2(k): a CompID mismatch on a broken-body message - the header
-/// verdict (Reject(CompIDProblem) + Logout + disconnect, with the 2(k)
-/// increment) replaces the body-level Reject.
+/// Scenario 2(k): CompID mismatch on a broken-body message replaces the body
+/// Reject with `Reject(CompIdProblem)` + `Logout` + disconnect and increments
+/// `NextNumIn`.
 #[test]
 fn on_deserialize_error_with_header_comp_id_mismatch_escalates() {
     let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(5))
-        .unwrap();
+    driver.set_next_target(5);
     let error = test_helpers::body_reject_error(
         fix_str!("D"),
         test_helpers::header(5, fix_str!("EVIL"), fix_str!("SENDER")),
@@ -301,76 +201,47 @@ fn on_deserialize_error_with_header_comp_id_mismatch_escalates() {
         SessionRejectReasonBase::ValueIsIncorrect,
     );
     let out = driver.step_deserialize_error(error);
+
     assert!(driver.handler().input_errors().is_empty());
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::InvalidCompId))
-    );
+    driver.assert_closing(SessionEndReason::InvalidCompId);
     assert_eq!(out.len(), 2);
-    assert_msg_type(&out[0], MsgTypeBase::Reject);
-    let AdminBase::Reject(ref reject) = as_admin(&out[0]) else {
-        panic!("expected Reject");
-    };
-    assert_eq!(
-        reject.session_reject_reason,
-        Some(SessionRejectReasonBase::CompIdProblem.into())
-    );
+    assert_reject(&out[0], 5, Some(49), SessionRejectReasonBase::CompIdProblem);
     assert_msg_type(&out[1], MsgTypeBase::Logout);
-    // Scenario 2(k) step 2: increment NextNumIn.
-    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 6);
+    assert_eq!(driver.next_target(), 6);
 }
 
-/// A broken-body message whose header is valid but whose type is not
-/// allowed in the current logon state (here: an app message before any
-/// Logon) disconnects SILENTLY - no Reject, no Logout - exactly like the
-/// clean path's `InvalidLogonState` reaction, with the reason surfaced.
-#[test]
-fn on_deserialize_error_with_header_wrong_logon_state_disconnects_silently() {
-    let mut driver = EngineDriver::new(SessionSettings::default());
+/// Broken-body message with recovered header whose `MsgType` is disallowed in
+/// the current logon state (`D` in `Idle`, `A` in `Established`) disconnects
+/// silently with counters untouched.
+#[rstest]
+#[case::app_before_logon(false, fix_str!("D"), 44)]
+#[case::logon_when_established(true, fix_str!("A"), 98)]
+fn on_deserialize_error_with_header_disallowed_logon_state_disconnects_silently(
+    #[case] established: bool,
+    #[case] msg_type: &'static FixStr,
+    #[case] tag: TagNum,
+) {
+    let mut driver = if established {
+        EngineDriver::logged_on(SessionSettings::default())
+    } else {
+        EngineDriver::new(SessionSettings::default())
+    };
     let error = test_helpers::body_reject_error(
-        fix_str!("D"),
+        msg_type,
         test_helpers::inbound_header(1),
-        Some(44),
+        Some(tag),
         SessionRejectReasonBase::ValueIsIncorrect,
     );
     let out = driver.step_deserialize_error(error);
+
     assert!(driver.handler().input_errors().is_empty());
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
-    );
-    assert!(out.is_empty(), "silent disconnect");
-    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 1);
+    driver.assert_closing(SessionEndReason::InvalidLogonState);
+    assert!(out.is_empty());
+    assert_eq!(driver.next_target(), 1);
 }
 
-/// An established session receiving a broken-body Logon WITH a recovered
-/// header: a second Logon is not allowed while established (no reset
-/// flag is knowable from a broken body), so the header verdict is
-/// `InvalidLogonState` - silent disconnect, parity with the clean path's
-/// reaction to a spurious parsed Logon.
-#[test]
-fn on_deserialize_error_with_header_logon_when_established_disconnects() {
-    let mut driver = EngineDriver::logged_on(SessionSettings::default());
-    let error = test_helpers::body_reject_error(
-        fix_str!("A"),
-        test_helpers::inbound_header(1),
-        Some(98),
-        SessionRejectReasonBase::ValueIsIncorrect,
-    );
-    let out = driver.step_deserialize_error(error);
-    assert!(driver.handler().input_errors().is_empty());
-    assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
-    );
-    assert!(out.is_empty(), "silent disconnect");
-    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 1);
-}
-
-/// Scenario 1S(d): an invalid Logon during the logon exchange still
-/// escalates to Reject + Logout + disconnect when the header was
-/// recovered - the escalation is not lost on the with-header path, and
-/// the in-sequence rejected Logon still advances NextNumIn (4.5.4).
+/// Scenario 1S(d): invalid `Logon<A>` with recovered header during `Idle`
+/// escalates to `Reject<3>` + `Logout<5>` + disconnect and advances `NextNumIn`.
 #[test]
 fn on_deserialize_error_with_header_invalid_logon_escalates_when_idle() {
     let mut driver = EngineDriver::new(SessionSettings::default());
@@ -382,39 +253,38 @@ fn on_deserialize_error_with_header_invalid_logon_escalates_when_idle() {
     );
     let expected_text = error.to_string();
     let out = driver.step_deserialize_error(error);
-    assert_matches!(
-        driver.handler().input_errors(),
-        [RecordedInputError::Deserialize {
-            has_header: true,
-            ..
-        }]
+
+    driver.assert_deserialize_error(true);
+    driver.assert_closing(SessionEndReason::InvalidLogonState);
+    assert_eq!(out.len(), 2);
+    let reject = assert_reject(
+        &out[0],
+        1,
+        Some(1137),
+        SessionRejectReasonBase::ValueIsIncorrect,
     );
     assert_eq!(
-        driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
+        reject.text.as_deref().unwrap().as_bytes(),
+        expected_text.as_bytes()
     );
-    assert_eq!(out.len(), 2);
-    assert_matches!(as_admin(&out[0]), AdminBase::Reject(reject)
-        if reject.text.as_deref().unwrap().as_bytes() == expected_text.as_bytes());
-    assert_matches!(as_admin(&out[1]), AdminBase::Logout(logout)
-        if logout.text.as_deref().unwrap().as_bytes() == expected_text.as_bytes());
-    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 2);
+    let logout = expect_logout(&out[1]);
+    assert_eq!(
+        logout.text.as_deref().unwrap().as_bytes(),
+        expected_text.as_bytes()
+    );
+    assert_eq!(driver.next_target(), 2);
 }
 
-/// `SeqPolicy::BypassHeader`: when `!verify_logout` outside an unconfirmed
-/// local reset, a broken-body `Logout<5>` with a recovered header skips Stages
-/// 3-5 (`CompID`, `TooHigh`, `SendingTime`) and goes straight to Stage 6's
-/// body `Reject<3>` without disconnecting or requesting a resend.
+/// `SeqPolicy::BypassHeader`: with `verify_logout = false`, a broken-body
+/// `Logout<5>` bypasses CompID/TooHigh/SendingTime and goes straight to Stage 6
+/// body `Reject<3>`.
 #[test]
 fn on_deserialize_error_with_header_unverified_logout_bypasses_header_checks() {
     let mut driver = EngineDriver::logged_on(SessionSettings {
         verify_logout: false,
         ..Default::default()
     });
-    driver
-        .storage_mut()
-        .set_next_target_msg_seq_num(nz_seq(5))
-        .unwrap();
+    driver.set_next_target(5);
     let error = test_helpers::body_reject_error(
         fix_str!("5"),
         test_helpers::header(50, fix_str!("WRONG"), fix_str!("SENDER")),
@@ -422,29 +292,22 @@ fn on_deserialize_error_with_header_unverified_logout_bypasses_header_checks() {
         SessionRejectReasonBase::ValueIsIncorrect,
     );
     let out = driver.step_deserialize_error(error);
-    assert_matches!(
-        driver.handler().input_errors(),
-        [RecordedInputError::Deserialize {
-            has_header: true,
-            ..
-        }]
-    );
-    assert_eq!(out.len(), 1, "Stage 6 Reject only: CompID/TooHigh bypassed");
-    assert_matches!(
-        as_admin(&out[0]),
-        AdminBase::Reject(r)
-            if r.ref_seq_num == 50
-                && r.ref_tag_id == Some(1409)
-                && r.session_reject_reason == Some(SessionRejectReasonBase::ValueIsIncorrect.into())
+
+    driver.assert_deserialize_error(true);
+    assert_eq!(out.len(), 1);
+    assert_reject(
+        &out[0],
+        50,
+        Some(1409),
+        SessionRejectReasonBase::ValueIsIncorrect,
     );
     assert!(driver.session_end().is_none());
-    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 5);
+    assert_eq!(driver.next_target(), 5);
 }
 
-/// `SeqPolicy::SkipTooHigh` on a broken-body `ResendRequest<2>`: Stage 4
-/// skips `TooHigh` so the malformed request is rejected immediately at Stage 6
-/// while its sequence slot is parked as `AlreadyProcessed` behind a
-/// `ResendRequest` for the preceding gap `1..=4`.
+/// `SeqPolicy::SkipTooHigh` on a broken-body `ResendRequest<2>`: Stage 4 skips
+/// `TooHigh` so the malformed request rejects at Stage 6 while its slot parks
+/// as `AlreadyProcessed` behind a `ResendRequest(1..=4)`.
 #[test]
 fn on_deserialize_error_with_header_too_high_resend_request_rejects_and_parks_processed() {
     let mut driver = EngineDriver::logged_on(SessionSettings::default());
@@ -455,29 +318,19 @@ fn on_deserialize_error_with_header_too_high_resend_request_rejects_and_parks_pr
         SessionRejectReasonBase::IncorrectDataFormatForValue,
     );
     let out = driver.step_deserialize_error(error);
-    assert_matches!(
-        driver.handler().input_errors(),
-        [RecordedInputError::Deserialize {
-            has_header: true,
-            ..
-        }]
-    );
-    assert_eq!(out.len(), 2);
-    assert_matches!(
-        as_admin(&out[0]),
-        AdminBase::Reject(r)
-            if r.ref_seq_num == 5
-                && r.ref_tag_id == Some(7)
-                && r.session_reject_reason
-                    == Some(SessionRejectReasonBase::IncorrectDataFormatForValue.into())
-    );
-    assert_matches!(
-        as_admin(&out[1]),
-        AdminBase::ResendRequest(rr) if rr.begin_seq_no == 1 && rr.end_seq_no == 4
-    );
-    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 1);
 
-    // Filling 1..=4 drains the AlreadyProcessed slot at 5 without another Reject.
+    driver.assert_deserialize_error(true);
+    assert_eq!(out.len(), 2);
+    assert_reject(
+        &out[0],
+        5,
+        Some(7),
+        SessionRejectReasonBase::IncorrectDataFormatForValue,
+    );
+    assert_resend_request(&out[1], 1, 4);
+    assert_eq!(driver.next_target(), 1);
+
+    // Filling 1..=4 drains AlreadyProcessed slot 5 without another Reject.
     for seq in 1..=4 {
         assert!(
             driver
@@ -485,5 +338,5 @@ fn on_deserialize_error_with_header_too_high_resend_request_rejects_and_parks_pr
                 .is_empty()
         );
     }
-    assert_eq!(driver.storage().next_target_msg_seq_num().get(), 6);
+    assert_eq!(driver.next_target(), 6);
 }
