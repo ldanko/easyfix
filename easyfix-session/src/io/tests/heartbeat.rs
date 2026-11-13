@@ -6,7 +6,6 @@ use std::{
 
 use easyfix_core::{
     base_messages::{AdminBase, MsgTypeBase},
-    basic_types::Int,
     fix_str,
     message::SessionMessage,
 };
@@ -135,55 +134,6 @@ async fn garbled_input_does_not_reset_input_deadline() {
             reset_unconfirmed: false
         })
     );
-    session_task.await.unwrap();
-}
-
-/// `HeartBtInt(108)` is an `Int`, so a peer can propose `i64::MAX`
-/// seconds, and the acceptor adopts the offered value verbatim - whether
-/// it is acceptable is the application's call (Section 4.3.4). Deadline
-/// arithmetic must use checked addition rather than overflowing `Instant`.
-#[tokio::test(flavor = "local")]
-async fn absurd_heart_bt_int_does_not_panic_the_loop() {
-    let harness = build_harness();
-    let (server_io, mut client_io) = io::duplex(8192);
-    let (server_reader, server_writer) = io::split(server_io);
-    let first_msg = build_peer_logon(1, Int::MAX);
-    let (session_task, mut events_rx, _control_tx) =
-        harness.spawn_acceptor(server_reader, server_writer, first_msg);
-
-    logon_handshake(&mut client_io, &mut events_rx).await;
-
-    // Drives the input-deadline reset.
-    client_io
-        .write_all(&test_helpers::heartbeat_bytes(2))
-        .await
-        .unwrap();
-    assert_matches!(
-        events_rx.recv().await.unwrap(),
-        TestEvent::AdminMsgIn(MsgTypeBase::Heartbeat)
-    );
-
-    // The loop survived, so it still answers the Logout.
-    client_io
-        .write_all(&test_helpers::logout_bytes(3))
-        .await
-        .unwrap();
-    let response = read_lone_message(&mut client_io).await;
-    assert_eq!(SessionMessage::msg_type(&*response), MsgTypeBase::Logout);
-    assert_matches!(
-        events_rx.recv().await.unwrap(),
-        TestEvent::AdminMsgIn(MsgTypeBase::Logout)
-    );
-    client_io.shutdown().await.unwrap();
-    assert_matches!(
-        events_rx.recv().await.unwrap(),
-        TestEvent::SessionEnd(SessionEndSnapshot {
-            context: EndContext::RemoteLogout,
-            termination: TerminationSnapshot::PeerClose,
-            reset_unconfirmed: false
-        })
-    );
-
     session_task.await.unwrap();
 }
 

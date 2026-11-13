@@ -133,27 +133,6 @@ async fn drain_and_flush_app_sends_preserves_batch_without_history() {
     );
 }
 
-#[tokio::test]
-async fn failed_logout_serialization_ends_without_waiting_for_an_impossible_ack() {
-    let (mut engine, mut storage) = EngineBuilder::new().logged_on().build();
-    engine.on_control_logout(None, None, false);
-    let mut handler = TestHandler::standalone();
-    handler.on_admin_msg_out(|msg| {
-        msg.header.sender_comp_id = Default::default();
-    });
-    let (mut writer, reader) = io::duplex(16384);
-
-    assert!(
-        !drain_and_flush_admin_output(&mut writer, &mut storage, &mut engine, &mut handler)
-            .await
-            .expect("serialization failure is reported to the application")
-    );
-    assert_eq!(handler.log().output_errors(), 1);
-    assert!(engine.session_end().is_some());
-    assert!(engine.next_deadline().is_none());
-    assert!(wire_bytes(writer, reader).await.is_empty());
-}
-
 /// The drain stops at the backlog it entered with. It is used on a terminating
 /// iteration, so an unbounded `while let Some(_) = try_recv()` would let a
 /// producer that keeps enqueueing extend it forever and the session would never
@@ -274,6 +253,7 @@ async fn logout_serialize_error_drops_remaining_admin_output() {
     assert!(!written);
     assert_eq!(handler.log().output_errors(), 1);
     assert!(!engine.has_admin_output());
+    assert!(engine.next_deadline().is_none());
     assert_eq!(storage.next_sender_msg_seq_num().get(), 1);
     assert!(engine.can_archive_on_end());
     assert_eq!(

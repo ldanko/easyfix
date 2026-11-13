@@ -1,4 +1,11 @@
-use std::time::Duration;
+use std::{
+    cell::Cell,
+    io::ErrorKind,
+    pin::Pin,
+    rc::Rc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use easyfix_core::{
     base_messages::AdminBase,
@@ -8,11 +15,9 @@ use easyfix_core::{
 use easyfix_test_messages::Message;
 use futures_util::FutureExt;
 use tokio::{
-    io,
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream},
+    io::{self, AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream},
     sync::mpsc,
-    task,
-    task::JoinHandle,
+    task::{self, JoinHandle},
     time,
 };
 
@@ -24,8 +29,7 @@ use crate::{
     io::{ControlMsg, InputStream, SessionOpening, sender::Sender, session_loop},
     messages_storage::{InMemoryStorage, MessagesStorage},
     settings::SessionSettings,
-    test_helpers,
-    test_helpers::{DEFAULT_MAX_MESSAGE_SIZE, read_one_message},
+    test_helpers::{self, DEFAULT_MAX_MESSAGE_SIZE, read_one_message},
 };
 
 pub(super) struct ResetPeer {
@@ -125,4 +129,90 @@ where
         sender,
         task,
     }
+}
+
+pub(super) struct GateWriter<W> {
+    inner: W,
+    armed: Rc<Cell<bool>>,
+    entered: mpsc::UnboundedSender<Vec<u8>>,
+    release: mpsc::UnboundedReceiver<Result<(), ErrorKind>>,
+    waiting: bool,
+    approved: bool,
+}
+
+pub(super) struct WriteController {
+    pub(super) armed: Rc<Cell<bool>>,
+    pub(super) entered: mpsc::UnboundedReceiver<Vec<u8>>,
+    pub(super) release: mpsc::UnboundedSender<Result<(), ErrorKind>>,
+}
+
+impl<W> GateWriter<W> {
+    pub(super) fn new(inner: W, initially_armed: bool) -> (Self, WriteController) {
+        let armed = Rc::new(Cell::new(initially_armed));
+        let (entered, observed) = mpsc::unbounded_channel();
+        let (release, actions) = mpsc::unbounded_channel();
+        (
+            Self {
+                inner,
+                armed: Rc::clone(&armed),
+                entered,
+                release: actions,
+                waiting: false,
+                approved: false,
+            },
+            WriteController {
+                armed,
+                entered: observed,
+                release,
+            },
+        )
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for GateWriter<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if !self.approved && (self.armed.get() || self.waiting) {
+            if !self.waiting {
+                self.entered.send(buf.to_vec()).unwrap();
+                self.waiting = true;
+            }
+            match self.release.poll_recv(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(()))) => {
+                    self.waiting = false;
+                    self.approved = true;
+                }
+                Poll::Ready(Some(Err(kind))) => {
+                    return Poll::Ready(Err(io::Error::new(kind, "injected write failure")));
+                }
+                Poll::Ready(None) => panic!("write gate closed"),
+            }
+        }
+        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if result.is_ready() {
+            self.approved = false;
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+pub(super) async fn gated_reset_peer(settings: SessionSettings) -> (ResetPeer, WriteController) {
+    let harness = build_harness_with_settings(settings);
+    let (server, wire) = io::duplex(65536);
+    let (reader, writer) = io::split(server);
+    let (writer, controller) = GateWriter::new(writer, false);
+    let peer = running_reset_transport(harness, wire, reader, writer).await;
+    (peer, controller)
 }

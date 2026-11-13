@@ -16,8 +16,7 @@ use tokio::{
 
 use super::{
     harness::{TestEvent, build_harness_with_settings, build_harness_with_storage},
-    reset_peer::running_reset_peer,
-    reset_transport::gated_reset_peer,
+    reset_peer::{gated_reset_peer, running_reset_peer},
     wire::{build_peer_logon, logon_handshake, wire_bytes},
 };
 use crate::{

@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use easyfix_core::{base_messages::MsgTypeBase, message::SessionMessage};
+use easyfix_core::{base_messages::MsgTypeBase, basic_types::SeqNum, message::SessionMessage};
 use tokio::{
     io::{self, AsyncWrite, BufWriter},
     time,
@@ -141,12 +141,15 @@ async fn flush_multiple_pending_in_order() {
 #[tokio::test]
 async fn missing_stored_message_is_fatal_without_gap_fill() {
     let (mut engine, mut storage) = EngineBuilder::new().build();
+    engine.push_pending(PendingOutput::Stored(nz_seq(SeqNum::MAX)));
     engine.push_pending(PendingOutput::Stored(nz_seq(1)));
     let (mut writer, reader) = io::duplex(1024);
-    assert_matches!(
-        flush_output(&mut writer, &mut storage, &mut engine).await,
-        Err(OutputError::Fatal(_))
-    );
+    for _ in 0..2 {
+        assert_matches!(
+            flush_output(&mut writer, &mut storage, &mut engine).await,
+            Err(OutputError::Fatal(_))
+        );
+    }
     assert_eq!(
         engine.session_end().map(SessionEndSnapshot::from),
         Some(SessionEndSnapshot {

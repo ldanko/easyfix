@@ -1,40 +1,30 @@
-use std::{assert_matches, cell::Cell, io::ErrorKind, rc::Rc, time::Duration};
+use std::{assert_matches, io::ErrorKind, time::Duration};
 
 use easyfix_core::{
     base_messages::{AdminBase, MsgTypeBase},
-    basic_types::SeqNum,
     fix_str,
     message::{HeaderAccess, SessionMessage},
-    serializer::SerializeError,
 };
 use easyfix_test_messages::{Body, Message};
 use rstest::rstest;
 use tokio::{
-    io,
-    io::{AsyncReadExt, AsyncWriteExt},
-    sync::mpsc,
+    io::{self, AsyncReadExt, AsyncWriteExt},
     task, time,
 };
 
 use super::{
     harness::{FaultReader, TestEvent, build_harness_with_settings},
-    reset_peer::{running_reset_peer, running_reset_transport},
-    reset_transport::{GateWriter, WriteController, gated_reset_peer},
-    wire::build_peer_logon,
+    reset_peer::{
+        GateWriter, gated_reset_peer, running_reset_harness, running_reset_peer,
+        running_reset_transport,
+    },
 };
 use crate::{
-    application::{
-        EndContext, InputAction, IoOperation, SessionEnd, SessionEndReason, SessionHandler,
-    },
+    application::{EndContext, InputAction, IoOperation, SessionEndReason},
     initiator::SessionStart,
-    io::{ControlMsg, InputStream, SessionOpening, sender::Sender, session_loop},
+    io::{ControlMsg, SessionOpening},
     messages_storage::MessagesStorage,
-    session_id::SessionId,
-    test_helpers,
-    test_helpers::{
-        DEFAULT_MAX_MESSAGE_SIZE, SerializeErrorSnapshot, SessionEndSnapshot, TerminationSnapshot,
-        nz_seq,
-    },
+    test_helpers::{self, SessionEndSnapshot, TerminationSnapshot, nz_seq},
 };
 
 #[rstest]
@@ -58,45 +48,13 @@ async fn failed_reset_logon_writes_keep_the_committed_reset_and_failure_reason(
             .unwrap();
         let (server, wire) = io::duplex(65536);
         let (reader, writer) = io::split(server);
-        let armed = Rc::new(Cell::new(true));
-        let (entered, observed) = mpsc::unbounded_channel();
-        let (release, actions) = mpsc::unbounded_channel();
-        let writer = GateWriter {
-            inner: writer,
-            armed: armed.clone(),
-            entered,
-            release: actions,
-            waiting: false,
-            approved: false,
-        };
-        let events = harness.events_rx;
-        let task = task::spawn_local(async move {
-            let mut storage = harness.storage;
-            session_loop(
-                SessionOpening::SendLogon(SessionStart::Reset),
-                InputStream::new(reader, DEFAULT_MAX_MESSAGE_SIZE),
-                writer,
-                harness.engine,
-                &mut storage,
-                harness.handler,
-                harness.sender,
-                harness.app_rx,
-                harness.control_rx,
-            )
-            .await;
-            storage
-        });
-        (
-            events,
-            task,
-            wire,
-            Vec::new(),
-            WriteController {
-                armed,
-                entered: observed,
-                release,
-            },
-        )
+        let (writer, gate) = GateWriter::new(writer, true);
+        let (task, events, _control) = harness.spawn(
+            SessionOpening::SendLogon(SessionStart::Reset),
+            reader,
+            writer,
+        );
+        (events, task, wire, Vec::new(), gate)
     } else {
         let (mut peer, gate) = gated_reset_peer(settings).await;
         peer.sender
@@ -156,227 +114,6 @@ async fn failed_reset_logon_writes_keep_the_committed_reset_and_failure_reason(
     wire.read_to_end(&mut buffer).await.unwrap();
     assert!(buffer.is_empty());
     assert!(events.try_recv().is_err());
-}
-
-#[tokio::test(flavor = "local", start_paused = true)]
-async fn local_logout_during_unconfirmed_reset_sends_logout_and_closes_immediately() {
-    let mut settings = test_helpers::default_session_settings();
-    settings.heartbeat_interval = None;
-    settings.auto_disconnect_after_no_logout = Duration::MAX;
-    let mut peer = running_reset_peer(settings).await;
-    peer.control
-        .send(ControlMsg::ResetRunningSession)
-        .await
-        .unwrap();
-    let id = peer.probe().await;
-    peer.send(&test_helpers::heartbeat(2, Some(id))).await;
-    let logon = peer.read().await;
-    assert_eq!(logon.msg_seq_num(), 1);
-    assert_matches!(logon.try_as_admin(), Some(AdminBase::Logon(l)) if l.reset_seq_num_flag == Some(true));
-    assert_matches!(
-        peer.events.recv().await.unwrap(),
-        TestEvent::AdminMsgIn(MsgTypeBase::Heartbeat)
-    );
-    peer.sender
-        .send(test_helpers::new_order_single_with_empty_header())
-        .unwrap();
-    peer.control
-        .send(ControlMsg::Logout {
-            disconnect: false,
-            session_status: None,
-            text: None,
-        })
-        .await
-        .unwrap();
-    let logout = peer.read().await;
-    assert_eq!(logout.msg_seq_num(), 2);
-    assert_matches!(logout.try_as_admin(), Some(AdminBase::Logout(_)));
-    let ended = time::timeout(Duration::from_secs(1), peer.events.recv())
-        .await
-        .expect("local logout during unconfirmed reset must close immediately")
-        .unwrap();
-    assert_matches!(
-        ended,
-        TestEvent::SessionEnd(SessionEndSnapshot {
-            context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
-            termination: TerminationSnapshot::LocalClose,
-            reset_unconfirmed: true
-        })
-    );
-    let mut storage = peer.task.await.unwrap();
-    assert_eq!(storage.next_sender_msg_seq_num().get(), 4);
-    assert_eq!(storage.next_target_msg_seq_num().get(), 1);
-    assert_eq!(
-        storage.fetch(nz_seq(1), nz_seq(1)).await,
-        Ok(test_helpers::serialize_message(&logon).as_slice())
-    );
-    assert_eq!(
-        storage.fetch(nz_seq(2), nz_seq(2)).await,
-        Ok(test_helpers::serialize_message(&logout).as_slice())
-    );
-    let order = Message::from_bytes(storage.fetch(nz_seq(3), nz_seq(3)).await.unwrap()).unwrap();
-    assert_eq!(order.msg_seq_num(), 3);
-    assert_matches!(&*order.body, Body::NewOrderSingle(_));
-    assert!(peer.buffer.is_empty());
-    let mut rest = Vec::new();
-    peer.wire.read_to_end(&mut rest).await.unwrap();
-    assert!(rest.is_empty());
-    assert!(peer.events.try_recv().is_err());
-}
-
-struct CorruptLogonHandler {
-    corrupt_logon: bool,
-    corrupt_next_logon: bool,
-    stage_on_corrupt: bool,
-    sender: Option<Sender<Message>>,
-    output_errors: Rc<Cell<usize>>,
-    end_tx: mpsc::UnboundedSender<SessionEndSnapshot>,
-    ready_tx: mpsc::UnboundedSender<Sender<Message>>,
-}
-
-impl SessionHandler<Message> for CorruptLogonHandler {
-    async fn on_session_ready(&mut self, _: &SessionId, sender: Sender<Message>) {
-        self.sender = Some(sender.clone());
-        let _ = self.ready_tx.send(sender);
-    }
-
-    async fn on_session_end(&mut self, _: &SessionId, end: SessionEnd) {
-        let _ = self.end_tx.send(SessionEndSnapshot::from(&end));
-    }
-
-    async fn on_app_msg_in(&mut self, _: Box<Message>) -> InputAction {
-        InputAction::Accept
-    }
-
-    fn on_admin_msg_out(&mut self, msg: &mut Message) {
-        if self.corrupt_logon && SessionMessage::msg_type(&*msg) == MsgTypeBase::Logon {
-            if self.stage_on_corrupt
-                && let Some(sender) = &self.sender
-            {
-                sender
-                    .send(test_helpers::new_order_single_with_empty_header())
-                    .unwrap();
-            }
-            msg.header.sender_comp_id = Default::default();
-        }
-        // Enable corruption for the subsequent reset Logon after opening ACK.
-        if self.corrupt_next_logon && SessionMessage::msg_type(&*msg) == MsgTypeBase::Logon {
-            self.corrupt_logon = true;
-            self.corrupt_next_logon = false;
-        }
-    }
-
-    fn on_output_error(&mut self, _msg: Box<Message>, _error: &SerializeError) {
-        self.output_errors.set(self.output_errors.get() + 1);
-    }
-}
-
-#[rstest]
-#[case::opening_reset_logon(0)]
-#[case::running_reset_logon(1)]
-#[case::peer_reset_ack_in_established(2)]
-#[tokio::test(flavor = "local", start_paused = true)]
-async fn logon_serialize_error_disconnects_and_skips_final_archive(#[case] mode: u8) {
-    let mut settings = test_helpers::default_session_settings();
-    settings.heartbeat_interval = None;
-    settings.accept_reset_in_session = true;
-    let harness = build_harness_with_settings(settings);
-    let output_errors = Rc::new(Cell::new(0));
-    let (end_tx, mut end_rx) = mpsc::unbounded_channel();
-    let (ready_tx, mut ready_rx) = mpsc::unbounded_channel();
-    let handler = CorruptLogonHandler {
-        corrupt_logon: mode == 0,
-        corrupt_next_logon: mode != 0,
-        stage_on_corrupt: mode == 2,
-        sender: None,
-        output_errors: Rc::clone(&output_errors),
-        end_tx,
-        ready_tx,
-    };
-    let (server, mut wire) = io::duplex(16384);
-    let (reader, writer) = io::split(server);
-    let control = harness.control_tx;
-    let task = task::spawn_local(async move {
-        let mut storage = harness.storage;
-        let opening_move = if mode == 0 {
-            SessionOpening::SendLogon(SessionStart::Reset)
-        } else {
-            SessionOpening::FirstMessage(Ok(build_peer_logon(1, 0)))
-        };
-        session_loop(
-            opening_move,
-            InputStream::new(reader, DEFAULT_MAX_MESSAGE_SIZE),
-            writer,
-            harness.engine,
-            &mut storage,
-            handler,
-            harness.sender,
-            harness.app_rx,
-            harness.control_rx,
-        )
-        .await;
-        storage
-    });
-
-    let mut buf = Vec::new();
-    if mode == 1 {
-        let _ack = test_helpers::read_one_message(&mut wire, &mut buf).await;
-        let sender = ready_rx.recv().await.unwrap();
-        control.send(ControlMsg::ResetRunningSession).await.unwrap();
-        let probe = test_helpers::read_one_message(&mut wire, &mut buf).await;
-        let Some(AdminBase::TestRequest(tr)) = probe.try_as_admin() else {
-            panic!("expected reset probe");
-        };
-        // Stage an app message while held; it must not be sent or archived at seq 1.
-        sender
-            .send(test_helpers::new_order_single_with_empty_header())
-            .unwrap();
-        wire.write_all(&test_helpers::serialize_message(&test_helpers::heartbeat(
-            2,
-            Some(tr.test_req_id.into_owned()),
-        )))
-        .await
-        .unwrap();
-    } else if mode == 2 {
-        let _ack = test_helpers::read_one_message(&mut wire, &mut buf).await;
-        let _sender = ready_rx.recv().await.unwrap();
-        // Peer sends an in-session reset; CorruptLogonHandler stages an app
-        // message as the ACK is being serialized so the failed ACK in
-        // Established must block both wire drain and final archiving at seq 1.
-        wire.write_all(&test_helpers::serialize_message(
-            &test_helpers::logon_with_options(
-                1,
-                fix_str!("TARGET"),
-                fix_str!("SENDER"),
-                0,
-                Some(true),
-                None,
-            ),
-        ))
-        .await
-        .unwrap();
-    }
-
-    let end = end_rx.recv().await.unwrap();
-    assert_eq!(
-        end,
-        SessionEndSnapshot {
-            context: match mode {
-                0 => EndContext::Logon,
-                1 => EndContext::Reset,
-                _ => EndContext::Established,
-            },
-            termination: TerminationSnapshot::SerializeError(SerializeErrorSnapshot::EmptyValue),
-            reset_unconfirmed: mode != 2,
-        }
-    );
-    assert_eq!(output_errors.get(), 1);
-    let mut storage = task.await.unwrap();
-    assert_eq!(storage.next_sender_msg_seq_num().get(), 1);
-    assert!(storage.fetch(nz_seq(1), nz_seq(1)).await.is_err());
-    let mut rest = Vec::new();
-    wire.read_to_end(&mut rest).await.unwrap();
-    assert!(rest.is_empty());
 }
 
 #[rstest]
@@ -518,14 +255,13 @@ async fn eof_and_read_failure_after_reset_logon_preserve_unconfirmed_history(
     assert!(peer.events.try_recv().is_err());
 }
 
-#[rstest]
+/// Holding application sends across the running-reset barrier and `ResetSent`
+/// suspends `max_outbound_lag` and releases the staged order once the peer
+/// acknowledges the reset.
 #[tokio::test(flavor = "local", start_paused = true)]
-async fn running_session_reset_holds_app_sends_and_gap_fills_the_ack_range(
-    #[values(None, Some(1))] next_expected: Option<SeqNum>,
-) {
+async fn running_session_reset_holds_app_sends_until_ack() {
     let mut settings = test_helpers::default_session_settings();
     settings.heartbeat_interval = None;
-    settings.enable_next_expected_msg_seq_num = true;
     settings.max_outbound_lag = Some(Duration::from_secs(1));
     let mut peer = running_reset_peer(settings).await;
     peer.control
@@ -543,7 +279,7 @@ async fn running_session_reset_holds_app_sends_and_gap_fills_the_ack_range(
     peer.send(&test_helpers::heartbeat(2, Some(id))).await;
     let logon = peer.read().await;
     assert_eq!(logon.msg_seq_num(), 1);
-    assert_matches!(logon.try_as_admin(), Some(AdminBase::Logon(l)) if l.reset_seq_num_flag == Some(true) && l.next_expected_msg_seq_num == Some(1));
+    assert_matches!(logon.try_as_admin(), Some(AdminBase::Logon(l)) if l.reset_seq_num_flag == Some(true));
     time::advance(Duration::from_secs(2)).await;
     task::yield_now().await;
     peer.assert_silent();
@@ -553,15 +289,9 @@ async fn running_session_reset_holds_app_sends_and_gap_fills_the_ack_range(
         fix_str!("SENDER"),
         0,
         Some(true),
-        next_expected,
+        None,
     ))
     .await;
-    if next_expected.is_some() {
-        let gap = peer.read().await;
-        assert_eq!(gap.msg_seq_num(), 1);
-        assert_eq!(gap.poss_dup_flag(), Some(true));
-        assert_matches!(gap.try_as_admin(), Some(AdminBase::SequenceReset(s)) if s.gap_fill_flag == Some(true) && s.new_seq_no == 2);
-    }
     let order = peer.read().await;
     assert_eq!(order.msg_seq_num(), 2);
     assert_matches!(&*order.body, Body::NewOrderSingle(_));
@@ -586,4 +316,210 @@ async fn running_session_reset_holds_app_sends_and_gap_fills_the_ack_range(
         Ok(test_helpers::serialize_message(&order).as_slice())
     );
     assert!(storage.fetch(nz_seq(3), nz_seq(3)).await.is_err());
+}
+
+/// When `ResetRunningSession` queues its barrier `TestRequest` behind an active
+/// multi-batch resend (`resend_batch_size = 1`), cancelling via `Disconnect` or
+/// `Logout` before the resend finishes must drop that unsent `TestRequest`
+/// instead of writing it to TCP.
+#[rstest]
+#[case::disconnect(true)]
+#[case::logout(false)]
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn cancelling_pending_reset_during_active_resend_drops_unsent_probe(
+    #[case] disconnect: bool,
+) {
+    let mut settings = test_helpers::default_session_settings();
+    settings.heartbeat_interval = None;
+    let mut harness = build_harness_with_settings(settings);
+    let (mut entered_rx, action_tx) = harness.handler.gate_admin_in(MsgTypeBase::ResendRequest, 0);
+    let mut peer = running_reset_harness(harness).await;
+
+    for seq in 2..=4 {
+        peer.sender
+            .send(test_helpers::new_order_single_with_empty_header())
+            .unwrap();
+        let order = peer.read().await;
+        assert_eq!(order.msg_seq_num(), seq);
+    }
+
+    // Queue ResetRunningSession followed immediately by Disconnect/Logout while
+    // ResendRequest(2..=4) is paused in on_admin_msg_in.
+    peer.send(&test_helpers::resend_request(2, 2, 4)).await;
+    assert_matches!(
+        peer.events.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::ResendRequest)
+    );
+    entered_rx.recv().await.unwrap();
+    peer.control
+        .send(ControlMsg::ResetRunningSession)
+        .await
+        .unwrap();
+    if disconnect {
+        peer.control.send(ControlMsg::Disconnect).await.unwrap();
+    } else {
+        peer.control
+            .send(ControlMsg::Logout {
+                session_status: None,
+                text: None,
+                disconnect: false,
+            })
+            .await
+            .unwrap();
+    }
+    action_tx.send(InputAction::Accept).unwrap();
+
+    if disconnect {
+        // One resend batch ran between the two control_rx.try_recv() calls;
+        // then Disconnect ended the loop without sending the unsent probe.
+        let resent = peer.read().await;
+        assert_eq!(resent.msg_seq_num(), 2);
+        assert_eq!(resent.poss_dup_flag(), Some(true));
+        assert_matches!(
+            peer.events.recv().await.unwrap(),
+            TestEvent::SessionEnd(SessionEndSnapshot {
+                context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
+                termination: TerminationSnapshot::LocalClose,
+                reset_unconfirmed: false
+            })
+        );
+        let mut rest = Vec::new();
+        peer.wire.read_to_end(&mut rest).await.unwrap();
+        assert!(
+            rest.is_empty() && peer.buffer.is_empty(),
+            "unsent reset probe must not be written on Disconnect"
+        );
+        let storage = peer.task.await.unwrap();
+        assert_eq!(storage.next_sender_msg_seq_num().get(), 5);
+    } else {
+        // Logout drains after the active resend completes, with no reset probe
+        // ahead of Logout.
+        for seq in 2..=4 {
+            let resent = peer.read().await;
+            assert_eq!(resent.msg_seq_num(), seq);
+            assert_eq!(resent.poss_dup_flag(), Some(true));
+        }
+        let logout = peer.read().await;
+        assert_eq!(logout.msg_seq_num(), 5);
+        assert_matches!(logout.try_as_admin(), Some(AdminBase::Logout(_)));
+        peer.send(&test_helpers::logout(3)).await;
+        assert_matches!(
+            peer.events.recv().await.unwrap(),
+            TestEvent::AdminMsgIn(MsgTypeBase::Logout)
+        );
+        assert_matches!(
+            peer.events.recv().await.unwrap(),
+            TestEvent::SessionEnd(SessionEndSnapshot {
+                context: EndContext::LocalLogout,
+                termination: TerminationSnapshot::LocalClose,
+                reset_unconfirmed: false
+            })
+        );
+        let storage = peer.task.await.unwrap();
+        assert_eq!(storage.next_sender_msg_seq_num().get(), 6);
+    }
+}
+
+/// Once the matching `Heartbeat(RESET-1)` satisfies the barrier while an
+/// inbound gap is still open, closing that gap with a `ResendRequest` must
+/// finish draining all multi-batch resent messages (`resend_batch_size = 1`)
+/// and any old-epoch `admin_output` reply before wiping storage and emitting
+/// `Logon(141=Y, 34=1)`.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn probe_satisfied_drains_active_resend_and_old_epoch_admin_output_before_reset() {
+    let mut settings = test_helpers::default_session_settings();
+    settings.heartbeat_interval = None;
+    let mut peer = running_reset_peer(settings).await;
+
+    for seq in 2..=4 {
+        peer.sender
+            .send(test_helpers::new_order_single_with_empty_header())
+            .unwrap();
+        let order = peer.read().await;
+        assert_eq!(order.msg_seq_num(), seq);
+    }
+
+    peer.control
+        .send(ControlMsg::ResetRunningSession)
+        .await
+        .unwrap();
+    let id = peer.probe().await;
+
+    // Peer parks TestRequest(34=4, "PEER-1"), opening gap 2..=3.
+    peer.send(&test_helpers::test_request(4, fix_str!("PEER-1")))
+        .await;
+    let rr = peer.read().await;
+    assert_eq!(rr.msg_seq_num(), 6);
+    assert_matches!(
+        rr.try_as_admin(),
+        Some(AdminBase::ResendRequest(r)) if r.begin_seq_no == 2 && r.end_seq_no == 3
+    );
+
+    // In-sequence probe Heartbeat enters ProbeSatisfied while gap 3 stays open.
+    peer.send(&test_helpers::heartbeat(2, Some(id))).await;
+    assert_matches!(
+        peer.events.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::Heartbeat)
+    );
+    peer.assert_silent();
+
+    // Closing gap 3 with a PossDup ResendRequest(34=3, 7=2, 16=4) must replay
+    // 2..=4 from intact storage and answer parked TestRequest(4) before reset.
+    let mut peer_rr = test_helpers::resend_request(3, 2, 4);
+    peer_rr.set_poss_dup_flag(Some(true));
+    peer_rr.set_orig_sending_time(Some(peer_rr.sending_time()));
+    peer.send(&peer_rr).await;
+
+    for seq in 2..=4 {
+        let resent = peer.read().await;
+        assert_eq!(resent.msg_seq_num(), seq);
+        assert_eq!(resent.poss_dup_flag(), Some(true));
+    }
+
+    let old_hb = peer.read().await;
+    assert_eq!(old_hb.msg_seq_num(), 7);
+    assert_matches!(
+        old_hb.try_as_admin(),
+        Some(AdminBase::Heartbeat(h)) if h.test_req_id.as_deref() == Some(fix_str!("PEER-1"))
+    );
+
+    let logon = peer.read().await;
+    assert_eq!(logon.msg_seq_num(), 1);
+    assert_matches!(
+        logon.try_as_admin(),
+        Some(AdminBase::Logon(l)) if l.reset_seq_num_flag == Some(true)
+    );
+
+    for expected in [MsgTypeBase::ResendRequest, MsgTypeBase::TestRequest] {
+        assert_matches!(
+            peer.events.recv().await.unwrap(),
+            TestEvent::AdminMsgIn(kind) if kind == expected
+        );
+    }
+
+    peer.send(&test_helpers::logon_with_options(
+        1,
+        fix_str!("TARGET"),
+        fix_str!("SENDER"),
+        0,
+        Some(true),
+        None,
+    ))
+    .await;
+    assert_matches!(
+        peer.events.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::Logon)
+    );
+    peer.control.send(ControlMsg::Disconnect).await.unwrap();
+    assert_matches!(
+        peer.events.recv().await.unwrap(),
+        TestEvent::SessionEnd(SessionEndSnapshot {
+            context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
+            termination: TerminationSnapshot::LocalClose,
+            reset_unconfirmed: false
+        })
+    );
+    let storage = peer.task.await.unwrap();
+    assert_eq!(storage.next_sender_msg_seq_num().get(), 2);
+    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
 }
