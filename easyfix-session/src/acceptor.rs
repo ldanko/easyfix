@@ -379,13 +379,8 @@ where
 
     /// Resolve once [`Acceptor::shutdown`] has been called - immediately if it
     /// already has.
-    //
-    // The flag check before awaiting is what makes "already has" work:
-    // `notify_waiters` only wakes waiters registered at the time it runs, and
-    // `run_session` / `session_task` can start a connection after the flag is
-    // set. Same double-check as the `all_exited` wait in `shutdown`, and it
-    // needs no loop because `stopping` is one-way - once `notified` resolves,
-    // the flag is set for good.
+    // Double-check around `notified()` because `notify_waiters` wakes only
+    // registered waiters; no loop needed since `stopping` is one-way.
     async fn stopped(&self) {
         if self.stopping.get() {
             return;
@@ -420,17 +415,9 @@ where
     }
 }
 
-/// RAII guard tracking a task that [`Acceptor::shutdown`] must wait for - a
-/// session task, or the listener. Constructed before the task is spawned (the
-/// count is already incremented when `spawn_local` returns, so a racing
-/// `shutdown` cannot miss the task), dropped when the task exits (including
-/// panic). Decrements `active_count` and fires `all_exited` when the count
-/// reaches zero.
-//
-// Constructing it at the spawn site rather than inside the task is what makes
-// the listener's guard meaningful: a guard taken on the task's first poll
-// would let a `shutdown` issued right after `start` see a zero count and
-// return with the address still bound.
+/// RAII guard tracking a task that [`Acceptor::shutdown`] must wait for.
+// Constructed before spawning so a racing `shutdown` cannot observe zero
+// active tasks while the listener or a connection is still live.
 struct TaskGuard<M, S, F>
 where
     M: SessionMessage,
@@ -619,13 +606,8 @@ where
         let Entry::Occupied(mut entry) = sessions.entry(session_id.clone()) else {
             return Err(AcceptorError::UnknownSession);
         };
-        // `storage` is `Some` only while the session is inactive. Taking it
-        // yields the storage and lets us drop the whole entry; `None` means a
-        // task still owns it, so refuse without disturbing the entry. Dropping
-        // the entry's `closed` `Rc<Notify>` here is safe: any in-flight
-        // `await_session_closed` waiter holds its own clone (so the `Notify`
-        // outlives the entry by refcount), and the `SessionActive` guard means
-        // no waiter can be parked-on-active when a removal succeeds.
+        // `storage` is `Some` iff the session is inactive; waiters hold their
+        // own clone of `closed`, so removing the entry is safe.
         match entry.get_mut().storage.take() {
             Some(storage) => {
                 entry.remove();
@@ -952,12 +934,8 @@ where
             reg.closed.clone()
         };
 
-        // Double-check loop, mirroring `shutdown` (see below), keyed on the
-        // per-session `storage.is_none()` "running" flag instead of the
-        // acceptor-wide `active_count`. The durable flag - not the `Notify`
-        // edge - is the real guarantee; the edge only saves a needless park.
-        // Each `borrow()` is an expression temporary dropped at the `;`, so no
-        // borrow is ever live across the `.await`.
+        // Double-check around `notified()` on `storage.is_none()` (borrows are
+        // expression temporaries dropped before `.await`).
         loop {
             // "entry gone" (removed) and "storage restored" both mean
             // not-running => closed.
@@ -1105,19 +1083,8 @@ where
 // Listener task
 // ---------------------------------------------------------------------------
 
-// Backoff bounds for a failing `accept()`. Tokio clears the listener's
-// readiness only on `WouldBlock`; every other error leaves it set, so the next
-// `accept()` completes synchronously with the same error and the loop never
-// returns `Poll::Pending`. On the mandatory current-thread runtime that starves
-// every session task - the sessions stop reading input and stop sending
-// `Heartbeat<0>`, and their peers time them out. The sleep is what puts a
-// yield back on that path; the growth just keeps a persistent failure
-// (a descriptor limit, say) from flooding the log.
-//
-// A permanently broken listener (`EBADF`, `ENOTSOCK`) is left retrying rather
-// than broken out of: those have no stable `io::ErrorKind`, so telling them
-// apart needs raw errno values, and the failure mode a `break` trades for is a
-// listener that dies silently.
+// Backoff on failing `accept()`: non-WouldBlock errors keep readiness set, so
+// sleeping yields the current-thread runtime and bounds log rate.
 const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(10);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
 
@@ -1135,17 +1102,8 @@ async fn listener_task<M, S, F, H, C>(
     info!("acceptor listener started");
     let mut backoff = ACCEPT_BACKOFF_MIN;
     loop {
-        // Every wait in this loop is raced against the shutdown signal, and
-        // those two races are the only place the loop observes the shutdown:
-        // reaching an arm below means the flag was clear at that same poll, and
-        // nothing between here and the spawn can set it (`shutdown` is `async`
-        // and the runtime is single-threaded). Any new wait added here has to
-        // join the race, or `shutdown` waits it out.
-        //
-        // Racing `accept()` is what releases the bound address promptly: parked
-        // there, the loop would otherwise sit on the listener until some
-        // unrelated connection happened to arrive, and a replacement acceptor
-        // rebinding that address would fail meanwhile.
+        // Race every await against `stopped()` so `shutdown` releases the
+        // listener promptly without waiting for a new connection.
         let accepted = tokio::select! {
             biased;
             () = inner.stopped() => break,
@@ -1301,47 +1259,24 @@ async fn acceptor_session_task<M, S, F, H, R, W>(
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    // A suspended acceptor admits nothing: drop before reading a byte, so no
-    // identity is derived and no registry entry is consulted. Checked once,
-    // here - a connection that gets past this point completes its handshake
-    // even if `suspend` is called meanwhile. Reported, unlike the shutdown
-    // drop below: the peer knocked while the operator had the door closed,
-    // which is worth knowing about.
+    // Drop suspended connections before reading any bytes; reported to observer.
     if inner.suspended.get() {
         warn!("acceptor suspended, dropping connection before first message");
         inner.reject_connection(peer_addr, ConnectionDropReason::AcceptorSuspended);
         return;
     }
 
-    // Read the first (Logon) message under the acceptor-wide limit - the
-    // session's own `max_message_size` is unknown until the message names
-    // it. The buffer starts at exactly that limit; `from_parts` below grows
-    // it to the session's burst size once the session is known.
+    // Read the first Logon under the acceptor-wide limit until the session's
+    // own `max_message_size` is known.
     let first_message_limit = inner.settings.max_first_message_size;
     let mut input = InputStream::<R, M>::for_first_message(reader, first_message_limit);
 
     // --- Read the first message with the configured logon timeout ---
 
     let logon_timeout = inner.settings.auto_disconnect_after_no_logon_received;
-    // Racing the read against the shutdown signal is what keeps `shutdown` from
-    // waiting out the Logon timeout. `TaskGuard::new` counted this task in
-    // at spawn time, but the `active_sessions` control channel only exists once
-    // the first message has identified a session - so until then the task is
-    // something `shutdown` waits for and cannot reach. A silent connection
-    // (port scanner, load-balancer probe, a peer mid-TLS-handshake) would
-    // otherwise hold up even `ShutdownMode::Disconnect`, whose whole point is
-    // to be immediate.
-    //
-    // The drop goes unreported for the same reason the rest of the shutdown
-    // teardown does: the operator asked for it (`shutdown_teardown_is_not_reported`).
-    //
-    // This race is also the ONLY place this task observes the shutdown. Taking
-    // the message arm means the flag was clear at that same poll, and
-    // everything from here to the session loop - the registry lookup, the
-    // storage take, building the engine - is synchronous, so on a
-    // single-threaded runtime the `async fn shutdown` cannot interleave. A
-    // further flag check down there would be dead code. Adding an `.await`
-    // below reopens the window and needs this race extended to cover it.
+    // Race against `stopped()` so silent connections do not hold up `shutdown`
+    // before registering in `active_sessions`. Everything from here to
+    // `initialize_handler` is synchronous, so no intermediate stop check is needed.
     let first = tokio::select! {
         biased;
         () = inner.stopped() => {
@@ -1351,14 +1286,8 @@ async fn acceptor_session_task<M, S, F, H, R, W>(
         result = inner.timer_backend.timeout(logon_timeout, input.first_message()) => result,
     };
     let (first_msg, session_id) = match first {
-        // The first message must be a Logon(35=A): log an error and
-        // disconnect otherwise (FIX Session Layer §4.3.1, Test Cases
-        // §4.4.2 Scenario 2S). The engine's own pre-logon gate rejects it
-        // too, but too late to matter here - `SessionId::from_inbound`
-        // reads only the CompIDs, so any message type identifies a
-        // registered session and the lookup below would take its storage
-        // out of the registry, locking the real peer out with
-        // `SessionAlreadyActive` for as long as this connection lives.
+        // First message must be Logon(35=A) (§4.3.1, Scenario 2S); reject
+        // before registry lookup so a stray frame cannot claim session storage.
         Ok(Some(FirstMessageEvent::Message(msg))) if msg.msg_type() != MsgTypeBase::Logon => {
             error!(msg_type = ?msg.msg_type(), "first message not a logon");
             inner.reject_connection(peer_addr, ConnectionDropReason::FirstMessageNotLogon);
@@ -1368,12 +1297,8 @@ async fn acceptor_session_task<M, S, F, H, R, W>(
             let session_id = SessionId::from_inbound(&*msg);
             (Ok(msg), session_id)
         }
-        // An identified invalid Logon(35=A) from the wire is answered per
-        // Test Cases Scenario 1S(d): (optional) Reject, Logout with
-        // Text(58), disconnect. The registry lookup below still gates the
-        // answer - identity failures mandate a disconnect without sending
-        // (1S(b)/(c)). The engine runs the escalation itself once the
-        // error is fed into the regular session loop.
+        // Identified invalid Logon: gate through registry lookup (1S(b)/(c)),
+        // then let the engine escalate per Scenario 1S(d).
         Ok(Some(FirstMessageEvent::DeserializeError {
             error,
             invalid_logon_identity: Some(session_id),
@@ -1449,26 +1374,15 @@ async fn acceptor_session_task<M, S, F, H, R, W>(
 
     info!(%session_id, "first message received");
 
-    // Classify under the borrow, but do NOT act on a failure here: reporting
-    // it runs user code, which is free to call back into the `Acceptor` and
-    // would panic on the still-live `sessions` borrow. The block therefore
-    // only yields a verdict; the observer fires below, after the borrow ends.
-    // Borrowing `session_id` for the reason is fine - it outlives the block
-    // and is unrelated to the `RefCell`.
+    // Release the `sessions` borrow before invoking `ConnectionObserver`, which
+    // may re-enter the `Acceptor`.
     let lookup = {
         let mut sessions = inner.sessions.borrow_mut();
         match sessions.get_mut(&session_id) {
             None => Err(ConnectionDropReason::UnknownSession(&session_id)),
-            // A suspended session rejects new inbound connections (the gate
-            // for reconfiguration). Drop the connection like the unknown /
-            // duplicate cases.
             Some(reg) if reg.suspended => Err(ConnectionDropReason::SessionSuspended(&session_id)),
             Some(reg) => match reg.storage.take() {
                 None => Err(ConnectionDropReason::SessionAlreadyActive(&session_id)),
-                // Clone the per-session close signal under the SAME borrow
-                // that takes storage (a plain field clone on the borrowed
-                // `reg`, no new borrow); the guard carries it so its drop can
-                // fire without a fresh lookup.
                 Some(storage) => Ok((reg.session_settings.clone(), storage, reg.closed.clone())),
             },
         }
@@ -1494,11 +1408,8 @@ async fn acceptor_session_task<M, S, F, H, R, W>(
         }
     };
 
-    // Own the storage in a guard that returns it to the registry on ANY
-    // exit from here on - normal return, early return, or panic unwind - so
-    // a panicking session task can never permanently lose the counters or
-    // leave the SessionId locked out. The guard also clears the
-    // `active_sessions` entry and fires the per-session close signal.
+    // Return storage, clear `active_sessions`, and notify `closed` on any exit
+    // (including panic unwind).
     let mut storage_guard = DropGuard::new(storage, {
         let inner = inner.clone();
         let session_id = session_id.clone();
@@ -1507,11 +1418,7 @@ async fn acceptor_session_task<M, S, F, H, R, W>(
             if let Some(reg) = inner.sessions.borrow_mut().get_mut(&session_id) {
                 reg.storage = Some(storage);
             }
-            // Fire the close signal LAST, after every `sessions` /
-            // `active_sessions` borrow above has been released and after the
-            // durable inactive flag (storage restored to `Some`) is written.
-            // Order is load-bearing: a waiter woken by this edge re-reads
-            // `storage.is_some()` and must observe the restored value.
+            // Notify last, after restoring storage and dropping borrows.
             closed.notify_waiters();
         }
     });
@@ -1588,14 +1495,6 @@ async fn acceptor_session_task<M, S, F, H, R, W>(
     .await;
 
     info!(%session_id, "session task finished");
-    // `storage_guard` drops here - storage returned to the registry, the
-    // `active_sessions` entry removed, and the per-session `closed` signal
-    // fired; `_guard` (TaskGuard) drops AFTER it, firing `all_exited`.
-    //
-    // This order is load-bearing: `storage_guard` is a local declared after
-    // `_guard` (a fn parameter), and Rust drops locals before parameters and in
-    // reverse declaration order, so the per-session close signal fires before
-    // `all_exited`. Do NOT hoist `_guard` into a local declared after
-    // `storage_guard` - that would silently flip the order so an
-    // `await_session_closed` waiter could observe storage before it is restored.
+    // Drop order is load-bearing: local `storage_guard` restores storage and
+    // notifies `closed` before parameter `_guard` (TaskGuard) fires `all_exited`.
 }

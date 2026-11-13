@@ -150,10 +150,7 @@ impl SeqPolicy {
     }
 }
 
-/// Failure observed in Stages 2-5 of inbound validation.
-///
-/// Pure observation - no message ownership, no state mutation. Downstream
-/// reactions are applied by [`SessionEngine::validate_envelope`].
+/// Failure observed in Stages 3-5 of inbound header validation.
 #[derive(Debug)]
 enum VerifyError {
     /// Sequence number too high - enqueue or request resend through failed seq.
@@ -162,26 +159,75 @@ enum VerifyError {
     Duplicate,
     /// Reject the message (`CompID` mismatch, `OrigSendingTime`, `SendingTime`).
     Reject {
-        msg_type: MsgTypeField,
-        seq_num: SeqNum,
         error: ValidationError,
         text: Cow<'static, FixStr>,
     },
     /// Sequence number too low without `PossDupFlag` - send `Logout` and disconnect.
-    TooLow {
-        msg_type: MsgTypeField,
-        seq_num: SeqNum,
-        text: Cow<'static, FixStr>,
-    },
+    TooLow { text: Cow<'static, FixStr> },
     /// The persisted incoming counter has reached the implementation limit.
     SeqNumExhausted,
-    /// Message not allowed in current logon state - silent disconnect.
-    InvalidLogonState,
-    /// Traffic other than `Logon` or `Logout` while awaiting reset confirmation.
-    UnexpectedMessageDuringReset,
+}
+
+/// Session-level outcome after a Stage 2-6 validation refusal.
+pub(super) enum RefusalEnd {
+    /// Keep the session open (`Handled` or `EnqueueProcessed`).
+    Continue(HandlerResult),
+    /// Disconnect silently without sending `Logout<5>`.
+    SilentDisconnect(SessionEndReason),
+    /// Stage `Logout<5>` with the refusal text and disconnect.
+    Logout {
+        session_status: Option<SessionStatusField>,
+        reason: SessionEndReason,
+    },
+}
+
+/// Complete specification of a Stage 2-6 validation refusal applied by
+/// [`SessionEngine::refuse_validation`].
+pub(super) struct ValidationRefusal {
+    pub(super) target: Option<(MsgTypeField, SeqNum)>,
+    pub(super) error: ValidationError,
+    pub(super) text: Option<Cow<'static, FixStr>>,
+    pub(super) consume_seq: bool,
+    pub(super) end: RefusalEnd,
+}
+
+impl ValidationRefusal {
+    /// Refusal for an invalid `Logon<A>`: optional `Reject<3>` (if `error`
+    /// defines one), `Logout<5>`, and disconnect with `InvalidLogonState`.
+    pub(super) fn logon(
+        seq_num: SeqNum,
+        error: ValidationError,
+        text: Cow<'static, FixStr>,
+        session_status: Option<SessionStatusField>,
+        consume_seq: bool,
+    ) -> Self {
+        Self {
+            target: Some((MsgTypeBase::Logon.into(), seq_num)),
+            error,
+            text: Some(text),
+            consume_seq,
+            end: RefusalEnd::Logout {
+                session_status,
+                reason: SessionEndReason::InvalidLogonState,
+            },
+        }
+    }
 }
 
 impl<M: SessionMessage> SessionEngine<M> {
+    /// Whether a refusal on `msg_type` must escalate to `Logout<5>` and
+    /// disconnect: any rejection during an unconfirmed local reset, or an
+    /// invalid opening `Logon<A>` before establishment (Test Cases Scenarios
+    /// 1S(d), 1B(d)).
+    pub(super) fn escalates_refusal_to_logout(&self, msg_type: Option<MsgTypeField>) -> bool {
+        self.state.local_reset_unconfirmed
+            || (msg_type == Some(MsgTypeBase::Logon.raw_value())
+                && matches!(
+                    self.state.logon_state,
+                    LogonState::Idle | LogonState::LogonSent
+                ))
+    }
+
     /// Select the header and sequence-number validation policy for `msg_type`
     /// (FIX Session Layer §4.8.8 Table 3).
     fn seq_policy(
@@ -208,34 +254,23 @@ impl<M: SessionMessage> SessionEngine<M> {
         }
     }
 
-    /// Pure verification across Stages 2-5 (`LogonState` -> `CompID` ->
-    /// `SeqPolicy`/`PossDup` -> `SendingTime`).
-    fn verify_envelope(
+    /// Pure verification across Stages 3-5 (`CompID` -> `SeqPolicy`/`PossDup`
+    /// -> `SendingTime`).
+    fn verify_header(
         &self,
-        env: &InboundEnvelope<'_>,
+        msg_type: MsgTypeField,
+        header: &HeaderBase<'_>,
+        reset_seq_num_flag: bool,
+        gap_fill_flag: Option<bool>,
         storage: &impl MessagesStorage,
     ) -> Result<(), VerifyError> {
-        // Stage 2: Session-state gate (`LogonState` x `MsgType` x `ResetSeqNumFlag`).
-        self.check_session_state(env)?;
-
-        // Without a recovered header, Stages 3-5 cannot run; Stage 6 applies
-        // the conservative header-less Reject handling.
-        let (Some(msg_type), Some(header)) = (env.msg_type, env.header) else {
-            return Ok(());
-        };
-
-        let policy = self.seq_policy(msg_type, env.reset_seq_num_flag, env.gap_fill_flag);
+        let policy = self.seq_policy(msg_type, reset_seq_num_flag, gap_fill_flag);
         if policy == SeqPolicy::BypassHeader {
             return Ok(());
         }
 
         // Stage 3: CompID validation (49 / 56).
-        self.check_comp_id(
-            msg_type,
-            header.msg_seq_num,
-            &header.sender_comp_id,
-            &header.target_comp_id,
-        )?;
+        self.check_comp_id(&header.sender_comp_id, &header.target_comp_id)?;
 
         // Stage 4: Sequence ceiling, TooHigh, PossDup/OrigSendingTime, TooLow.
         let next_target = storage.next_target_msg_seq_num().get();
@@ -253,15 +288,15 @@ impl<M: SessionMessage> SessionEngine<M> {
         }
         Self::check_poss_dup(header, msg_type)?;
         if policy.checks_too_low() {
-            Self::check_seq_num_too_low(header, msg_type, next_target)?;
+            Self::check_seq_num_too_low(header, next_target)?;
         }
 
         // Stage 5: SendingTime(52) accuracy.
-        self.check_sending_time(msg_type, header.msg_seq_num, header.sending_time)
+        self.check_sending_time(header.sending_time)
     }
 
     /// Stage 2: Check if the message type is allowed in the current logon state.
-    fn check_session_state(&self, env: &InboundEnvelope<'_>) -> Result<(), VerifyError> {
+    fn check_session_state(&self, env: &InboundEnvelope<'_>) -> Option<ValidationRefusal> {
         let admin_type = env.msg_type.and_then(MsgTypeBase::from_field);
 
         // Unconditional priority in ResetSent ahead of InvalidMsgType: any
@@ -270,73 +305,63 @@ impl<M: SessionMessage> SessionEngine<M> {
             && self.state.logon_state == LogonState::ResetSent
             && !matches!(admin_type, Some(MsgTypeBase::Logon | MsgTypeBase::Logout))
         {
-            return Err(VerifyError::UnexpectedMessageDuringReset);
+            return Some(ValidationRefusal {
+                target: None,
+                error: ValidationError::UnexpectedMessage,
+                text: Some(unexpected_reset_logout_text(env.display_msg_type())),
+                consume_seq: false,
+                end: RefusalEnd::Logout {
+                    session_status: None,
+                    reason: SessionEndReason::InvalidLogonState,
+                },
+            });
         }
-        // No message type is exempt from the pre-logon gate below. In
-        // particular SequenceReset<4> is not: processing it "without regard
-        // to its MsgSeqNum(34)" (Test Cases Scenario 11; FIX Session Layer
-        // §4.8.8, Transport §4.5) suspends the *sequence* check, never the
-        // first-message rule. Letting it through in Idle would let an
-        // unauthenticated peer drive `set_next_target_msg_seq_num` on a
-        // persisted store.
+
+        // Pre-logon gate applies to every message type, including
+        // SequenceReset<4> (Test Cases Scenario 11 suspends only sequence
+        // checking, not the first-message rule of §4.3.1 / Scenario 2S).
         let allowed = match self.state.logon_state {
-            // Pre-logon: only the initial Logon is permitted. FIX Session
-            // Layer §4.3.1: terminate without Logout(35=5) processing
-            // (Test Cases §4.4.2 Scenario 2S).
             LogonState::Idle => admin_type == Some(MsgTypeBase::Logon),
-            // Awaiting peer's Logon acknowledgement: only Logon and Logout are
-            // permitted before Established (Test Cases §4.3.1 Scenario 1B(e);
-            // §4.4.2). Non-Logon/Logout traffic in ResetSent was already
-            // intercepted above with `UnexpectedMessageDuringReset`.
             LogonState::LogonSent | LogonState::ResetSent => {
                 matches!(admin_type, Some(MsgTypeBase::Logon | MsgTypeBase::Logout))
             }
-            // Established (including pre-ready LogonAccepted): anything except
-            // a spurious second Logon without ResetSeqNumFlag=Y. A crossing
-            // reset Logon(141=Y) while a local reset barrier is pending is
-            // refused by `check_peer_reset` with Logout.
             LogonState::LogonAccepted | LogonState::Established => {
                 admin_type != Some(MsgTypeBase::Logon) || env.reset_seq_num_flag
             }
-            // Logout in flight: keep accepting messages already on the wire
-            // (FIX Session Layer §4.10 row 16, §4.10.2), never a Logon.
             LogonState::LogoutSent => admin_type != Some(MsgTypeBase::Logon),
-            // The exchange is complete once our acknowledgement is out
-            // (FIX Session Layer §4.6); the IO loop reads nothing more.
             LogonState::LogoutAcknowledged => false,
         };
         if allowed {
-            Ok(())
+            None
         } else {
             warn!(
                 state = ?self.state.logon_state,
                 reset_seq_num_flag = env.reset_seq_num_flag,
                 "Not allowed: Invalid session state",
             );
-            Err(VerifyError::InvalidLogonState)
+            Some(ValidationRefusal {
+                target: None,
+                error: ValidationError::UnexpectedMessage,
+                text: None,
+                consume_seq: false,
+                end: RefusalEnd::SilentDisconnect(SessionEndReason::InvalidLogonState),
+            })
         }
     }
 
     /// Validate `OrigSendingTime(122)` accompanying `PossDupFlag(43)=Y`:
     /// present (Test Cases §4.5.1 Scenario 2(g), `373=1`) and not after
     /// `SendingTime(52)` (Scenario 2(f), `373=10`). `SequenceReset<4>` is
-    /// exempt - a gap fill carries `43=Y` without an original send to name.
-    //
-    // Ordered between the too-high and too-low checks:
-    // - After too-high, so a PossDup message opening a gap draws ResendRequest
-    //   and is revalidated in sequence when the queue drains.
-    // - Before too-low, so Scenario 2(e)'s duplicate path only ignores a
-    //   duplicate whose OrigSendingTime was checked.
+    /// exempt.
+    // Ordered after TooHigh (gap opens first) and before TooLow (Scenario 2(e)
+    // only ignores duplicates after validating OrigSendingTime).
     fn check_poss_dup(header: &HeaderBase<'_>, msg_type: MsgTypeField) -> Result<(), VerifyError> {
         if !header.poss_dup_flag.unwrap_or(false) || msg_type == MsgTypeBase::SequenceReset {
             return Ok(());
         }
-        let seq_num = header.msg_seq_num;
         let Some(orig_sending_time) = header.orig_sending_time else {
             warn!("PossDupFlag<43>=Y without OrigSendingTime<122>");
             return Err(VerifyError::Reject {
-                msg_type,
-                seq_num,
                 error: ValidationError::MissingOrigSendingTime,
                 text: Cow::Borrowed(fix_str!("Required tag missing: OrigSendingTime(122)")),
             });
@@ -344,8 +369,6 @@ impl<M: SessionMessage> SessionEngine<M> {
         if orig_sending_time.timestamp() > header.sending_time.timestamp() {
             error!("OrigSendingTime<122> after SendingTime<52>");
             return Err(VerifyError::Reject {
-                msg_type,
-                seq_num,
                 error: ValidationError::OrigSendingTimeAfterSendingTime,
                 text: Cow::Borrowed(fix_str!("OrigSendingTime(122) after SendingTime(52)")),
             });
@@ -356,7 +379,6 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// Check for a sequence number below `next_target`.
     fn check_seq_num_too_low(
         header: &HeaderBase<'_>,
-        msg_type: MsgTypeField,
         next_target: SeqNum,
     ) -> Result<(), VerifyError> {
         let seq_num = header.msg_seq_num;
@@ -370,19 +392,12 @@ impl<M: SessionMessage> SessionEngine<M> {
         error!(next_target, "Target MsgSeqNum too low, got {seq_num}");
         let text = format!("MsgSeqNum too low, expected {next_target}, got {seq_num}");
         Err(VerifyError::TooLow {
-            msg_type,
-            seq_num,
             text: Cow::Owned(FixString::from_ascii_lossy(text.into_bytes())),
         })
     }
 
     /// Check `SendingTime(52)` accuracy against `max_latency`.
-    fn check_sending_time(
-        &self,
-        msg_type: MsgTypeField,
-        seq_num: SeqNum,
-        sending_time: UtcTimestamp,
-    ) -> Result<(), VerifyError> {
+    fn check_sending_time(&self, sending_time: UtcTimestamp) -> Result<(), VerifyError> {
         let Some(max_latency) = self.session_settings.max_latency else {
             return Ok(());
         };
@@ -399,8 +414,6 @@ impl<M: SessionMessage> SessionEngine<M> {
                 "SendingTime<52> verification failed"
             );
             Err(VerifyError::Reject {
-                msg_type,
-                seq_num,
                 error: ValidationError::SendingTimeAccuracy { max_latency },
                 text: Cow::Borrowed(fix_str!("SendingTime accuracy problem")),
             })
@@ -412,8 +425,6 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// Validate `SenderCompID(49)` and `TargetCompID(56)` against session identity.
     fn check_comp_id(
         &self,
-        msg_type: MsgTypeField,
-        seq_num: SeqNum,
         sender_comp_id: &FixStr,
         target_comp_id: &FixStr,
     ) -> Result<(), VerifyError> {
@@ -422,8 +433,6 @@ impl<M: SessionMessage> SessionEngine<M> {
         }
         if self.session_id.sender_comp_id() != target_comp_id {
             Err(VerifyError::Reject {
-                msg_type,
-                seq_num,
                 error: ValidationError::CompIdMismatch {
                     tag: TAG_TARGET_COMP_ID,
                     expected: self.session_id.sender_comp_id().to_owned(),
@@ -432,8 +441,6 @@ impl<M: SessionMessage> SessionEngine<M> {
             })
         } else if self.session_id.target_comp_id() != sender_comp_id {
             Err(VerifyError::Reject {
-                msg_type,
-                seq_num,
                 error: ValidationError::CompIdMismatch {
                     tag: TAG_SENDER_COMP_ID,
                     expected: self.session_id.target_comp_id().to_owned(),
@@ -445,41 +452,51 @@ impl<M: SessionMessage> SessionEngine<M> {
         }
     }
 
-    /// Emit a session-level `Reject<3>` when `error` maps to a reject reason.
-    pub(super) fn reject_validation(
+    /// Apply a Stage 2-6 validation refusal in fixed order:
+    /// `on_input_error` -> optional `consume_seq_num` -> optional `Reject<3>`
+    /// -> optional `Logout<5>` + `Disconnect`.
+    pub(super) fn refuse_validation<S: MessagesStorage, H: SessionHandler<M>>(
         &mut self,
-        msg_type: MsgTypeField,
-        seq_num: SeqNum,
-        error: &ValidationError,
-        text: Cow<'static, FixStr>,
-    ) {
-        if let Some(reason) = error.reject_reason() {
+        msg: Option<&M>,
+        refusal: ValidationRefusal,
+        storage: &mut S,
+        handler: &mut H,
+    ) -> Result<HandlerResult, FatalError> {
+        if let Some(msg) = msg {
+            handler.on_input_error(InputError::Validation {
+                msg,
+                error: &refusal.error,
+            });
+        }
+        if refusal.consume_seq
+            && let Some((msg_type, seq_num)) = refusal.target
+        {
+            self.consume_seq_num(msg_type, seq_num, storage)?;
+        }
+        // Preserve the original diagnostic on both replies when escalating
+        // (Test Cases Scenarios 1S(d), 2(k), and 2(o)).
+        if let (Some((msg_type, seq_num)), Some(reason)) =
+            (refusal.target, refusal.error.reject_reason())
+        {
             self.send_reject(
                 Some(Cow::Owned(msg_type.as_fix_str().to_owned())),
                 seq_num,
                 reason,
-                error.tag(),
-                Some(text),
+                refusal.error.tag(),
+                refusal.text.clone(),
             );
         }
-    }
-
-    /// Emit any `Reject<3>` for `error`, stage a farewell `Logout<5>` with the
-    /// same diagnostic text, and return a disconnect outcome.
-    pub(super) fn refuse_with_logout(
-        &mut self,
-        msg_type: MsgTypeField,
-        seq_num: SeqNum,
-        error: &ValidationError,
-        text: Cow<'static, FixStr>,
-        session_status: Option<SessionStatusField>,
-        reason: SessionEndReason,
-    ) -> HandlerResult {
-        // Preserve the original diagnostic on both replies
-        // (Test Cases Scenarios 1S(d), 2(k), and 2(o)).
-        self.reject_validation(msg_type, seq_num, error, text.clone());
-        self.push_logout(session_status, Some(text));
-        HandlerResult::Disconnect(reason)
+        Ok(match refusal.end {
+            RefusalEnd::Continue(result) => result,
+            RefusalEnd::SilentDisconnect(reason) => HandlerResult::Disconnect(reason),
+            RefusalEnd::Logout {
+                session_status,
+                reason,
+            } => {
+                self.push_logout(session_status, refusal.text);
+                HandlerResult::Disconnect(reason)
+            }
+        })
     }
 
     /// Run Stages 2-5 on `env`, notifying `handler` when `msg` is present and
@@ -492,30 +509,41 @@ impl<M: SessionMessage> SessionEngine<M> {
         msg: Option<&M>,
         handler: &mut H,
     ) -> Result<Option<HandlerResult>, FatalError> {
-        let Some(error) = self.verify_envelope(env, storage).err() else {
+        // Stage 2: Session-state gate (`LogonState` x `MsgType` x `ResetSeqNumFlag`).
+        if let Some(refusal) = self.check_session_state(env) {
+            return self
+                .refuse_validation(msg, refusal, storage, handler)
+                .map(Some);
+        }
+
+        // Without a recovered header, Stages 3-5 cannot run; Stage 6 applies
+        // the conservative header-less Reject handling.
+        let (Some(msg_type), Some(header)) = (env.msg_type, env.header) else {
             return Ok(None);
         };
 
-        Ok(Some(match error {
-            VerifyError::TooHigh => HandlerResult::EnqueueDeferred,
+        let Some(error) = self
+            .verify_header(
+                msg_type,
+                header,
+                env.reset_seq_num_flag,
+                env.gap_fill_flag,
+                storage,
+            )
+            .err()
+        else {
+            return Ok(None);
+        };
 
-            VerifyError::Duplicate => HandlerResult::Handled,
-
+        let target = Some((msg_type, header.msg_seq_num));
+        match error {
+            VerifyError::TooHigh => Ok(Some(HandlerResult::EnqueueDeferred)),
+            VerifyError::Duplicate => Ok(Some(HandlerResult::Handled)),
             VerifyError::SeqNumExhausted => {
                 self.end_session_if_target_numbering_exhausted(storage);
-                HandlerResult::Handled
+                Ok(Some(HandlerResult::Handled))
             }
-
-            VerifyError::Reject {
-                msg_type,
-                seq_num,
-                error,
-                text,
-            } => {
-                if let Some(msg) = msg {
-                    handler.on_input_error(InputError::Validation { msg, error: &error });
-                }
-                self.consume_seq_num(msg_type, seq_num, storage)?;
+            VerifyError::Reject { error, text } => {
                 let disconnect = match &error {
                     ValidationError::CompIdMismatch { .. } => Some(SessionEndReason::InvalidCompId),
                     ValidationError::SendingTimeAccuracy { .. } => {
@@ -524,70 +552,52 @@ impl<M: SessionMessage> SessionEngine<M> {
                     ValidationError::OrigSendingTimeAfterSendingTime => {
                         Some(SessionEndReason::InvalidOrigSendingTime)
                     }
-                    // An invalid opening Logon (Test Cases Scenarios 1S(d),
-                    // 1B(d)) or a rejected reset ACK number is terminal.
-                    ValidationError::MissingOrigSendingTime => (self.state.local_reset_unconfirmed
-                        || (msg_type == MsgTypeBase::Logon
-                            && matches!(
-                                self.state.logon_state,
-                                LogonState::Idle | LogonState::LogonSent
-                            )))
-                    .then_some(SessionEndReason::InvalidLogonState),
+                    ValidationError::MissingOrigSendingTime => self
+                        .escalates_refusal_to_logout(Some(msg_type))
+                        .then_some(SessionEndReason::InvalidLogonState),
                     _ => None,
                 };
-                if let Some(reason) = disconnect {
-                    self.refuse_with_logout(msg_type, seq_num, &error, text, None, reason)
-                } else {
-                    self.reject_validation(msg_type, seq_num, &error, text);
-                    HandlerResult::Handled
-                }
-            }
-
-            VerifyError::TooLow {
-                msg_type,
-                seq_num,
-                text,
-            } => {
-                let error = ValidationError::MsgSeqNumTooLow {
-                    expected: storage.next_target_msg_seq_num().get(),
+                let end = match disconnect {
+                    Some(reason) => RefusalEnd::Logout {
+                        session_status: None,
+                        reason,
+                    },
+                    None => RefusalEnd::Continue(HandlerResult::Handled),
                 };
-                if let Some(msg) = msg {
-                    handler.on_input_error(InputError::Validation { msg, error: &error });
-                }
-                self.refuse_with_logout(
-                    msg_type,
-                    seq_num,
-                    &error,
-                    text,
-                    Some(SessionStatusBase::ReceivedMsgSeqNumTooLow.into()),
-                    SessionEndReason::MsgSeqNumTooLow,
+                self.refuse_validation(
+                    msg,
+                    ValidationRefusal {
+                        target,
+                        error,
+                        text: Some(text),
+                        consume_seq: true,
+                        end,
+                    },
+                    storage,
+                    handler,
                 )
+                .map(Some)
             }
-
-            VerifyError::InvalidLogonState => {
-                if let Some(msg) = msg {
-                    handler.on_input_error(InputError::Validation {
-                        msg,
-                        error: &ValidationError::UnexpectedMessage,
-                    });
-                }
-                HandlerResult::Disconnect(SessionEndReason::InvalidLogonState)
-            }
-
-            VerifyError::UnexpectedMessageDuringReset => {
-                if let Some(msg) = msg {
-                    handler.on_input_error(InputError::Validation {
-                        msg,
-                        error: &ValidationError::UnexpectedMessage,
-                    });
-                }
-                self.push_logout(
-                    None,
-                    Some(unexpected_reset_logout_text(env.display_msg_type())),
-                );
-                HandlerResult::Disconnect(SessionEndReason::InvalidLogonState)
-            }
-        }))
+            VerifyError::TooLow { text } => self
+                .refuse_validation(
+                    msg,
+                    ValidationRefusal {
+                        target,
+                        error: ValidationError::MsgSeqNumTooLow {
+                            expected: storage.next_target_msg_seq_num().get(),
+                        },
+                        text: Some(text),
+                        consume_seq: false,
+                        end: RefusalEnd::Logout {
+                            session_status: Some(SessionStatusBase::ReceivedMsgSeqNumTooLow.into()),
+                            reason: SessionEndReason::MsgSeqNumTooLow,
+                        },
+                    },
+                    storage,
+                    handler,
+                )
+                .map(Some),
+        }
     }
 
     /// Stage 6: Validate `NewSeqNo(36)` on a `SequenceReset<4>` after Stages
@@ -597,35 +607,38 @@ impl<M: SessionMessage> SessionEngine<M> {
         msg: &M,
         header: &HeaderBase<'_>,
         sequence_reset: SequenceResetBase,
-        storage: &S,
+        storage: &mut S,
         handler: &mut H,
-    ) -> Option<HandlerResult> {
+    ) -> Result<Option<HandlerResult>, FatalError> {
         let gap_fill_flag = sequence_reset.gap_fill_flag.unwrap_or(false);
         const MSG_TYPE: MsgTypeField = MsgTypeBase::SequenceReset.raw_value();
 
-        // A GapFill reaches this check in sequence. Equality is invalid
-        // there (Test Cases Scenario 10(e)), but a Reset with the same
-        // NewSeqNo is accepted (Scenario 11(b)). Neither refusal consumes
-        // an incoming number (Scenario 11(c)).
+        // GapFill equality is invalid (Scenario 10(e)); Reset equality is
+        // accepted (Scenario 11(b)). Refusals never consume NextNumIn (11(c)).
         let new_seq_no = sequence_reset.new_seq_no;
         let next_target = storage.next_target_msg_seq_num().get();
         if new_seq_no < next_target || (gap_fill_flag && new_seq_no == next_target) {
-            let error = ValidationError::InvalidNewSeqNo {
-                expected: next_target,
-            };
-            handler.on_input_error(InputError::Validation { msg, error: &error });
-            self.reject_validation(
-                MSG_TYPE,
-                header.msg_seq_num,
-                &error,
-                Cow::Borrowed(fix_str!(
-                    "ValueIsIncorrect (tag=36) - attempt to lower sequence number"
-                )),
-            );
-            return Some(HandlerResult::Handled);
+            return self
+                .refuse_validation(
+                    Some(msg),
+                    ValidationRefusal {
+                        target: Some((MSG_TYPE, header.msg_seq_num)),
+                        error: ValidationError::InvalidNewSeqNo {
+                            expected: next_target,
+                        },
+                        text: Some(Cow::Borrowed(fix_str!(
+                            "ValueIsIncorrect (tag=36) - attempt to lower sequence number"
+                        ))),
+                        consume_seq: false,
+                        end: RefusalEnd::Continue(HandlerResult::Handled),
+                    },
+                    storage,
+                    handler,
+                )
+                .map(Some);
         }
 
-        None
+        Ok(None)
     }
 
     /// Stage 6: Validate requested range on a `ResendRequest<2>` after Stages
@@ -642,29 +655,34 @@ impl<M: SessionMessage> SessionEngine<M> {
 
         let begin_seq_no = resend_request.begin_seq_no;
         let end_seq_no = resend_request.end_seq_no;
-        // BeginSeqNo starts at 1; EndSeqNo=0 means infinity (Session Layer
-        // Sections 4.1, 4.8.2). An invalid range draws Reject 373=5
-        // (Test Cases Scenario 14(e)), even when its MsgSeqNum is too high:
-        // a queued ResendRequest is not processed again after gap recovery.
+        // BeginSeqNo >= 1; EndSeqNo=0 means infinity (§4.1, §4.8.2). Invalid
+        // ranges draw Reject 373=5 (Scenario 14(e)), even when too high.
         if begin_seq_no == 0 || (end_seq_no != 0 && begin_seq_no > end_seq_no) {
-            let error = ValidationError::InvalidResendRange;
-            handler.on_input_error(InputError::Validation { msg, error: &error });
+            let too_high = header.msg_seq_num > storage.next_target_msg_seq_num().get();
             let text = Cow::Owned(FixString::from_ascii_lossy(
                 format!(
                     "ValueIsIncorrect (tag=7) - invalid resend range {begin_seq_no}..{end_seq_no}"
                 )
                 .into_bytes(),
             ));
-            let too_high = header.msg_seq_num > storage.next_target_msg_seq_num().get();
-            if !too_high {
-                self.consume_seq_num(MSG_TYPE, header.msg_seq_num, storage)?;
-            }
-            self.reject_validation(MSG_TYPE, header.msg_seq_num, &error, text);
-            return Ok(Some(if too_high {
-                HandlerResult::EnqueueProcessed
-            } else {
-                HandlerResult::Handled
-            }));
+            return self
+                .refuse_validation(
+                    Some(msg),
+                    ValidationRefusal {
+                        target: Some((MSG_TYPE, header.msg_seq_num)),
+                        error: ValidationError::InvalidResendRange,
+                        text: Some(text),
+                        consume_seq: !too_high,
+                        end: RefusalEnd::Continue(if too_high {
+                            HandlerResult::EnqueueProcessed
+                        } else {
+                            HandlerResult::Handled
+                        }),
+                    },
+                    storage,
+                    handler,
+                )
+                .map(Some);
         }
 
         Ok(None)

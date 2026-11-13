@@ -2,14 +2,13 @@
 
 use std::{
     borrow::Cow,
-    num::NonZeroU64,
     time::{Duration, Instant},
 };
 
 use chrono::Utc;
 use easyfix_core::{
     base_messages::{AdminBase, HeartbeatBase, TestRequestBase},
-    basic_types::{FixStr, FixString, Int, NonZeroSeqNum, SeqNum},
+    basic_types::{FixStr, FixString, SeqNum},
     fix_str,
     message::SessionMessage,
 };
@@ -53,10 +52,7 @@ impl<M: SessionMessage> SessionEngine<M> {
     }
 
     /// Effective heartbeat interval, or `None` when heartbeats are disabled
-    /// (negotiated `HeartBtInt=0`, FIX Transport §5.1). The single source of
-    /// truth for keep-alive deadlines: the output heartbeat fires at this
-    /// interval and the input-timeout TestRequest at 1.2x it; when `None` both
-    /// deadlines stay unarmed.
+    /// (negotiated `HeartBtInt=0`, FIX Transport §5.1).
     pub(super) fn heartbeat_interval(&self) -> Option<Duration> {
         self.state
             .heartbeat_interval
@@ -84,14 +80,8 @@ impl<M: SessionMessage> SessionEngine<M> {
         test_req_id: Option<&FixStr>,
         storage: &mut S,
     ) -> Result<HandlerResult, FatalError> {
-        // Session Layer §4.5.5 (and Transport §5.1 para 3) answers a
-        // TestRequest with a Heartbeat carrying its TestReqID(112), whereas
-        // Transport §5.1 para 2 states the timeout condition broadly ("If
-        // there is still no Heartbeat message received").
-        // `verify_test_request_id` picks between the strict and lenient checks.
-        // Either way the probe is cleared by a Heartbeat and by nothing else -
-        // Testcases §4.5.5 Scenario 6 notes the answer "may not be the next
-        // message received", so intervening traffic proves nothing.
+        // Probes clear only on a Heartbeat (Test Cases §4.5.5 Scenario 6);
+        // `verify_test_request_id` selects strict TestReqID(112) matching (§4.5.5).
         if self.session_settings.verify_test_request_id {
             if let Some(test_req_id) = test_req_id {
                 self.state.grace_period_test_req_ids.remove(test_req_id);
@@ -115,54 +105,6 @@ impl<M: SessionMessage> SessionEngine<M> {
         Ok(HandlerResult::Handled)
     }
 
-    /// Complete a satisfied running-session reset barrier once all old-epoch
-    /// outbound replies, resends, and inbound recovery have drained.
-    ///
-    /// Returns `Ok(true)` if storage was reset and `Logon(141=Y, 34=1)` was
-    /// staged (entering [`LogonState::ResetSent`]).
-    pub(crate) fn maybe_complete_pending_reset<S: MessagesStorage>(
-        &mut self,
-        storage: &mut S,
-    ) -> Result<bool, FatalError> {
-        self.ensure_healthy()?;
-        if self.loop_exit().is_some()
-            || self.state.logon_state != LogonState::Established
-            || !matches!(
-                self.state.pending_local_reset,
-                Some(PendingLocalReset::ProbeSatisfied)
-            )
-            || self.has_resend_work()
-            || self.has_accumulated_resend_gap()
-            || !self.admin_output.is_empty()
-            || !self.output.is_empty()
-            || !self.state.queue.is_empty()
-            || !self.inbound_recovery_finished(storage)
-        {
-            return Ok(false);
-        }
-        self.reset_storage(storage)?;
-        self.state.pending_local_reset = None;
-        self.state.grace_period_test_req_ids.clear();
-        self.discard_recovery_state();
-        self.state.local_reset_unconfirmed = true;
-        let next_expected = self
-            .session_settings
-            .enable_next_expected_msg_seq_num
-            .then_some(1);
-        self.state.next_expected_msg_seq_num = next_expected.and_then(NonZeroSeqNum::new);
-        // Production writers originate in u16 settings or nonnegative
-        // wire Int values, so the effective interval always fits Int.
-        let heart_bt_int = Int::try_from(self.state.heartbeat_interval.map_or(0, NonZeroU64::get))
-            .unwrap_or(Int::MAX);
-        self.send_logon_response(heart_bt_int, true, next_expected);
-        self.state.logon_state = LogonState::ResetSent;
-        self.timers.enter_reset_sent(
-            self.session_settings
-                .auto_disconnect_after_no_logon_response,
-        );
-        Ok(true)
-    }
-
     pub(super) fn process_test_request<S: MessagesStorage>(
         &mut self,
         test_req_id: FixString,
@@ -173,26 +115,10 @@ impl<M: SessionMessage> SessionEngine<M> {
         Ok(HandlerResult::Handled)
     }
 
-    /// No input received within timeout. Send TestRequest or escalate.
-    ///
-    /// If grace period is active (unanswered TestRequests >= limit),
-    /// sends Logout and sets disconnect. Otherwise generates a unique
-    /// TestReqID, sends TestRequest, and registers it for grace period
-    /// tracking. Does nothing while the session is not logged on.
-    //
-    // Silent while not logged on because a `TestRequest<1>` there asks the peer
-    // to prove the liveness of a session that does not exist yet. Worse, if our
-    // own `Logon<A>` never reached the peer, the probe becomes its first
-    // message - and a first message that is not a Logon puts us on the
-    // disconnect path (Session Layer §4.3.1; Test Cases Scenario 2S), which is
-    // exactly what `check_logon_state` does to a peer in `Idle`. An incomplete
-    // handshake is the handshake deadline's job instead.
-    //
-    // `is_logged_on()` also covers `LogoutSent`, which a session can enter
-    // straight from `Idle` / `LogonSent` when the application or a `ControlMsg`
-    // logs out mid-handshake. Probing there is a deliberate non-exception: we
-    // have written a `Logout<5>` the peer owes an answer to, so the keep-alive
-    // has something to keep alive, and the logout response deadline bounds it.
+    /// No input received within timeout: send a `TestRequest<1>` probe or
+    /// escalate to `Logout<5>` once unanswered probes reach the configured limit.
+    // Silent before logon so a probe cannot become a non-Logon first message
+    // (§4.3.1, Scenario 2S). Active in LogoutSent while awaiting the peer's reply.
     #[cfg(test)]
     pub(super) fn on_input_timeout(&mut self) {
         self.on_input_timeout_at(self.timers.now());
@@ -227,11 +153,7 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.send_test_request(Cow::Owned(test_req_id));
     }
 
-    /// No output sent within timeout. Sends a Heartbeat once the session is
-    /// logged on, and nothing before that.
-    //
-    // Same reasoning as [`Self::on_input_timeout`]: a `Heartbeat<0>` that
-    // overtakes a lost `Logon<A>` is a first message that is not a Logon.
+    /// No output sent within timeout: send a `Heartbeat<0>` once logged on.
     pub(super) fn on_output_timeout(&mut self) {
         if self.should_disconnect() || !self.outbound_keep_alive_active() {
             return;

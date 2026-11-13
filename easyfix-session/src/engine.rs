@@ -15,7 +15,6 @@ use easyfix_core::{
     basic_types::{FixStr, FixString, MsgTypeField, NonZeroSeqNum, SeqNum, SessionStatusField},
     fix_str,
     message::SessionMessage,
-    serializer::SerializeError,
 };
 use thiserror::Error;
 use tracing::{Span, error, info, info_span, warn};
@@ -155,20 +154,13 @@ pub(crate) enum PendingOutput {
 /// `on_admin_msg_in` callback into [`SessionEngine::process_admin_input`].
 #[derive(Debug)]
 pub(crate) enum ValidatedAdmin {
-    Heartbeat {
-        test_req_id: Option<FixString>,
-    },
-    TestRequest {
-        test_req_id: FixString,
-    },
+    Heartbeat { test_req_id: Option<FixString> },
+    TestRequest { test_req_id: FixString },
     ResendRequest(ResendRequestBase),
     Reject,
     SequenceReset(SequenceResetBase),
     Logout,
-    Logon {
-        logon: LogonBase,
-        confirms_local_reset: bool,
-    },
+    Logon(LogonBase),
 }
 
 pub(super) fn msg_span(dir: &'static str, msg_type: MsgTypeField, seq_num: SeqNum) -> Span {
@@ -240,19 +232,6 @@ enum PendingLocalReset {
     ProbeSatisfied,
 }
 
-/// Classification of the admin message most recently prepared by
-/// [`SessionEngine::prepare_next_admin`], used to react to critical
-/// serialization failures and `Logout` delivery without `io` branching on
-/// message types.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum AdminOutputKind {
-    #[default]
-    Other,
-    Logon,
-    Logout,
-    ResetProbe,
-}
-
 /// Phase of a locally requested running reset, for time-budget selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ResetPhase {
@@ -279,9 +258,10 @@ enum ClosingMode {
 }
 
 /// Latched closing state combining the first-writer [`SessionEnd`] report with
-/// the active [`ClosingMode`].
+/// the active [`ClosingMode`]. `end` becomes `None` once consumed when a sticky
+/// mode (`LogonAborted` / `FatalStorage`) must remain latched.
 struct ClosingState {
-    end: SessionEnd,
+    end: Option<SessionEnd>,
     mode: ClosingMode,
 }
 
@@ -297,8 +277,9 @@ struct SessionState<M> {
     // Never reset with the FIX counters: a late Heartbeat must not match a
     // later probe, even when the clock has not advanced.
     reset_probe_count: u64,
-    /// Kind of the admin message currently being prepared/flushed.
-    in_flight_admin: AdminOutputKind,
+    /// Whether the admin message most recently prepared by `prepare_next_admin`
+    /// is a `Logout<5>` whose transport write arms the logout/peer-close timer.
+    in_flight_logout: bool,
     /// `Some` once the session has decided to close, carrying the first-writer
     /// [`SessionEnd`] report and teardown [`ClosingMode`].
     closing: Option<ClosingState>,
@@ -339,7 +320,7 @@ impl<M> SessionState<M> {
             local_reset_unconfirmed: false,
             pending_local_reset: None,
             reset_probe_count: 0,
-            in_flight_admin: AdminOutputKind::Other,
+            in_flight_logout: false,
             closing: None,
             grace_period_test_req_ids: HashSet::new(),
             next_expected_msg_seq_num: None,
@@ -509,42 +490,10 @@ impl<M: SessionMessage> SessionEngine<M> {
             )
     }
 
-    /// Handle a serialization failure of the most recently prepared admin
-    /// message. Returns `true` if the failure ended the connection (for
-    /// critical admin messages: `Logon<A>`, `Logout<5>`, or the pending
-    /// running-reset probe `TestRequest<1>`).
-    pub(super) fn on_admin_serialize_error(&mut self, error: SerializeError) -> bool {
-        match mem::take(&mut self.state.in_flight_admin) {
-            AdminOutputKind::Logon => {
-                self.admin_output.clear();
-                self.end_transport(Termination::SerializeError(error));
-                if let Some(closing) = &mut self.state.closing
-                    && closing.mode != ClosingMode::FatalStorage
-                {
-                    closing.mode = ClosingMode::LogonAborted;
-                }
-                true
-            }
-            AdminOutputKind::Logout => {
-                self.admin_output.clear();
-                self.end_transport(Termination::SerializeError(error));
-                true
-            }
-            AdminOutputKind::ResetProbe => {
-                self.state.pending_local_reset = None;
-                self.timers.disarm_protocol();
-                self.admin_output.clear();
-                self.end_transport(Termination::SerializeError(error));
-                true
-            }
-            AdminOutputKind::Other => false,
-        }
-    }
-
     /// Mark the most recently dequeued admin message as delivered to the
     /// transport.
     pub(crate) fn mark_admin_written(&mut self) {
-        if mem::take(&mut self.state.in_flight_admin) == AdminOutputKind::Logout {
+        if mem::take(&mut self.state.in_flight_logout) {
             self.mark_logout_written();
         }
     }
@@ -705,7 +654,10 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// The recorded session ending, if one has been decided.
     #[cfg(test)]
     pub(crate) fn session_end(&self) -> Option<&SessionEnd> {
-        self.state.closing.as_ref().map(|closing| &closing.end)
+        self.state
+            .closing
+            .as_ref()
+            .and_then(|closing| closing.end.as_ref())
     }
 
     fn end_context(&self) -> EndContext {
@@ -740,11 +692,11 @@ impl<M: SessionMessage> SessionEngine<M> {
         if self.state.closing.is_none() {
             self.cancel_pending_local_reset();
             self.state.closing = Some(ClosingState {
-                end: SessionEnd {
+                end: Some(SessionEnd {
                     context,
                     termination,
                     reset_unconfirmed: self.state.local_reset_unconfirmed,
-                },
+                }),
                 mode,
             });
         }
@@ -763,7 +715,9 @@ impl<M: SessionMessage> SessionEngine<M> {
     /// Record a transport outcome without replacing an earlier session cause.
     pub(crate) fn end_transport(&mut self, termination: Termination) {
         if let Some(closing) = &mut self.state.closing {
-            closing.end.termination = termination;
+            if let Some(end) = &mut closing.end {
+                end.termination = termination;
+            }
             if closing.mode == ClosingMode::DrainAppThenAdmin {
                 closing.mode = ClosingMode::FlushAdmin;
             }
@@ -785,29 +739,22 @@ impl<M: SessionMessage> SessionEngine<M> {
 
     /// Consume the report after releasing the transport and finishing sends.
     pub(crate) fn take_session_end(&mut self) -> SessionEnd {
-        match self.state.closing.take() {
-            Some(closing) => {
+        let taken = match &mut self.state.closing {
+            Some(closing)
                 if matches!(
                     closing.mode,
                     ClosingMode::LogonAborted | ClosingMode::FatalStorage
-                ) {
-                    self.state.closing = Some(ClosingState {
-                        end: SessionEnd {
-                            context: self.end_context(),
-                            termination: Termination::LocalClose,
-                            reset_unconfirmed: self.state.local_reset_unconfirmed,
-                        },
-                        mode: closing.mode,
-                    });
-                }
-                closing.end
+                ) =>
+            {
+                closing.end.take()
             }
-            None => SessionEnd {
-                context: self.end_context(),
-                termination: Termination::LocalClose,
-                reset_unconfirmed: self.state.local_reset_unconfirmed,
-            },
-        }
+            closing => closing.take().and_then(|c| c.end),
+        };
+        taken.unwrap_or_else(|| SessionEnd {
+            context: self.end_context(),
+            termination: Termination::LocalClose,
+            reset_unconfirmed: self.state.local_reset_unconfirmed,
+        })
     }
 
     /// Complete the acceptor's opening transition once its initial `Logon<A>`
@@ -990,38 +937,11 @@ impl<M: SessionMessage> SessionEngine<M> {
     }
 
     /// End the session when the incoming counter reaches `SeqNum::MAX`.
-    ///
-    /// Called once per processed input, after the protocol handlers have run.
-    /// A `Logout<5>` goes out unless one already has - the session then ends
-    /// with a `Text(58)` saying why, rather than a bare transport close.
     //
-    // Deliberately not inlined at the ten sites that advance the counter.
-    // Three of them emit a Logout of their own in the same call - the peer
-    // would see "Logout, Reject, Logout" - and a fourth runs after the Logon
-    // acknowledgement. One reaction per input keeps the wire honest.
-    //
-    // The `LogoutSent` arm is load-bearing, not belt-and-braces: a Logout can
-    // be staged without latching `should_disconnect` at all - `ControlMsg::
-    // Logout` and `InputAction::Logout { disconnect: false }` both do - so the
-    // early return above does not cover it. An application asking for a
-    // graceful logout, followed by a peer message that uses up the incoming
-    // numbering, is exactly the case that arm catches.
-    //
-    // The state is deliberately NOT narrowed to `Established`. `VerifyError::
-    // SeqNumExhausted` calls here directly when `NextNumIn` is already
-    // `SeqNum::MAX` during `Idle` or `LogonSent` (such as a reconnect before
-    // any reset), and an accepted opening `Logon` at `SeqNum::MAX - 1` on the
-    // acceptor reaches here in `LogonAccepted` right after staging its ACK.
-    //
-    // §4.3.1's bare-drop mandate is not weakened by that: a non-Logon first
-    // message never reaches here, because `check_session_state` turns it into
-    // an `InvalidLogonState` disconnect that latches above. Neither do
-    // Scenario 1S(b)/(c) - duplicate or unauthenticated identity is settled
-    // before the engine sees a message, which is what keeps their "would
-    // consume a MsgSeqNum" warning satisfied.
-    //
-    // The counter itself preserves exhaustion across reconnects. This also
-    // handles SequenceReset raising NextNumIn directly to MAX.
+    // Runs once per input after handlers to emit at most one Logout; stays open
+    // across Idle/LogonSent/LogonAccepted/LogoutSent (without weakening
+    // §4.3.1's bare-drop mandate for non-Logon first frames) and covers
+    // SequenceReset jumps to MAX.
     pub(super) fn end_session_if_target_numbering_exhausted<S: MessagesStorage>(
         &mut self,
         storage: &S,
@@ -1029,18 +949,12 @@ impl<M: SessionMessage> SessionEngine<M> {
         if self.should_disconnect() || storage.next_target_msg_seq_num().get() < SeqNum::MAX {
             return;
         }
-        // The peer's Logout took the last number and is already answered; the
-        // connection is now the peer's to close. The exhausted counter still
-        // prevents resuming the old numbering on the next connection.
+        // Peer's Logout already took the last number and was answered.
         if self.state.logon_state == LogonState::LogoutAcknowledged {
             return;
         }
         error!("Incoming sequence numbers exhausted; a sequence number reset is required");
         if self.state.logon_state != LogonState::LogoutSent {
-            // `push_logout`, not `send_logout`: the connection ends in this
-            // same iteration, so there is no response to wait for, and
-            // entering `LogoutSent` from `LogonSent` would mark a half-open
-            // handshake as logged on.
             self.push_logout(
                 None,
                 Some(Cow::Borrowed(fix_str!(

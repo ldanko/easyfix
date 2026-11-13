@@ -69,28 +69,12 @@ fn build_gap_fill<M: SessionMessage>(
     ))
 }
 
-/// Validate at registration time that `max_message_size` can hold the
-/// largest possible `SequenceReset`-GapFill for this session identity.
-///
-/// The gap-fill's only variable-length parts are the seq num digit counts
-/// (maximal at `SeqNum::MAX - 1` and `SeqNum::MAX`), the optional
-/// `PossDupFlag` (included), and
-/// `SendingTime`, whose width is fixed by `time_precision`. A successful
-/// probe therefore proves every gap-fill the engine can emit fits a
-/// `max_message_size` serialization window, which is what lets
-/// `write_gap_fill_to_transient` treat serialization failure as unreachable.
-/// Keep it a real serialization rather than a size calculation - that is what
-/// makes the other failure modes unreachable too.
-///
-/// That proof holds only while `time_precision` is the value the session
-/// will actually run with - pass it from the same `SessionSettings`. The
-/// error is one-sided: a probe wider than the runtime merely overestimates,
-/// but a narrower one (`Millis` probing for a `Nanos` session: six bytes)
-/// under-measures and the unreachability claim goes with it.
-///
-/// On failure returns the approximate number of bytes required (measured
-/// with a wider BodyLength placeholder, so it may overcount by a few
-/// bytes).
+/// Validate at registration time that `max_message_size` can serialize the
+/// worst-case `SequenceReset`-GapFill (`SeqNum::MAX - 1` -> `SeqNum::MAX`,
+/// `PossDupFlag=Y`) at `time_precision`. Returns the approximate required size
+/// on failure.
+// Must run real serialization with the session's `time_precision` so runtime
+// gap-fill serialization failure remains unreachable.
 pub(super) fn validate_gap_fill_fits<M: SessionMessage>(
     session_id: &SessionId,
     max_message_size: usize,
@@ -204,15 +188,8 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.pending_resends.push_back(range);
     }
 
-    /// Whether `seq_num` is parked in the out-of-order queue.
-    ///
-    /// Passed the next expected target, this answers whether
-    /// [`Self::next_queued_message`] would return `Some` - which is how the IO
-    /// loop decides the queue can still make progress and keeps iterating
-    /// rather than blocking on the event select mid-drain. Note it is a
-    /// question about one sequence number, not "is the queue non-empty":
-    /// messages parked beyond a still-open gap are not processable, and
-    /// treating them as work would spin the loop.
+    /// Whether `seq_num` is parked in the out-of-order queue (i.e. whether
+    /// [`Self::next_queued_message`] can make progress at `seq_num`).
     pub(crate) fn has_queued_message(&self, seq_num: SeqNum) -> bool {
         self.state.queue.contains_key(&seq_num)
     }
@@ -230,20 +207,9 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.state.queue.first_key_value().map(|(&k, _)| k)
     }
 
-    /// Drop parked out-of-order messages the incoming counter has jumped
-    /// over. Call after every jump of `NextNumIn` that is not a plain
-    /// increment.
+    /// Drop parked out-of-order messages skipped by a `NextNumIn` jump
+    /// (Test Cases Scenarios 10(b), 11(a)), logging any lost deferred entries.
     fn discard_queued_below(&mut self, next_target: SeqNum) {
-        // The queue is drained only at exactly `NextNumIn`, and the counter
-        // never goes down, so an entry below it can never be dispatched
-        // again - it would only pin memory and defeat the clamp in
-        // `request_resend`, which reads the lowest key in the queue.
-        //
-        // Reaching this with deferred messages means the peer's SequenceReset
-        // skipped over numbers it had already transmitted, and those
-        // messages are lost to the application. The spec still mandates
-        // honouring the jump (Session Test Cases Scenario 10b / 11a), so
-        // reporting it is the only lever left.
         let kept = self.state.queue.split_off(&next_target);
         let discarded = mem::replace(&mut self.state.queue, kept);
         if let Some((count, first, last)) = deferred_discard_summary(&discarded) {
@@ -259,18 +225,9 @@ impl<M: SessionMessage> SessionEngine<M> {
         }
     }
 
-    /// Drop every piece of in-flight recovery state. Call wherever the
-    /// sequence counters are renumbered on a live connection.
+    /// Drop all in-flight recovery state when counters are renumbered on a live
+    /// connection (FIX Session Layer §4.4.2).
     pub(super) fn discard_recovery_state(&mut self) {
-        // A reset starts "a new set of sequence numbers" on both sides
-        // (Session Layer 4.4.2), so anything naming the old numbering is
-        // meaningless afterwards: any active or pending resend ranges (the
-        // store they came from is cleared together with the counters -
-        // draining them would put gap-fills stamped with discarded numbers on
-        // the wire), the gap-fill accumulating over such a range, the range we
-        // asked the peer for (kept, it would only suppress requests for
-        // new-numbering gaps that happen to fall inside it), and the messages
-        // parked behind a gap the reset closed by fiat.
         self.state.active_resend = None;
         self.pending_resends.clear();
         self.gap_fill_range = None;
@@ -278,11 +235,6 @@ impl<M: SessionMessage> SessionEngine<M> {
         self.state.inbound_recovery_target = None;
         self.timers.disarm_inbound_recovery();
 
-        // Parked deferred messages were received and are now lost to the
-        // application. The peer was supposed to close its gaps before
-        // resetting (4.4.2 suggests a TestRequest/Heartbeat round trip for
-        // exactly that), so a non-empty cut is the peer's doing and worth
-        // reporting, as in `discard_queued_below`.
         let discarded = mem::take(&mut self.state.queue);
         if let Some((count, first, last)) = deferred_discard_summary(&discarded) {
             error!(
@@ -403,11 +355,7 @@ impl<M: SessionMessage> SessionEngine<M> {
             end_seq_no
         };
 
-        // A begin at or above our sender counter asks for messages we never
-        // sent. The value is well-formed, and a peer that outlived our
-        // storage produces it legitimately, so it is not a Reject - but
-        // the resulting range is empty and the peer gets nothing back.
-        // Say so, or the condition passes unrecorded on both sides.
+        // Valid request for messages we never sent: empty range, warn only.
         if begin_seq_no >= next_sender {
             warn!(
                 "ResendRequest BeginSeqNo<7> {begin_seq_no} at or above next sender \

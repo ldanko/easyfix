@@ -181,21 +181,10 @@ where
     Ok(bytes_written)
 }
 
-/// Prepare and write the messages the application has already staged on
-/// `app_rx`, flushing each one in order. The counterpart of
-/// [`drain_and_flush_admin_output`] for application sends.
-///
-/// Drains at most as many messages as are queued on entry. Stops on exhausted
-/// numbering or a fatal error.
-///
-/// Returns `Ok(true)` if any bytes were written to TCP.
-//
-// The entry-count bound keeps per-message awaits bounded: `flush_output`
-// awaits, and on the single-threaded runtime a producer task runs at that await
-// and can enqueue again, so an unbounded `while let Some(_) = try_recv()` would
-// let a busy producer extend the drain indefinitely and the session would never
-// reach its `break`. `finish_staged_sends` keeps that window shut by staying
-// entirely synchronous; here the count does it instead.
+/// Prepare and write at most the messages already staged in `app_rx` on entry,
+/// flushing each in order. Returns `Ok(true)` if any bytes were written.
+// Bound to the entry length so a producer running across `flush_output` awaits
+// cannot extend the drain indefinitely.
 async fn drain_and_flush_app_sends<M, W, S, H>(
     writer: &mut W,
     storage: &mut S,
@@ -589,44 +578,10 @@ async fn run_session_loop<M, R, W, S, H>(
 
         // --- Terminating iteration ---
         //
-        // Once the engine has decided to end the connection - or has
-        // acknowledged the peer's Logout, after which only the peer's close
-        // is left to wait for - nothing more goes to the application or on
-        // the wire beyond what the peer is owed. This block runs ahead of
-        // every other section, writes that, and leaves.
-        //
-        // App sends first, only when closing an established session through a
-        // freshly staged application Logout (`disconnect: true`). The dispatch
-        // that made the decision ran the application callback *before* the
-        // engine reacted, so anything the application staged ahead of that
-        // Logout belongs on the wire before it - for example, answering a
-        // rate-limit violation with a BusinessMessageReject explaining the
-        // breach, then the Logout that enacts it. The two travel different
-        // queues (`app_rx` versus `admin_output`), and without this drain
-        // `finalize_session` would route the staged message to
-        // `archive_user_send`, persisting it for a `ResendRequest` a
-        // disconnected peer will never send.
-        //
-        // Every other closing path (immediate `Disconnect`, `HeartbeatTimeout`,
-        // `Timeout(ResetPreparation)`, `Logout` ACK per Scenario 13(a), `Logout`
-        // `SerializeError`, pre-Logon closure, or any `LogoutSent` exit) skips
-        // this drain so nothing goes out ahead of an unacknowledged handshake,
-        // after a Logout, or on an immediate disconnect. The resend conditions
-        // keep fresh, non-PossDup sends out of the middle of a replay we still
-        // owe the peer (FIX Session Layer §4.8.5) - any backlog left undrained
-        // here is not lost; `finalize_session` routes it to `archive_user_send`.
-        // The slow-consumer caps `break` straight out of the loop, so an
-        // evicted consumer's backlog is not drained here either.
-        //
-        // The admin drain then writes the Logout - or the Reject/Logout that
-        // answers a message parked behind a ResendRequest and re-dispatched
-        // once the gap closed - so the peer gets the response it is owed
-        // rather than a bare TCP close (Scenario 1S(d)).
-        //
-        // A failed write may have left a partial frame on the wire. Stop
-        // writing immediately, including the courtesy Logout. Latching the
-        // failure preserves any earlier disconnect reason and skips waiting
-        // for the peer's close if its Logout could not be acknowledged.
+        // Runs ahead of every other section. Drains staged app sends only when
+        // closing an established session via application Logout without active
+        // replay (FIX Session Layer §4.8.5), then flushes farewell admin output
+        // (Scenario 1S(d)) and stops immediately on any write failure.
         match engine.loop_exit() {
             Some(LoopExit::Abort) => break 'session,
             Some(LoopExit::Flush { drain_app }) => {
@@ -651,13 +606,8 @@ async fn run_session_loop<M, R, W, S, H>(
 
         // --- Flush & admin drain ---
         //
-        // Flush any output carried over from the previous iteration (e.g. an
-        // app send), then drain admin output preparing and flushing each
-        // message in turn so Logout delivery marks the ACK budget at TCP write
-        // completion. `prepare_next_admin` holds non-opening admin messages
-        // while outgoing replay is active or pending (FIX Session Layer §4.8.8),
-        // while letting an acceptor's opening Logon acknowledgement precede any
-        // implicit replay via tag 789 (§4.4.1).
+        // Flush pending output and commit/flush admin replies one at a time
+        // (non-opening admin output waits behind replay per §4.8.8 / §4.4.1).
         if let Err(err) = drain_and_flush_admin_output(writer, storage, engine, handler).await {
             error!(%err, "failed to flush admin output");
             err.disconnect(engine);
@@ -669,10 +619,7 @@ async fn run_session_loop<M, R, W, S, H>(
         engine.mark_opening_complete();
 
         // --- Slow-consumer caps ---
-        //
-        // Checked immediately after the flush above, before any `continue`, so
-        // the count cap runs every iteration once logged on, including resend
-        // iterations where the app-drain arm is gated off.
+        // Runs every iteration once logged on, including resend iterations.
         if engine.check_slow_consumer(app_rx.len(), app_rx.head_age()) {
             break 'session;
         }
@@ -698,24 +645,12 @@ async fn run_session_loop<M, R, W, S, H>(
 
         // --- Queued-message drain (up to batch_size per iteration) ---
         //
-        // The one section that can end the session mid-iteration: an
-        // application answering a re-dispatched message, a re-dispatched peer
-        // Logout, or the incoming numbering running out under it. Every other
-        // route - the select arms, the control check - reaches the terminating
-        // block at the top of the next iteration on its own. This one stops
-        // dispatching the moment the decision is made and jumps there, so no
-        // further parked message reaches the application. Those messages are
-        // not lost: `next_target` did not advance past them, so the peer
-        // resends them after reconnect.
+        // Stop mid-batch on replay, pending admin replies (must be stamped
+        // before any subsequent reset Logon), or a closing decision.
         for _ in 0..queued_batch_size {
-            // A gap-closing input may have requested a replay. Hold queued
-            // input until all active and pending replay finishes.
             if engine.has_resend_work() {
                 break;
             }
-            // Flush each staged reply before dispatching another queued
-            // message, so it keeps the numbering in force when it was built.
-            // A following Logon may discard the old store and renumber.
             if engine.loop_exit().is_some() || engine.has_admin_output() {
                 break;
             }
@@ -731,11 +666,8 @@ async fn run_session_loop<M, R, W, S, H>(
                 break 'session;
             }
         }
-        // A fresh reset Logon can already be buffered on the input stream.
-        // Return to the output drain before reading it: pending replies must
-        // be stamped before any reset, and must not wait for another event.
-        // Continuing also preserves the terminating block's application-send
-        // gate if this dispatch ended an unconfirmed reset.
+        // Flush staged replies or enter the terminating block before reading
+        // any further input (e.g. a buffered reset Logon).
         if engine.loop_exit().is_some() || (engine.has_admin_output() && !engine.has_resend_work())
         {
             continue 'session;
@@ -852,12 +784,8 @@ async fn run_session_loop<M, R, W, S, H>(
             }
         }
 
-        // Single-threaded fairness: a non-blocking producer plus unbounded
-        // staging means `recv()` can return `Ready` on every iteration during
-        // a flood. Yield once after processing a staged message when more
-        // remain, so other `LocalSet` tasks make progress between messages.
-        // (Hoisted after the select! block - rather than inside the arm - to
-        // keep the `app_rx` borrow unambiguous.)
+        // Yield once after a staged app send when more remain so sibling
+        // `LocalSet` tasks are not starved under a send flood.
         if processed_app_send && app_rx.len() > 0 {
             task::yield_now().await;
         }

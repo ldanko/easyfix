@@ -11,11 +11,10 @@ use easyfix_core::{
 use tracing::{error, warn};
 
 use super::{
-    AdminOutputKind, FatalError, LogonState, PendingLocalReset, PendingOutput, SessionEngine,
-    msg_span,
+    ClosingMode, FatalError, LogonState, PendingLocalReset, PendingOutput, SessionEngine, msg_span,
 };
 use crate::{
-    application::{SessionEndReason, SessionHandler},
+    application::{SessionEndReason, SessionHandler, Termination},
     messages_storage::{MessagesStorage, StoreError},
 };
 
@@ -37,6 +36,14 @@ pub(crate) enum AdminStep {
     Stopped,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdminKind {
+    Other,
+    Logon,
+    Logout,
+    ResetProbe,
+}
+
 #[derive(Clone, Copy)]
 enum OutboundMode {
     /// Engine-generated admin message from `admin_output`.
@@ -49,31 +56,16 @@ enum OutboundMode {
 
 enum OutboundOutcome {
     Prepared,
-    SerializeFailed,
-    EndedBySerializeError,
+    SerializeFailed(SerializeError),
     Exhausted,
 }
 
 /// Encode an optional `Text(58)` on `msg_type`, dropping an empty string with
 /// a warning.
 //
-// A FIX field must carry a value - Session Layer reserves
-// `SessionRejectReason(373) = 4, Tag specified without a value` for a peer that
-// sends one anyway - so an empty `Text` has no legal encoding and the
-// serializer refuses it (`SerializeError::EmptyValue`). Omitting the field is
-// therefore the only way to say "no text", and `Text(58)` is optional on both
-// `Reject<3>` and `Logout<5>` (FIX Transport §5.5). Without this an empty
-// string would fail serialization and cost the whole message, not just the
-// field.
-//
-// Dropping it is a repair, not a normalization: every engine-internal caller
-// supplies a real diagnostic, so an empty string can only have come from an
-// `InputAction` and is an application bug. Hence the warning, and hence no
-// `debug_assert` - the message is worth sending without its `Text` (for
-// `Logout` it is the mandatory half of the Scenario 1S(d) escalation), and
-// killing the session over a lost diagnostic field would cost more than the
-// bug does. `msg_type` is a parameter because `push_admin` runs outside the
-// `msg` span, so the log has no other way to say which message lost the field.
+// FIX fields cannot carry an empty value (`373=4`), and `Text(58)` is optional
+// on both `Reject<3>` and `Logout<5>` (FIX Transport §5.5). Drop an empty
+// application-supplied string rather than failing serialization of the message.
 pub(super) fn text_field(
     text: Option<Cow<'static, FixStr>>,
     msg_type: MsgTypeBase,
@@ -163,19 +155,19 @@ impl<M: SessionMessage> SessionEngine<M> {
             .push_back(Box::new(M::from_admin(HeaderBase::default(), admin)));
     }
 
-    fn classify_admin(&self, msg: &M) -> AdminOutputKind {
+    fn classify_admin(&self, msg: &M) -> AdminKind {
         match msg.try_as_admin() {
-            Some(AdminBase::Logon(_)) => AdminOutputKind::Logon,
-            Some(AdminBase::Logout(_)) => AdminOutputKind::Logout,
+            Some(AdminBase::Logon(_)) => AdminKind::Logon,
+            Some(AdminBase::Logout(_)) => AdminKind::Logout,
             Some(AdminBase::TestRequest(tr))
                 if matches!(
                     &self.state.pending_local_reset,
                     Some(PendingLocalReset::AwaitingProbe(id)) if tr.test_req_id.as_ref() == &**id
                 ) =>
             {
-                AdminOutputKind::ResetProbe
+                AdminKind::ResetProbe
             }
-            _ => AdminOutputKind::Other,
+            _ => AdminKind::Other,
         }
     }
 
@@ -204,13 +196,32 @@ impl<M: SessionMessage> SessionEngine<M> {
         let Some(msg) = self.admin_output.pop_front() else {
             return Ok(AdminStep::Empty);
         };
-        self.state.in_flight_admin = self.classify_admin(&msg);
+        let kind = self.classify_admin(&msg);
+        self.state.in_flight_logout = false;
         match self.prepare_outbound(msg, OutboundMode::Admin, storage, handler)? {
-            OutboundOutcome::Prepared => Ok(AdminStep::Prepared),
-            OutboundOutcome::SerializeFailed => Ok(AdminStep::SerializeFailed),
-            OutboundOutcome::EndedBySerializeError => Ok(AdminStep::Stopped),
+            OutboundOutcome::Prepared => {
+                self.state.in_flight_logout = kind == AdminKind::Logout;
+                Ok(AdminStep::Prepared)
+            }
+            OutboundOutcome::SerializeFailed(error) => {
+                if kind == AdminKind::Other {
+                    return Ok(AdminStep::SerializeFailed);
+                }
+                if kind == AdminKind::ResetProbe {
+                    self.state.pending_local_reset = None;
+                    self.timers.disarm_protocol();
+                }
+                self.admin_output.clear();
+                self.end_transport(Termination::SerializeError(error));
+                if kind == AdminKind::Logon
+                    && let Some(closing) = &mut self.state.closing
+                    && closing.mode != ClosingMode::FatalStorage
+                {
+                    closing.mode = ClosingMode::LogonAborted;
+                }
+                Ok(AdminStep::Stopped)
+            }
             OutboundOutcome::Exhausted => {
-                self.state.in_flight_admin = AdminOutputKind::Other;
                 self.admin_output.clear();
                 Ok(AdminStep::Stopped)
             }
@@ -218,26 +229,18 @@ impl<M: SessionMessage> SessionEngine<M> {
     }
 
     /// Stamp a user-staged message, invoke its outbound callback, serialize
-    /// it (into storage when history is enabled, or the transient arena),
-    /// commit the sender sequence number on success, and queue its
+    /// it, commit the sender sequence number on success, and queue its
     /// [`PendingOutput`] for live transmission.
     ///
-    /// Returns `Ok(false)` when outgoing numbering is exhausted before the
-    /// callback or serialization runs. Serialization errors are reported to
-    /// `handler.on_output_error` and return `Ok(true)`. Storage failures are
-    /// fatal.
+    /// Returns `Ok(false)` when outgoing numbering is exhausted.
     pub(crate) fn prepare_user_send<S: MessagesStorage, H: SessionHandler<M>>(
         &mut self,
         msg: Box<M>,
         storage: &mut S,
         handler: &mut H,
     ) -> Result<bool, FatalError> {
-        match self.prepare_outbound(msg, OutboundMode::UserLive, storage, handler)? {
-            OutboundOutcome::Prepared
-            | OutboundOutcome::SerializeFailed
-            | OutboundOutcome::EndedBySerializeError => Ok(true),
-            OutboundOutcome::Exhausted => Ok(false),
-        }
+        self.prepare_outbound(msg, OutboundMode::UserLive, storage, handler)
+            .map(|outcome| !matches!(outcome, OutboundOutcome::Exhausted))
     }
 
     /// Stamp, run the outbound callback, serialize into storage, and commit
@@ -251,12 +254,8 @@ impl<M: SessionMessage> SessionEngine<M> {
         storage: &mut S,
         handler: &mut H,
     ) -> Result<bool, FatalError> {
-        match self.prepare_outbound(msg, OutboundMode::UserArchive, storage, handler)? {
-            OutboundOutcome::Prepared
-            | OutboundOutcome::SerializeFailed
-            | OutboundOutcome::EndedBySerializeError => Ok(true),
-            OutboundOutcome::Exhausted => Ok(false),
-        }
+        self.prepare_outbound(msg, OutboundMode::UserArchive, storage, handler)
+            .map(|outcome| !matches!(outcome, OutboundOutcome::Exhausted))
     }
 
     /// Atomic synchronous outbound step: check outgoing numbering ceiling,
@@ -334,7 +333,6 @@ impl<M: SessionMessage> SessionEngine<M> {
                 return Ok(self.handle_serialize_error(
                     msg,
                     error,
-                    mode,
                     stamped_seq.then_some(seq_num),
                     stamped_time,
                     handler,
@@ -389,7 +387,6 @@ impl<M: SessionMessage> SessionEngine<M> {
         &mut self,
         mut msg: Box<M>,
         error: SerializeError,
-        mode: OutboundMode,
         stamped_seq: Option<NonZeroSeqNum>,
         stamped_time: bool,
         handler: &mut H,
@@ -403,10 +400,6 @@ impl<M: SessionMessage> SessionEngine<M> {
             msg.set_sending_time(UtcTimestamp::MIN_UTC);
         }
         handler.on_output_error(msg, &error);
-        if matches!(mode, OutboundMode::Admin) && self.on_admin_serialize_error(error) {
-            OutboundOutcome::EndedBySerializeError
-        } else {
-            OutboundOutcome::SerializeFailed
-        }
+        OutboundOutcome::SerializeFailed(error)
     }
 }

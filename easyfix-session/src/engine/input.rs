@@ -196,7 +196,7 @@ impl<M: SessionMessage> SessionEngine<M> {
             }
             Some(AdminBase::Reject(_)) => Ok(Some(ValidatedAdmin::Reject)),
             Some(AdminBase::SequenceReset(sr)) => {
-                match self.validate_sequence_reset(msg, header, sr, storage, handler) {
+                match self.validate_sequence_reset(msg, header, sr, storage, handler)? {
                     Some(outcome) => Err(outcome),
                     None => Ok(Some(ValidatedAdmin::SequenceReset(sr))),
                 }
@@ -204,11 +204,8 @@ impl<M: SessionMessage> SessionEngine<M> {
             Some(AdminBase::Logout(_)) => Ok(Some(ValidatedAdmin::Logout)),
             Some(AdminBase::Logon(logon)) => {
                 match self.validate_logon(msg, header, &logon, storage, handler)? {
-                    Ok(confirms_local_reset) => Ok(Some(ValidatedAdmin::Logon {
-                        logon,
-                        confirms_local_reset,
-                    })),
-                    Err(outcome) => Err(outcome),
+                    Some(outcome) => Err(outcome),
+                    None => Ok(Some(ValidatedAdmin::Logon(logon))),
                 }
             }
             None => Ok(None),
@@ -236,7 +233,7 @@ impl<M: SessionMessage> SessionEngine<M> {
             ValidatedAdmin::Reject => self.process_reject(msg_seq_num, storage),
             ValidatedAdmin::SequenceReset(sr) => self.process_sequence_reset(sr, storage),
             ValidatedAdmin::Logout => self.process_logout(storage),
-            ValidatedAdmin::Logon { logon, .. } => self.process_logon(msg_seq_num, logon, storage),
+            ValidatedAdmin::Logon(logon) => self.process_logon(msg_seq_num, logon, storage),
         }
     }
 
@@ -313,21 +310,20 @@ impl<M: SessionMessage> SessionEngine<M> {
         drop(msg);
         self.ensure_healthy()?;
 
-        let confirms_local_reset = matches!(
+        let reset_ack = matches!(
             &admin,
-            ValidatedAdmin::Logon {
-                confirms_local_reset: true,
-                ..
-            }
+            ValidatedAdmin::Logon(logon)
+                if logon.reset_seq_num_flag == Some(true)
+                    && matches!(
+                        self.state.logon_state,
+                        LogonState::LogonSent | LogonState::ResetSent
+                    )
         );
-        if confirms_local_reset {
-            self.confirm_local_reset_state();
-        }
         self.handle_input_action(
             action,
             ref_seq_num,
             ref_msg_type,
-            confirms_local_reset,
+            reset_ack,
             storage,
             move |this, storage| {
                 match this.dispatch_process(ref_seq_num, admin, storage)? {
@@ -441,15 +437,9 @@ impl<M: SessionMessage> SessionEngine<M> {
                 text,
                 disconnect,
             } => {
-                // Refusing a session-initiating Logon has no established
-                // session to close gracefully; our Logout<5> is the refusal
-                // response itself (FIX Session Layer §4.3.10).
-                let disconnect = disconnect
-                    || (ref_msg_type == MsgTypeBase::Logon
-                        && matches!(
-                            self.state.logon_state,
-                            LogonState::Idle | LogonState::LogonSent
-                        ));
+                // Refusing an opening Logon or closing during an unconfirmed
+                // reset disconnects immediately (§4.3.10).
+                let disconnect = disconnect || self.escalates_refusal_to_logout(Some(ref_msg_type));
                 if !disconnect || !preserve_logon_seq_num {
                     self.consume_seq_num(ref_msg_type, ref_seq_num, storage)?;
                 }
@@ -580,17 +570,9 @@ impl<M: SessionMessage> SessionEngine<M> {
                     self.enqueue_entry(*seq_num, QueuedEntry::AlreadyProcessed, storage);
                 }
 
-                // Invalid Logon during establishment: Reject, then Logout
-                // naming the error and disconnect (Test Cases Scenarios
-                // 1S(d), 1B(d)). A failed response to our reset is terminal
-                // as well.
-                if self.state.local_reset_unconfirmed
-                    || (env.msg_type.and_then(MsgTypeBase::from_field) == Some(MsgTypeBase::Logon)
-                        && matches!(
-                            self.state.logon_state,
-                            LogonState::Idle | LogonState::LogonSent
-                        ))
-                {
+                // Invalid opening Logon (Scenarios 1S(d), 1B(d)) or any failed
+                // reply during an unconfirmed reset escalates to Logout.
+                if self.escalates_refusal_to_logout(env.msg_type) {
                     self.push_logout(None, Some(text));
                     self.begin_disconnect(SessionEndReason::InvalidLogonState);
                 }
