@@ -348,6 +348,15 @@ async fn reconnect_logon_ack_precedes_implicit_replay() {
     assert_eq!(replay.header.msg_seq_num, 1);
     assert_eq!(replay.header.poss_dup_flag, Some(true));
     assert_eq!(SessionMessage::msg_type(&*replay).as_bytes(), b"D");
+    // Session Layer Section 4.4.1 Figure 6 / Transport Section 4.6:
+    // close the implicit replay by GapFilling over the acceptor's own Logon ACK.
+    let gap_fill = read_one_message(&mut client_io, &mut wire).await;
+    assert_eq!(gap_fill.header.msg_seq_num, 2);
+    assert_eq!(gap_fill.header.poss_dup_flag, Some(true));
+    assert_matches!(
+        test_helpers::as_admin(&gap_fill),
+        AdminBase::SequenceReset(sr) if sr.gap_fill_flag == Some(true) && sr.new_seq_no == 3
+    );
     control_tx
         .send(ControlMsg::Disconnect)
         .await

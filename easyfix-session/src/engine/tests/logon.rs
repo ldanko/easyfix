@@ -1449,8 +1449,9 @@ fn on_logon_with_tag_789() {
     let out = driver.step_input(msg);
     assert!(driver.session_end().is_none());
 
-    // Logon ACK (seq 5) followed by implicit resend of 1..=4.
-    assert_eq!(out.len(), 5);
+    // Logon ACK (seq 5) followed by implicit resend of 1..=4 and a trailing
+    // SequenceReset-GapFill over the acceptor's own Logon ACK at seq 5.
+    assert_eq!(out.len(), 6);
     assert_msg_type(&out[0], MsgTypeBase::Logon);
     assert_eq!(out[0].msg_seq_num(), 5);
     for (idx, seq) in (1..=4).enumerate() {
@@ -1458,6 +1459,64 @@ fn on_logon_with_tag_789() {
         assert_eq!(replayed.msg_seq_num(), seq);
         assert_eq!(replayed.poss_dup_flag(), Some(true));
     }
+    assert_eq!(out[5].msg_seq_num(), 5);
+    assert_eq!(out[5].poss_dup_flag(), Some(true));
+    assert_matches!(
+        as_admin(&out[5]),
+        AdminBase::SequenceReset(sr) if sr.gap_fill_flag == Some(true) && sr.new_seq_no == 6
+    );
+}
+
+#[test]
+fn on_logon_response_with_tag_789_covers_initiator_logon_without_overshooting() {
+    // Seed 4 sent application messages (seq 1..=4, next_sender = 5).
+    let mut seed = EngineDriver::logged_on(SessionSettings::default());
+    for _ in 1..=4 {
+        let out = seed.step_send(test_helpers::new_order_single_with_empty_header());
+        assert_eq!(out.len(), 1);
+    }
+    let storage = seed.into_storage();
+    assert_eq!(storage.next_sender_msg_seq_num().get(), 5);
+
+    let mut driver = EngineDriver::with_storage(
+        SessionSettings {
+            enable_next_expected_msg_seq_num: true,
+            ..Default::default()
+        },
+        storage,
+    );
+
+    // Initiator sends its opening Logon at seq 5, advancing NextNumOut to 6.
+    let opening = driver.open_initiator(SessionStart::Resume);
+    assert_eq!(opening.len(), 1);
+    assert_msg_type(&opening[0], MsgTypeBase::Logon);
+    assert_eq!(opening[0].msg_seq_num(), 5);
+    assert_eq!(driver.storage().next_sender_msg_seq_num().get(), 6);
+
+    let ack = test_helpers::logon_with_options(
+        1,
+        fix_str!("TARGET"),
+        fix_str!("SENDER"),
+        30,
+        None,
+        Some(1),
+    );
+    let out = driver.step_input(ack);
+    assert!(driver.session_end().is_none());
+
+    // Implicit replay covers 1..=4 plus the initiator's opening Logon at seq 5
+    // (GapFill to NewSeqNo=6), without overshooting into seq 6.
+    assert_eq!(out.len(), 5);
+    for (idx, seq) in (1..=4).enumerate() {
+        assert_eq!(out[idx].msg_seq_num(), seq);
+        assert_eq!(out[idx].poss_dup_flag(), Some(true));
+    }
+    assert_eq!(out[4].msg_seq_num(), 5);
+    assert_eq!(out[4].poss_dup_flag(), Some(true));
+    assert_matches!(
+        as_admin(&out[4]),
+        AdminBase::SequenceReset(sr) if sr.gap_fill_flag == Some(true) && sr.new_seq_no == 6
+    );
 }
 
 /// EP124: a Logon whose `NextExpectedMsgSeqNum(789)` is GREATER than our
@@ -1742,8 +1801,8 @@ fn reconnect_after_rejected_logon_sends_opening_ack_before_implicit_replay_and_c
 
     // Reconnect reuses persisted storage and requests implicit replay from 34=1
     // via NextExpectedMsgSeqNum=1. Our opening Logon ACK (34=3) must precede
-    // the PossDup Reject(34=1) and gap-filled Logout(34=2..3), and complete
-    // LogonAccepted -> Established afterward.
+    // the PossDup Reject(34=1) and gap-filled Logout+Logon(34=2..=3 -> 36=4),
+    // and complete LogonAccepted -> Established afterward.
     let mut driver = EngineDriver::with_storage(settings, first_conn.into_storage());
     let out = driver.step_input(test_helpers::logon_with_options(
         2,
@@ -1764,7 +1823,7 @@ fn reconnect_after_rejected_logon_sends_opening_ack_before_implicit_replay_and_c
         AdminBase::SequenceReset(sr)
             if sr.gap_fill_flag == Some(true)
                 && out[2].msg_seq_num() == 2
-                && sr.new_seq_no == 3
+                && sr.new_seq_no == 4
     );
 
     let out = driver.step_send(test_helpers::new_order_single_with_empty_header());

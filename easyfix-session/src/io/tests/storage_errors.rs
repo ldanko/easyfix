@@ -492,7 +492,7 @@ async fn no_history_logon_recovery_resend_request_and_reconnect_keep_counters() 
             if connection == 0 {
                 let gap = test_helpers::read_one_message(&mut peer, &mut buffer).await;
                 assert_eq!(gap.msg_seq_num(), 2);
-                assert_matches!(gap.try_as_admin(), Some(AdminBase::SequenceReset(reset)) if reset.gap_fill_flag == Some(true) && reset.new_seq_no == 5);
+                assert_matches!(gap.try_as_admin(), Some(AdminBase::SequenceReset(reset)) if reset.gap_fill_flag == Some(true) && reset.new_seq_no == 6);
                 peer.write_all(&test_helpers::serialize_message(
                     &test_helpers::resend_request(2, 1, 5),
                 ))

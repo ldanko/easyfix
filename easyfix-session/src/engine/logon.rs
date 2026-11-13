@@ -555,8 +555,18 @@ impl<M: SessionMessage> SessionEngine<M> {
             && let Some(next_expected) = next_expected_msg_seq_num
             && next_expected != next_sender_at_logon
         {
-            // Peer needs messages from next_expected to next_sender_at_logon
-            let end = next_sender_at_logon.saturating_sub(1);
+            // Peer needs messages from next_expected through the last sent
+            // sequence number. On the acceptor side (`acknowledge == true`),
+            // our Logon ACK is staged in `admin_output` and will take
+            // `next_sender_at_logon`, so the implicit replay must cover it
+            // with a SequenceReset-GapFill (FIX Session Layer §4.4.1 Figure 6,
+            // FIX Transport §4.6). On the initiator side our Logon request
+            // was already stamped ahead of `next_sender_at_logon`.
+            let end = if acknowledge && next_sender_at_logon < SeqNum::MAX {
+                next_sender_at_logon
+            } else {
+                next_sender_at_logon.saturating_sub(1)
+            };
             info!("Received implicit ResendRequest via Logon FROM: {next_expected} TO: {end}");
             self.pending_resends.push_back(next_expected..=end);
         }
