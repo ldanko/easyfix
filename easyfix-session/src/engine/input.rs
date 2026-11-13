@@ -391,8 +391,9 @@ impl<M: SessionMessage> SessionEngine<M> {
         F: FnOnce(&mut Self, &mut S) -> Result<(), FatalError>,
     {
         // Preserving the counter keeps unauthenticated attempts from locking
-        // out the real peer. A waiting Logout must still consume the number
-        // so the peer's acknowledgement is in sequence.
+        // out the real peer when an opening Logon is refused with Logout or
+        // Disconnect. Reject<3> still consumes NextNumIn because RefSeqNum(45)
+        // names the number on the wire (FIX Session Layer §4.5.4).
         let preserve_logon_seq_num = self.session_settings.preserve_seq_num_on_logon_refusal
             && ref_msg_type == MsgTypeBase::Logon
             && matches!(self.state.logon_state, LogonState::Idle);
@@ -401,23 +402,38 @@ impl<M: SessionMessage> SessionEngine<M> {
             InputAction::Accept => on_accept(self, storage)?,
             InputAction::Reject { reason, text, tag } => {
                 self.consume_seq_num(ref_msg_type, ref_seq_num, storage)?;
-                self.send_reject(
-                    Some(Cow::Owned(ref_msg_type.as_fix_str().to_owned())),
-                    ref_seq_num,
-                    reason,
-                    tag,
-                    text,
-                );
-                if confirms_local_reset {
-                    // The peer proved it reset to 34=1, 141=Y, so end the
-                    // incomplete exchange now with reset_unconfirmed = false.
-                    self.push_logout(
-                        None,
+                if ref_msg_type == MsgTypeBase::Logon {
+                    self.send_reject(
+                        Some(Cow::Owned(ref_msg_type.as_fix_str().to_owned())),
+                        ref_seq_num,
+                        reason,
+                        tag,
+                        text.clone(),
+                    );
+                    let logout_text = if confirms_local_reset {
+                        // The peer proved it reset to 34=1, 141=Y, so end the
+                        // incomplete exchange now with reset_unconfirmed = false.
                         Some(Cow::Borrowed(fix_str!(
                             "Reset Logon acknowledgement rejected by application"
-                        ))),
-                    );
+                        )))
+                    } else {
+                        // Scenario 1S(d) / 1B(d): a refused Logon ends with a
+                        // Logout carrying Text(58).
+                        text.filter(|t| !t.is_empty())
+                            .or(Some(Cow::Borrowed(fix_str!(
+                                "Logon rejected by application"
+                            ))))
+                    };
+                    self.push_logout(None, logout_text);
                     self.begin_disconnect(SessionEndReason::ApplicationForcedDisconnect);
+                } else {
+                    self.send_reject(
+                        Some(Cow::Owned(ref_msg_type.as_fix_str().to_owned())),
+                        ref_seq_num,
+                        reason,
+                        tag,
+                        text,
+                    );
                 }
             }
             InputAction::Logout {
@@ -425,6 +441,15 @@ impl<M: SessionMessage> SessionEngine<M> {
                 text,
                 disconnect,
             } => {
+                // Refusing a session-initiating Logon has no established
+                // session to close gracefully; our Logout<5> is the refusal
+                // response itself (FIX Session Layer §4.3.10).
+                let disconnect = disconnect
+                    || (ref_msg_type == MsgTypeBase::Logon
+                        && matches!(
+                            self.state.logon_state,
+                            LogonState::Idle | LogonState::LogonSent
+                        ));
                 if !disconnect || !preserve_logon_seq_num {
                     self.consume_seq_num(ref_msg_type, ref_seq_num, storage)?;
                 }

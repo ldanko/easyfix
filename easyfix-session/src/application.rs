@@ -158,8 +158,8 @@ pub enum InputAction {
     /// Accept the message.
     Accept,
     /// Reject with session-level `Reject<3>`.
-    /// On an acknowledgement of our reset, also send Logout and end the
-    /// connection with [`SessionEndReason::ApplicationForcedDisconnect`].
+    /// On a `Logon<A>`, also send `Logout<5>` and close the connection with
+    /// [`SessionEndReason::ApplicationForcedDisconnect`].
     Reject {
         /// Sent as `SessionRejectReason(373)`.
         reason: SessionRejectReasonField,
@@ -174,7 +174,9 @@ pub enum InputAction {
         tag: Option<TagNum>,
     },
     /// Send `Logout<5>` and optionally disconnect.
-    /// An immediate refusal of an acceptor's initial Logon follows
+    /// Refusing a session-initiating `Logon<A>` always disconnects after
+    /// sending `Logout<5>` (ignoring `disconnect: false`); on an acceptor,
+    /// that refusal follows
     /// [`SessionSettings::preserve_seq_num_on_logon_refusal`].
     ///
     /// [`SessionSettings::preserve_seq_num_on_logon_refusal`]: crate::SessionSettings::preserve_seq_num_on_logon_refusal
@@ -184,9 +186,10 @@ pub enum InputAction {
         /// Sent as `Text(58)`. An empty string is treated as `None` - a FIX
         /// field cannot carry an empty value.
         text: Option<Cow<'static, FixStr>>,
-        /// If `true`, disconnect after sending the Logout. While a local
-        /// sequence-number reset is unconfirmed, `false` also disconnects
-        /// immediately and reports [`SessionEnd::reset_unconfirmed`] as `true`.
+        /// If `true`, disconnect after sending the Logout. Ignored (`true` is
+        /// used) when refusing a session-initiating `Logon<A>`, and while a
+        /// local sequence-number reset is unconfirmed (which also reports
+        /// [`SessionEnd::reset_unconfirmed`] as `true`).
         disconnect: bool,
     },
     /// Force immediate disconnect without sending a response.
@@ -430,11 +433,8 @@ pub trait SessionHandler<M: SessionMessage> {
     ///   response reaches [`on_admin_msg_in`](Self::on_admin_msg_in) as a
     ///   `Logon<A>` - that callback is where an initiator observes the
     ///   session becoming established, and where it may still refuse it.
-    /// - **Acceptor**: the answer to the peer's first `Logon<A>` has been
-    ///   written. Normally that is the Logon acknowledgement, which
-    ///   establishes the session. If `on_admin_msg_in` answered the Logon
-    ///   with [`InputAction::Reject`], the answer was that `Reject<3>` and
-    ///   the handshake is still open, as on the initiator side.
+    /// - **Acceptor**: our `Logon<A>` acknowledgement of the peer's first
+    ///   `Logon<A>` has been written, establishing the session.
     ///
     /// The `Sender` may be used right away. Application messages staged
     /// before the session is established are held back until it is, then
@@ -461,7 +461,8 @@ pub trait SessionHandler<M: SessionMessage> {
     ///   verdict (CompID, `SendingTime`, `HeartBtInt`, sequence number, an
     ///   undecodable message), or because
     ///   [`on_admin_msg_in`](Self::on_admin_msg_in) returned
-    ///   [`InputAction::Logout`] or [`InputAction::Disconnect`];
+    ///   [`InputAction::Reject`], [`InputAction::Logout`], or
+    ///   [`InputAction::Disconnect`];
     /// - writing the opening `Logon<A>` request or response failed;
     /// - the outgoing sequence numbers were already exhausted when the
     ///   connection started ([`SessionEndReason::SeqNumExhausted`]).

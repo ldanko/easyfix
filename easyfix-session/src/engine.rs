@@ -1011,21 +1011,18 @@ impl<M: SessionMessage> SessionEngine<M> {
     // graceful logout, followed by a peer message that uses up the incoming
     // numbering, is exactly the case that arm catches.
     //
-    // The state is deliberately NOT narrowed to `Established`. A missing
-    // OrigSendingTime on the ordinary Logon path does not require a disconnect
-    // of its own, and its Reject advances the counter on the way out, so it
-    // can be the message that uses up the numbering - leaving this method as
-    // the only thing left to end a handshake that never completed. Test Cases
-    // §4.4.1 Scenario 1S(d) step 3 (and §4.3.1 Scenario 1B(d) step 3 for the
-    // initiator) makes the Logout mandatory there, unlike the Reject in step 2
-    // which is marked optional.
+    // The state is deliberately NOT narrowed to `Established`. `VerifyError::
+    // SeqNumExhausted` calls here directly when `NextNumIn` is already
+    // `SeqNum::MAX` during `Idle` or `LogonSent` (such as a reconnect before
+    // any reset), and an accepted opening `Logon` at `SeqNum::MAX - 1` on the
+    // acceptor reaches here in `LogonAccepted` right after staging its ACK.
     //
     // §4.3.1's bare-drop mandate is not weakened by that: a non-Logon first
-    // message never reaches here, because `check_logon_state` turns it into an
-    // `InvalidLogonState` disconnect that latches above. Neither do Scenario
-    // 1S(b)/(c) - duplicate or unauthenticated identity is settled before the
-    // engine sees a message, which is what keeps their "would consume a
-    // MsgSeqNum" warning satisfied.
+    // message never reaches here, because `check_session_state` turns it into
+    // an `InvalidLogonState` disconnect that latches above. Neither do
+    // Scenario 1S(b)/(c) - duplicate or unauthenticated identity is settled
+    // before the engine sees a message, which is what keeps their "would
+    // consume a MsgSeqNum" warning satisfied.
     //
     // The counter itself preserves exhaustion across reconnects. This also
     // handles SequenceReset raising NextNumIn directly to MAX.

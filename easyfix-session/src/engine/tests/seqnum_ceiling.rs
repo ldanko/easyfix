@@ -113,14 +113,10 @@ fn duplicate_gap_fill_to_max_does_not_exhaust_incoming_numbering() {
 }
 
 /// Whatever the state, exhausted incoming numbering ends the session with
-/// exactly one `Logout<5>`. A handshake that never completed still gets one
-/// when this reaction is the one ending it - Test Cases Section 4.4.1 Scenario 1S(d)
-/// step 3 for the acceptor, Section 4.3.1 Scenario 1B(d) step 3 for the initiator.
-/// The state is not what decides; a Logout already on the wire is.
-///
-/// That farewell must not promote a half-open handshake to "logged on":
-/// an application message staged before completion must not be drained ahead of
-/// an unacknowledged `Logon<A>` (Session Layer Section 4.3.10).
+/// exactly one `Logout<5>`. An accepted opening `Logon<A>` at `SeqNum::MAX - 1`
+/// consumes the last usable incoming number and still gets a farewell `Logout<5>`
+/// naming the exhaustion, without draining pre-staged application messages
+/// ahead of an unfinished opening (FIX Session Layer §4.3.10).
 #[rstest]
 fn exhausted_incoming_numbering_ends_the_session_with_one_logout_in_every_state(
     #[values(CeilingState::Idle, CeilingState::LogonSent, CeilingState::Established)]
@@ -142,20 +138,11 @@ fn exhausted_incoming_numbering_ends_the_session_with_one_logout_in_every_state(
 
     driver.stage_app(test_helpers::new_order_single_with_empty_header());
     let out = match state {
-        CeilingState::Idle | CeilingState::LogonSent => {
-            // Rejecting the peer's Logon at MAX - 1 consumes the last incoming
-            // number without establishing the session.
-            driver.handler_mut().push_admin_action(InputAction::Reject {
-                reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
-                text: None,
-                tag: None,
-            });
-            driver.step_input(test_helpers::logon(
-                SeqNum::MAX - 1,
-                fix_str!("TARGET"),
-                fix_str!("SENDER"),
-            ))
-        }
+        CeilingState::Idle | CeilingState::LogonSent => driver.step_input(test_helpers::logon(
+            SeqNum::MAX - 1,
+            fix_str!("TARGET"),
+            fix_str!("SENDER"),
+        )),
         CeilingState::Established => {
             driver.step_input(test_helpers::heartbeat(SeqNum::MAX - 1, None))
         }
@@ -172,6 +159,45 @@ fn exhausted_incoming_numbering_ends_the_session_with_one_logout_in_every_state(
         .filter(|msg| SessionMessage::msg_type(*msg) == MsgTypeBase::Logout)
         .collect();
     assert_eq!(logouts.len(), 1, "exactly one Logout ({state:?})");
+}
+
+#[rstest]
+fn rejected_logon_at_last_usable_number_sends_no_second_logout(
+    #[values(false, true)] initiator: bool,
+) {
+    let mut driver = EngineDriver::new(SessionSettings::default());
+    driver
+        .storage_mut()
+        .set_next_target_msg_seq_num(nz_seq(SeqNum::MAX - 1))
+        .unwrap();
+    if initiator {
+        let _ = driver.open_initiator(SessionStart::Resume);
+    }
+    driver.handler_mut().push_admin_action(InputAction::Reject {
+        reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
+        text: None,
+        tag: None,
+    });
+
+    let out = driver.step_input(test_helpers::logon(
+        SeqNum::MAX - 1,
+        fix_str!("TARGET"),
+        fix_str!("SENDER"),
+    ));
+
+    assert_eq!(
+        driver.storage().next_target_msg_seq_num().get(),
+        SeqNum::MAX
+    );
+    assert_eq!(out.len(), 2);
+    assert_msg_type(&out[0], MsgTypeBase::Reject);
+    assert_msg_type(&out[1], MsgTypeBase::Logout);
+    assert_eq!(
+        driver.session_end().map(|end| end.context),
+        Some(EndContext::Closing(
+            SessionEndReason::ApplicationForcedDisconnect
+        ))
+    );
 }
 
 #[test]
@@ -228,14 +254,18 @@ fn exhausted_incoming_numbering_leaves_an_already_decided_disconnect_alone() {
     assert!(out.is_empty());
 }
 
-/// A persisted MAX counter prevents resuming exhausted numbering.
-#[test]
-fn reconnect_on_exhausted_incoming_numbering_logs_out() {
+/// A persisted MAX counter prevents resuming exhausted numbering in both
+/// pre-established roles (`Idle` and `LogonSent`).
+#[rstest]
+fn reconnect_on_exhausted_incoming_numbering_logs_out(#[values(false, true)] initiator: bool) {
     let mut driver = EngineDriver::new(SessionSettings::default());
     driver
         .storage_mut()
         .set_next_target_msg_seq_num(nz_seq(SeqNum::MAX))
         .unwrap();
+    if initiator {
+        let _ = driver.open_initiator(SessionStart::Resume);
+    }
 
     let out = driver.step_input(test_helpers::logon(
         SeqNum::MAX,
@@ -511,22 +541,24 @@ fn peer_logout_at_last_usable_number_before_establishment_is_still_answered() {
     assert!(driver.session_end().is_none());
 }
 
-/// Scenario 1S(d): a malformed `Logon<A>` draws an optional `Reject<3>` and a
-/// mandatory `Logout<5>` with `Text(58)` before the disconnect. The Reject
-/// verdict from `check_poss_dup` carries no disconnect of its own, so when it
-/// is the message that uses up the incoming numbering, the exhaustion reaction
-/// is the only thing left to close the session - and it owes the peer that
-/// Logout.
-#[test]
-fn malformed_logon_that_exhausts_the_numbering_still_gets_a_logout() {
+/// Scenario 1S(d) / 1B(d): a `Logon<A>` missing `OrigSendingTime(122)` on a
+/// `PossDupFlag=Y` header draws `Reject<3>` + `Logout<5>` and disconnects with
+/// `InvalidLogonState`. When that Reject also consumes the last incoming
+/// number (`SeqNum::MAX - 1`), the ceiling check must not emit a second
+/// `Logout<5>` or overwrite the Logon refusal reason.
+#[rstest]
+fn malformed_logon_that_exhausts_the_numbering_still_gets_a_logout(
+    #[values(false, true)] initiator: bool,
+) {
     let mut driver = EngineDriver::new(SessionSettings::default());
     driver
         .storage_mut()
         .set_next_target_msg_seq_num(nz_seq(SeqNum::MAX - 1))
         .unwrap();
+    if initiator {
+        let _ = driver.open_initiator(SessionStart::Resume);
+    }
 
-    // PossDupFlag=Y without OrigSendingTime(122) - RequiredTagMissing, and the
-    // only Reject verdict that does not carry a disconnect.
     let mut logon = test_helpers::logon(SeqNum::MAX - 1, fix_str!("TARGET"), fix_str!("SENDER"));
     logon.set_poss_dup_flag(Some(true));
 
@@ -540,13 +572,13 @@ fn malformed_logon_that_exhausts_the_numbering_still_gets_a_logout() {
     assert_eq!(
         out.len(),
         2,
-        "Scenario 1S(d) step 3 mandates a Logout after the Reject"
+        "Scenario 1S(d) / 1B(d) mandates one Logout after the Reject"
     );
     assert_msg_type(&out[0], MsgTypeBase::Reject);
     assert_msg_type(&out[1], MsgTypeBase::Logout);
     assert_eq!(
         driver.session_end().map(|end| end.context),
-        Some(EndContext::Closing(SessionEndReason::SeqNumExhausted))
+        Some(EndContext::Closing(SessionEndReason::InvalidLogonState))
     );
 }
 

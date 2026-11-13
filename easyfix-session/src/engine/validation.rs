@@ -524,11 +524,15 @@ impl<M: SessionMessage> SessionEngine<M> {
                     ValidationError::OrigSendingTimeAfterSendingTime => {
                         Some(SessionEndReason::InvalidOrigSendingTime)
                     }
-                    // Rejecting the reset ACK number cannot leave it waiting for reuse.
-                    ValidationError::MissingOrigSendingTime => self
-                        .state
-                        .local_reset_unconfirmed
-                        .then_some(SessionEndReason::InvalidLogonState),
+                    // An invalid opening Logon (Test Cases Scenarios 1S(d),
+                    // 1B(d)) or a rejected reset ACK number is terminal.
+                    ValidationError::MissingOrigSendingTime => (self.state.local_reset_unconfirmed
+                        || (msg_type == MsgTypeBase::Logon
+                            && matches!(
+                                self.state.logon_state,
+                                LogonState::Idle | LogonState::LogonSent
+                            )))
+                    .then_some(SessionEndReason::InvalidLogonState),
                     _ => None,
                 };
                 if let Some(reason) = disconnect {

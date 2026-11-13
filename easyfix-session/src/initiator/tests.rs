@@ -1246,8 +1246,14 @@ async fn confirmed_reset_ack_preserves_application_decisions_in_the_io_loop(
         assert_eq!(reply.header.msg_seq_num, next_out);
         next_out += 1;
     }
+    let waits_for_logout = decision == 2 && in_session;
     let reason = match decision {
         1 | 3 | 4 => SessionEndSnapshot {
+            context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
+            termination: TerminationSnapshot::LocalClose,
+            reset_unconfirmed: false,
+        },
+        2 if !in_session => SessionEndSnapshot {
             context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
             termination: TerminationSnapshot::LocalClose,
             reset_unconfirmed: false,
@@ -1299,7 +1305,7 @@ async fn confirmed_reset_ack_preserves_application_decisions_in_the_io_loop(
     assert_eq!(storage.next_sender_msg_seq_num().get(), next_out);
     assert_eq!(
         storage.next_target_msg_seq_num().get(),
-        if decision == 2 { 3 } else { 2 }
+        if waits_for_logout { 3 } else { 2 }
     );
 }
 

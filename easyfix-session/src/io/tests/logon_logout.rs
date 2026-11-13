@@ -1,5 +1,6 @@
 use std::{
     assert_matches,
+    borrow::Cow,
     cell::Cell,
     io::{Error, ErrorKind},
     num::NonZeroU16,
@@ -12,6 +13,7 @@ use std::{
 use easyfix_core::{
     base_messages::{AdminBase, MsgTypeBase, SessionRejectReasonBase},
     deserializer::raw_message,
+    fix_str,
     message::{HeaderAccess, SessionMessage},
 };
 use easyfix_test_messages::{Body, Message};
@@ -37,7 +39,9 @@ use crate::{
     io::{ControlMsg, InputStream, SessionOpening, run_session_loop},
     messages_storage::MessagesStorage,
     settings::SessionSettings,
-    test_helpers::{self, SessionEndSnapshot, TerminationSnapshot, as_admin, read_one_message},
+    test_helpers::{
+        self, SessionEndSnapshot, TerminationSnapshot, as_admin, nz_seq, read_one_message,
+    },
 };
 
 #[tokio::test(flavor = "local", start_paused = true)]
@@ -817,60 +821,296 @@ async fn logout_without_response_ends_with_logout_timeout() {
     assert!(peer.buffer.is_empty() && rest.is_empty());
 }
 
-/// An acceptor whose application answers the first `Logon<A>` with
-/// `InputAction::Reject` stays in `LogonState::Idle`: the reject path sets
-/// no `should_disconnect` and performs no state transition, so the session
-/// enters the main loop pre-handshake. Every other deadline there is
-/// unavailable to it - the keep-alive pair is held back until the session
-/// is logged on, and the logout deadline needs a `Logout<5>` nobody sent -
-/// so the Logon deadline is the only thing standing between a peer that
-/// then goes quiet and a session task parked forever, holding its storage
-/// and never reaching `on_session_end`.
-///
-/// The 5s guard is what turns that regression into a failure instead of a
-/// hang: with no deadline armed the paused clock has nothing to advance to.
+/// Application refusal of the acceptor's opening `Logon<A>` flushes any
+/// mandated wire reply (`Reject<3>` + `Logout<5>` on `Reject`, `Logout<5>` on
+/// `Logout` regardless of `disconnect`, nothing on `Disconnect`), closes the
+/// connection immediately without waiting on a timeout, and never emits
+/// `SessionReady`.
+#[rstest]
+#[case::reject_default_text(0, false)]
+#[case::reject_custom_text(1, true)]
+#[case::logout_disconnect(2, false)]
+#[case::logout_no_disconnect(3, false)]
+#[case::logout_no_disconnect_preserve(3, true)]
+#[case::disconnect(4, false)]
+#[case::disconnect_preserve(4, true)]
 #[tokio::test(flavor = "local", start_paused = true)]
-async fn acceptor_gives_up_when_the_rejected_handshake_stalls() {
-    let mut settings = test_helpers::default_session_settings();
-    settings.auto_disconnect_after_no_logon_response = Duration::from_secs(3);
-    let mut harness = build_harness_with_settings(settings);
-    harness.handler.on_admin_msg_in(|_| InputAction::Reject {
-        reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
-        text: None,
-        tag: None,
+async fn acceptor_application_refused_first_logon_closes_without_session_ready(
+    #[case] mode: u8,
+    #[case] preserve: bool,
+) {
+    let mut harness = build_harness_with_settings(SessionSettings {
+        preserve_seq_num_on_logon_refusal: preserve,
+        ..Default::default()
+    });
+    harness.handler.on_admin_msg_in(move |_| match mode {
+        0 => InputAction::Reject {
+            reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
+            text: None,
+            tag: None,
+        },
+        1 => InputAction::Reject {
+            reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
+            text: Some(Cow::Borrowed(fix_str!("Bad credentials"))),
+            tag: Some(554),
+        },
+        2 | 3 => InputAction::Logout {
+            session_status: None,
+            text: Some(Cow::Borrowed(fix_str!("Refused by policy"))),
+            disconnect: mode == 2,
+        },
+        _ => InputAction::Disconnect,
     });
 
     let (server_io, mut client_io) = io::duplex(8192);
     let (server_reader, server_writer) = io::split(server_io);
-    let first_msg = build_peer_logon(1, 30);
+    let started = time::Instant::now();
     let (session_task, mut events_rx, _control_tx) =
-        harness.spawn_acceptor(server_reader, server_writer, first_msg);
+        harness.spawn_acceptor(server_reader, server_writer, build_peer_logon(1, 30));
+
+    let storage = session_task.await.unwrap();
+    assert_eq!(started.elapsed(), Duration::ZERO);
+
+    let mut rbuf = Vec::new();
+    match mode {
+        0 | 1 => {
+            let reject = read_one_message(&mut client_io, &mut rbuf).await;
+            assert_eq!(reject.msg_seq_num(), 1);
+            assert_eq!(SessionMessage::msg_type(&*reject), MsgTypeBase::Reject);
+            let logout = read_one_message(&mut client_io, &mut rbuf).await;
+            assert_eq!(logout.msg_seq_num(), 2);
+            let expected = if mode == 1 {
+                fix_str!("Bad credentials")
+            } else {
+                fix_str!("Logon rejected by application")
+            };
+            assert_matches!(
+                as_admin(&logout),
+                AdminBase::Logout(l) if l.text.as_deref() == Some(expected)
+            );
+            assert_eq!(storage.next_sender_msg_seq_num().get(), 3);
+            assert_eq!(storage.next_target_msg_seq_num().get(), 2);
+        }
+        2 | 3 => {
+            let logout = read_one_message(&mut client_io, &mut rbuf).await;
+            assert_eq!(logout.msg_seq_num(), 1);
+            assert_matches!(
+                as_admin(&logout),
+                AdminBase::Logout(l) if l.text.as_deref() == Some(fix_str!("Refused by policy"))
+            );
+            assert_eq!(storage.next_sender_msg_seq_num().get(), 2);
+            assert_eq!(
+                storage.next_target_msg_seq_num().get(),
+                if preserve { 1 } else { 2 }
+            );
+        }
+        _ => {
+            assert_eq!(storage.next_sender_msg_seq_num().get(), 1);
+            assert_eq!(
+                storage.next_target_msg_seq_num().get(),
+                if preserve { 1 } else { 2 }
+            );
+        }
+    }
+    let mut rest = Vec::new();
+    client_io.read_to_end(&mut rest).await.unwrap();
+    assert!(rbuf.is_empty() && rest.is_empty());
 
     assert_matches!(
         events_rx.recv().await.unwrap(),
         TestEvent::AdminMsgIn(MsgTypeBase::Logon)
     );
-    // A Reject, not the Logon acknowledgement - the handshake never
-    // completes.
-    let answer = read_lone_message(&mut client_io).await;
-    assert_eq!(SessionMessage::msg_type(&*answer), MsgTypeBase::Reject);
-    assert_matches!(events_rx.recv().await.unwrap(), TestEvent::SessionReady);
-
-    // The peer says nothing further.
-    let end = time::timeout(Duration::from_secs(5), events_rx.recv())
-        .await
-        .expect("session task parked with no deadline armed")
-        .unwrap();
     assert_matches!(
-        end,
+        events_rx.recv().await.unwrap(),
         TestEvent::SessionEnd(SessionEndSnapshot {
-            context: EndContext::Closing(SessionEndReason::Timeout(TimeoutKind::Logon)),
-            termination: TerminationSnapshot::Timeout(TimeoutKind::Logon),
-            reset_unconfirmed: false
+            context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
+            termination: TerminationSnapshot::LocalClose,
+            reset_unconfirmed: false,
         })
     );
+    assert_matches!(events_rx.try_recv(), Err(TryRecvError::Disconnected));
+}
 
-    session_task.await.unwrap();
+/// Refusing the peer's opening `Logon<A>` response on the initiator closes
+/// immediately across all refusal actions (`Reject`, `Logout` with either
+/// `disconnect` flag, and `Disconnect`), never sends pre-Logon staged
+/// application messages onto the wire, and archives them at session end.
+#[rstest]
+#[case::reject(0)]
+#[case::logout_disconnect(1)]
+#[case::logout_no_disconnect(2)]
+#[case::disconnect(3)]
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn initiator_application_refused_logon_response_closes_immediately_and_archives_staged_app(
+    #[case] mode: u8,
+) {
+    let mut harness = build_harness();
+    let sender = harness.sender.clone();
+    harness.handler.on_admin_msg_in(move |_| match mode {
+        0 => InputAction::Reject {
+            reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
+            text: Some(Cow::Borrowed(fix_str!("Peer rejected"))),
+            tag: None,
+        },
+        1 | 2 => InputAction::Logout {
+            session_status: None,
+            text: Some(Cow::Borrowed(fix_str!("Handshaking refused"))),
+            disconnect: mode == 1,
+        },
+        _ => InputAction::Disconnect,
+    });
+
+    let (server_io, mut client_io) = io::duplex(8192);
+    let (server_reader, server_writer) = io::split(server_io);
+    let (session_task, mut events_rx, _control_tx) =
+        harness.spawn_initiator(server_reader, server_writer);
+
+    let mut rbuf = Vec::new();
+    let logon = read_one_message(&mut client_io, &mut rbuf).await;
+    assert_eq!(SessionMessage::msg_type(&*logon), MsgTypeBase::Logon);
+    assert_matches!(events_rx.recv().await.unwrap(), TestEvent::SessionReady);
+
+    sender
+        .send(test_helpers::new_order_single_with_empty_header())
+        .unwrap();
+    let decided_at = time::Instant::now();
+    client_io
+        .write_all(&test_helpers::logon_bytes(1, 30))
+        .await
+        .unwrap();
+
+    let mut storage = session_task.await.unwrap();
+    assert_eq!(decided_at.elapsed(), Duration::ZERO);
+
+    let archived_seq = match mode {
+        0 => {
+            let reject = read_one_message(&mut client_io, &mut rbuf).await;
+            assert_eq!(reject.msg_seq_num(), 2);
+            assert_eq!(SessionMessage::msg_type(&*reject), MsgTypeBase::Reject);
+            let logout = read_one_message(&mut client_io, &mut rbuf).await;
+            assert_eq!(logout.msg_seq_num(), 3);
+            assert_matches!(
+                as_admin(&logout),
+                AdminBase::Logout(l) if l.text.as_deref() == Some(fix_str!("Peer rejected"))
+            );
+            4
+        }
+        1 | 2 => {
+            let logout = read_one_message(&mut client_io, &mut rbuf).await;
+            assert_eq!(logout.msg_seq_num(), 2);
+            assert_matches!(
+                as_admin(&logout),
+                AdminBase::Logout(l) if l.text.as_deref() == Some(fix_str!("Handshaking refused"))
+            );
+            3
+        }
+        _ => 2,
+    };
+    let mut rest = Vec::new();
+    client_io.read_to_end(&mut rest).await.unwrap();
+    assert!(
+        rbuf.is_empty() && rest.is_empty(),
+        "pre-Logon staged app message must not reach the wire"
+    );
+
+    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
+    assert_eq!(storage.next_sender_msg_seq_num().get(), archived_seq + 1);
+    let archived = Message::from_bytes(
+        storage
+            .fetch(nz_seq(archived_seq), nz_seq(archived_seq))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_matches!(*archived.body, Body::NewOrderSingle(_));
+
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::Logon)
+    );
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::SessionEnd(SessionEndSnapshot {
+            context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
+            termination: TerminationSnapshot::LocalClose,
+            reset_unconfirmed: false,
+        })
+    );
+    assert_matches!(events_rx.try_recv(), Err(TryRecvError::Disconnected));
+}
+
+/// Rejecting a peer's in-session reset `Logon(141=Y)` via `InputAction::Reject`
+/// flushes `Reject<3>` + `Logout<5>` and closes the connection immediately.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn established_peer_reset_logon_rejected_by_application_flushes_reject_logout_and_closes() {
+    let mut harness = build_harness_with_settings(SessionSettings {
+        accept_reset_in_session: true,
+        ..Default::default()
+    });
+    let seen_first = Rc::new(Cell::new(false));
+    let seen = Rc::clone(&seen_first);
+    harness.handler.on_admin_msg_in(move |msg| {
+        if SessionMessage::msg_type(msg) == MsgTypeBase::Logon && seen.replace(true) {
+            InputAction::Reject {
+                reason: SessionRejectReasonBase::ValueIsIncorrect.into(),
+                text: None,
+                tag: Some(141),
+            }
+        } else {
+            InputAction::Accept
+        }
+    });
+
+    let (server_io, mut client_io) = io::duplex(8192);
+    let (server_reader, server_writer) = io::split(server_io);
+    let (session_task, mut events_rx, _control_tx) =
+        harness.spawn_acceptor(server_reader, server_writer, build_peer_logon(1, 30));
+
+    logon_handshake(&mut client_io, &mut events_rx).await;
+
+    let reset_logon = test_helpers::logon_with_options(
+        1,
+        fix_str!("TARGET"),
+        fix_str!("SENDER"),
+        30,
+        Some(true),
+        None,
+    );
+    client_io
+        .write_all(&test_helpers::serialize_message(&reset_logon))
+        .await
+        .unwrap();
+
+    let storage = session_task.await.unwrap();
+    let mut rbuf = Vec::new();
+    let reject = read_one_message(&mut client_io, &mut rbuf).await;
+    assert_eq!(reject.msg_seq_num(), 2);
+    assert_eq!(SessionMessage::msg_type(&*reject), MsgTypeBase::Reject);
+    let logout = read_one_message(&mut client_io, &mut rbuf).await;
+    assert_eq!(logout.msg_seq_num(), 3);
+    assert_matches!(
+        as_admin(&logout),
+        AdminBase::Logout(l) if l.text.as_deref() == Some(fix_str!("Logon rejected by application"))
+    );
+    let mut rest = Vec::new();
+    client_io.read_to_end(&mut rest).await.unwrap();
+    assert!(rbuf.is_empty() && rest.is_empty());
+    assert_eq!(storage.next_sender_msg_seq_num().get(), 4);
+    assert_eq!(storage.next_target_msg_seq_num().get(), 2);
+
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::AdminMsgIn(MsgTypeBase::Logon)
+    );
+    assert_matches!(
+        events_rx.recv().await.unwrap(),
+        TestEvent::SessionEnd(SessionEndSnapshot {
+            context: EndContext::Closing(SessionEndReason::ApplicationForcedDisconnect),
+            termination: TerminationSnapshot::LocalClose,
+            reset_unconfirmed: false,
+        })
+    );
+    assert_matches!(events_rx.try_recv(), Err(TryRecvError::Disconnected));
 }
 
 /// An initiator awaiting its `Logon<A>` response times out at

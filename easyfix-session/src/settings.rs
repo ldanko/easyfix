@@ -139,12 +139,10 @@ pub struct SessionSettings {
     /// with [`Termination::Timeout`] carrying [`TimeoutKind::Logon`], without
     /// a `Logout<5>` exchange because the handshake never completed.
     ///
-    /// Covers an initiator awaiting the peer's `Logon<A>` acknowledgement and
-    /// an acceptor whose handshake stalled - notably when the application
-    /// answered the peer's `Logon<A>` with `InputAction::Reject` and the peer
-    /// never followed up. The acceptor's
-    /// [`auto_disconnect_after_no_logon_received`] is a different, earlier
-    /// budget: it applies before the connection is matched to a session at all.
+    /// Covers an initiator awaiting the peer's `Logon<A>` acknowledgement.
+    /// The acceptor's [`auto_disconnect_after_no_logon_received`] is a
+    /// different, earlier budget: it applies before the connection is matched
+    /// to a session at all.
     ///
     /// The budget includes writing our own `Logon<A>`, so it must exceed the
     /// round trip a healthy peer needs, not just its think-time. A value too
@@ -286,13 +284,14 @@ pub struct SessionSettings {
 
     /// Preserve the incoming sequence number when the application refuses an
     /// acceptor's initial Logon with [`InputAction::Disconnect`] or
-    /// [`InputAction::Logout`] with `disconnect: true`. Defaults to `false`.
-    /// Outgoing Logout messages still consume their own sequence numbers.
-    /// Does not affect protocol validation failures, Reject responses,
-    /// Logout responses that wait for acknowledgement, or established sessions.
+    /// [`InputAction::Logout`]. Defaults to `false`. Outgoing Logout messages
+    /// still consume their own sequence numbers. Does not affect protocol
+    /// validation failures, [`InputAction::Reject`] responses, or established
+    /// sessions.
     ///
     /// [`InputAction::Disconnect`]: crate::InputAction::Disconnect
     /// [`InputAction::Logout`]: crate::InputAction::Logout
+    /// [`InputAction::Reject`]: crate::InputAction::Reject
     pub preserve_seq_num_on_logon_refusal: bool,
 
     /// If `true`, run full header verification on incoming `Logout<5>`
